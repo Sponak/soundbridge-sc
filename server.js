@@ -108,9 +108,16 @@ const storage = multer.diskStorage({
   },
 });
 
+const AUDIO_EXT_RE = /\.(mp3|m4a|wav|flac|ogg|aac|opus|webm)$/i;
+
 const upload = multer({
   storage,
   limits: { fileSize: 150 * 1024 * 1024, files: 30 },
+  fileFilter: (req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    if (AUDIO_EXT_RE.test(ext)) return cb(null, true);
+    cb(new Error('Разрешены только аудиофайлы (MP3, M4A, FLAC, WAV, OGG, AAC, OPUS)'));
+  },
 });
 
 function decodeFilename(raw) {
@@ -594,7 +601,8 @@ function enqueueTracks(tracks, playNow = false) {
 function handleControl(msg) {
   switch (msg.action) {
     case 'play':
-      if (state.currentIndex < 0 && state.queue.length > 0) {
+      if (!state.queue.length) break;
+      if (state.currentIndex < 0) {
         state.currentIndex = 0;
         state.isPlaying = true;
         state.playNonce++;
@@ -719,7 +727,9 @@ function handleControl(msg) {
           state.position = 0;
           state.playNonce++;
           markedCurrentPlayed = false;
+          broadcastState();
           broadcastCommand('load_current', { autoplay: state.isPlaying });
+          break;
         }
         broadcastState();
       }
@@ -1052,38 +1062,41 @@ app.get('/api/sc/proxy', async (req, res) => {
 
 // ---------- Local / Phone File Uploads ----------
 
-app.post('/api/upload', upload.array('files', 30), (req, res) => {
-  try {
-    const files = req.files || [];
-    if (!files.length) return res.status(400).json({ error: 'Файлы не выбраны' });
-    const playNow = req.body?.playNow !== 'false';
-    const tracks = files.map(f => {
-      const origName = decodeFilename(f.originalname || f.filename);
-      const title = cleanTrackTitle(origName);
-      saveUploadMeta(f.filename, {
-        title,
-        artist: 'С телефона',
-        uploadedAt: Date.now(),
+app.post('/api/upload', (req, res) => {
+  upload.array('files', 30)(req, res, (uploadErr) => {
+    if (uploadErr) {
+      return res.status(400).json({ error: uploadErr.message || 'Ошибка загрузки файла' });
+    }
+    try {
+      const files = req.files || [];
+      if (!files.length) return res.status(400).json({ error: 'Файлы не выбраны' });
+      const playNow = req.body?.playNow !== 'false';
+      const tracks = files.map(f => {
+        const origName = decodeFilename(f.originalname || f.filename);
+        const title = cleanTrackTitle(origName);
+        saveUploadMeta(f.filename, {
+          title,
+          artist: 'С телефона',
+          uploadedAt: Date.now(),
+        });
+        return {
+          source: 'local',
+          filename: f.filename,
+          title,
+          artist: 'С телефона',
+          durationMs: 0,
+          artwork: null,
+          streamUrl: `/api/uploads/${encodeURIComponent(f.filename)}`,
+        };
       });
-      return {
-        source: 'local',
-        filename: f.filename,
-        title,
-        artist: 'С телефона',
-        durationMs: 0,
-        artwork: null,
-        streamUrl: `/api/uploads/${encodeURIComponent(f.filename)}`,
-      };
-    });
 
-    enqueueTracks(tracks, playNow);
-    res.json({ ok: true, count: tracks.length, tracks });
-  } catch (err) {
-    res.status(500).json({ error: err.message || 'Ошибка загрузки файла' });
-  }
+      enqueueTracks(tracks, playNow);
+      res.json({ ok: true, count: tracks.length, tracks });
+    } catch (err) {
+      res.status(500).json({ error: err.message || 'Ошибка загрузки файла' });
+    }
+  });
 });
-
-const AUDIO_EXT_RE = /\.(mp3|m4a|wav|flac|ogg|aac|opus|webm)$/i;
 
 app.get('/api/uploads/:filename', (req, res) => {
   const safe = path.basename(req.params.filename);

@@ -594,6 +594,18 @@
     audioEl.removeAttribute('src');
     try { audioEl.load(); } catch {}
 
+    // Compute desired start offset (from waveform click or reload resume) BEFORE HLS starts buffering
+    let targetSeekSec = 0;
+    const curTk = trackKey(track);
+    if (pendingSeekFrac && pendingSeekFrac.trackKey === curTk) {
+      const estDur = (track.durationMs || 0) / 1000;
+      if (estDur > 0) targetSeekSec = Math.max(0, estDur * pendingSeekFrac.frac);
+      pendingSeekFrac = null;
+    } else if (!hasDoneInitialSync && state?.position > 2) {
+      targetSeekSec = state.position;
+    }
+    hasDoneInitialSync = true;
+
     try {
       if (track.source === 'local') {
         audioEl.src = track.streamUrl;
@@ -627,7 +639,7 @@
           const hlsInst = new window.Hls({
             enableWorker: true,
             lowLatencyMode: false,
-            startPosition: 0,
+            startPosition: targetSeekSec > 0 ? targetSeekSec : 0,
             maxBufferLength: 30,
           });
           hls = hlsInst;
@@ -647,7 +659,7 @@
               hlsInst.loadSource(data.proxiedUrl);
             });
             hlsInst.on(window.Hls.Events.MANIFEST_PARSED, () => {
-              hlsInst.startLoad(0);
+              hlsInst.startLoad(targetSeekSec > 0 ? targetSeekSec : 0);
               done(resolve);
             });
             hlsInst.on(window.Hls.Events.ERROR, (_, errData) => {
@@ -671,21 +683,7 @@
       consecutiveSkipCount = 0;
       applyVolume();
 
-      // Apply pending waveform click seek OR resume position after UI reload!
-      let targetSeekSec = null;
-      const curTk = trackKey(track);
-      if (pendingSeekFrac && pendingSeekFrac.trackKey === curTk) {
-        const dur = Number.isFinite(audioEl.duration) && audioEl.duration > 0
-          ? audioEl.duration
-          : ((track.durationMs || 0) / 1000);
-        if (dur > 0) targetSeekSec = dur * pendingSeekFrac.frac;
-        pendingSeekFrac = null;
-      } else if (!hasDoneInitialSync && state?.position > 2) {
-        targetSeekSec = state.position;
-      }
-      hasDoneInitialSync = true;
-
-      if (targetSeekSec && targetSeekSec > 0) {
+      if (targetSeekSec > 0 && !hls) {
         const applyTargetSeek = () => {
           if (mySeq !== loadSeq) return;
           try { audioEl.currentTime = targetSeekSec; } catch {}
@@ -867,7 +865,14 @@
     $('homeQuickLogged').classList.toggle('hidden', !u);
     if (u) {
       $('scUserName').textContent = u.username;
-      $('scUserAvatar').src = u.avatar || '';
+      const av = $('scUserAvatar');
+      if (u.avatar) {
+        av.src = u.avatar;
+        av.classList.remove('hidden');
+      } else {
+        av.removeAttribute('src');
+        av.classList.add('hidden');
+      }
     }
 
     // Remote status

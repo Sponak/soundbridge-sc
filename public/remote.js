@@ -6,6 +6,8 @@
   let scTracks = [];
   let libTracks = [];
   let btDevices = [];
+  let lastRQueueSig = '';
+  let lastRQueueIdx = -1;
 
   function toast(msg, kind = '') {
     const box = $('toasts');
@@ -152,20 +154,47 @@
       });
     }
 
-    // Queue
+    // Queue (O(1) active switch — never rebuilds 466 DOM nodes on every track change!)
     $('rQueueCount').textContent = `(${state.queue.length})`;
-    $('rQueueList').innerHTML = !state.queue.length
-      ? '<div class="empty-state">Очередь пуста</div>'
-      : state.queue.map((t, i) => `
-        <div class="track-item ${i === state.currentIndex ? 'active' : ''}" ${i === state.currentIndex ? 'id="rActiveQueueRow"' : ''}>
-          <div class="item-art">${t.artwork ? `<img src="${escHtml(t.artwork)}" loading="lazy" />` : '🎵'}</div>
-          <div class="item-info" data-q-play="${i}">
-            <div class="item-title">${i === state.currentIndex ? '▶ ' : `${i + 1}. `}${escHtml(t.title)}</div>
-            <div class="item-sub">${escHtml(t.artist)}</div>
+    const qEl = $('rQueueList');
+    if (!state.queue.length) {
+      lastRQueueSig = '';
+      lastRQueueIdx = -1;
+      qEl.innerHTML = '<div class="empty-state">Очередь пуста</div>';
+    } else {
+      const sig = `${state.queue.length}:${state.queue.map(t => t.uid).join('|')}`;
+      if (sig !== lastRQueueSig) {
+        lastRQueueSig = sig;
+        lastRQueueIdx = state.currentIndex;
+        qEl.innerHTML = state.queue.map((t, i) => `
+          <div class="track-item ${i === state.currentIndex ? 'active' : ''}" data-rq-row="${i}" ${i === state.currentIndex ? 'id="rActiveQueueRow"' : ''}>
+            <div class="item-art">${t.artwork ? `<img src="${escHtml(t.artwork)}" loading="lazy" />` : '🎵'}</div>
+            <div class="item-info" data-q-play="${i}">
+              <div class="item-title">${i === state.currentIndex ? '▶ ' : `${i + 1}. `}${escHtml(t.title)}</div>
+              <div class="item-sub">${escHtml(t.artist)}</div>
+            </div>
+            <button class="btn btn-sm" data-q-rm="${i}">✕</button>
           </div>
-          <button class="btn btn-sm" data-q-rm="${i}">✕</button>
-        </div>
-      `).join('');
+        `).join('');
+      } else if (state.currentIndex !== lastRQueueIdx) {
+        const oldRow = qEl.querySelector('.track-item.active');
+        if (oldRow) {
+          const oi = Number(oldRow.dataset.rqRow);
+          oldRow.classList.remove('active');
+          oldRow.removeAttribute('id');
+          const ot = oldRow.querySelector('.item-title');
+          if (ot && state.queue[oi]) ot.textContent = `${oi + 1}. ${state.queue[oi].title}`;
+        }
+        const newRow = qEl.querySelector(`[data-rq-row="${state.currentIndex}"]`);
+        if (newRow) {
+          newRow.classList.add('active');
+          newRow.id = 'rActiveQueueRow';
+          const nt = newRow.querySelector('.item-title');
+          if (nt && state.queue[state.currentIndex]) nt.textContent = `▶ ${state.queue[state.currentIndex].title}`;
+        }
+        lastRQueueIdx = state.currentIndex;
+      }
+    }
 
     renderBt();
   }
@@ -190,10 +219,12 @@
   $('rShuffle').addEventListener('click', () => control('shuffle'));
   $('rRepeat').addEventListener('click', () => control('repeat'));
   $('rMute').addEventListener('click', () => control('mute'));
+  let rVolTimer = null;
   $('rVol').addEventListener('input', () => {
     const v = Number($('rVol').value);
     $('rVolVal').textContent = `${v}%`;
-    control('volume', { volume: v });
+    if (rVolTimer) clearTimeout(rVolTimer);
+    rVolTimer = setTimeout(() => control('volume', { volume: v }), 75);
   });
   $('rEqChips')?.addEventListener('click', (e) => {
     const c = e.target.closest('[data-req]');
