@@ -36,14 +36,16 @@ function loadSavedEq() {
   return def;
 }
 
+let saveEqTimer = null;
 function saveEqFile(eq) {
-  try {
-    fs.writeFileSync(
-      EQ_FILE,
-      JSON.stringify({ enabled: eq.enabled, preset: eq.preset, bands: eq.bands }, null, 2),
-      'utf8'
-    );
-  } catch {}
+  if (saveEqTimer) clearTimeout(saveEqTimer);
+  const snap = { enabled: eq.enabled, preset: eq.preset, bands: [...eq.bands] };
+  saveEqTimer = setTimeout(() => {
+    saveEqTimer = null;
+    try {
+      fs.writeFileSync(EQ_FILE, JSON.stringify(snap, null, 2), 'utf8');
+    } catch {}
+  }, 350);
 }
 
 let electronLoginFn = null;
@@ -281,6 +283,22 @@ function broadcastCommand(cmd, data = {}) {
   const payload = JSON.stringify({ type: 'command', cmd, ...data });
   for (const client of wss.clients) {
     if (client.readyState === 1 && client.role === 'pc') {
+      client.send(payload);
+    }
+  }
+}
+
+// Lightweight ~150-byte broadcast for high-frequency controls (volume / mute / EQ)
+// instead of serializing a 466-track queue on every slider pixel!
+function broadcastMeta() {
+  const payload = JSON.stringify({
+    type: 'meta',
+    volume: state.volume,
+    muted: state.muted,
+    eq: state.eq,
+  });
+  for (const client of wss.clients) {
+    if (client.readyState === 1) {
       client.send(payload);
     }
   }
@@ -624,19 +642,19 @@ function handleControl(msg) {
       state.volume = Math.max(0, Math.min(100, Number(msg.volume) || 0));
       state.muted = false;
       broadcastCommand('volume', { volume: state.volume, muted: false });
-      broadcastState();
+      broadcastMeta();
       break;
 
     case 'mute':
       state.muted = typeof msg.muted === 'boolean' ? msg.muted : !state.muted;
       broadcastCommand('volume', { volume: state.volume, muted: state.muted });
-      broadcastState();
+      broadcastMeta();
       break;
 
     case 'bassBoost':
       state.bassBoost = Math.max(0, Math.min(12, Number(msg.value) || 0));
       broadcastCommand('bassBoost', { value: state.bassBoost });
-      broadcastState();
+      broadcastMeta();
       break;
 
     case 'eq': {
@@ -650,7 +668,7 @@ function handleControl(msg) {
       state.eq = next;
       saveEqFile(state.eq);
       broadcastCommand('eq', { eq: state.eq });
-      broadcastState();
+      broadcastMeta();
       break;
     }
 
@@ -966,7 +984,9 @@ app.post('/api/sc/resolve', async (req, res) => {
       tracks: resolved.tracks,
     });
   } catch (err) {
-    res.status(500).json({ error: err.message || 'Не удалось открыть ссылку SoundCloud' });
+    const isClientErr = String(err.message || '').startsWith('INVALID_SC_URL:');
+    const cleanMsg = String(err.message || 'Не удалось открыть ссылку SoundCloud').replace(/^INVALID_SC_URL:\s*/, '');
+    res.status(isClientErr ? 400 : 500).json({ error: cleanMsg });
   }
 });
 
@@ -1063,8 +1083,11 @@ app.post('/api/upload', upload.array('files', 30), (req, res) => {
   }
 });
 
+const AUDIO_EXT_RE = /\.(mp3|m4a|wav|flac|ogg|aac|opus|webm)$/i;
+
 app.get('/api/uploads/:filename', (req, res) => {
   const safe = path.basename(req.params.filename);
+  if (!AUDIO_EXT_RE.test(safe)) return res.status(403).send('Forbidden');
   const full = path.join(UPLOADS_DIR, safe);
   if (!fs.existsSync(full)) return res.status(404).send('Not found');
   res.sendFile(full);
@@ -1076,8 +1099,20 @@ app.get('/api/library', (req, res) => {
 
 app.delete('/api/library/:filename', (req, res) => {
   const safe = path.basename(req.params.filename);
+  if (!AUDIO_EXT_RE.test(safe)) return res.status(400).json({ error: 'Недопустимое имя файла' });
   const full = path.join(UPLOADS_DIR, safe);
   if (fs.existsSync(full)) fs.unlinkSync(full);
+  // Also clean up metadata entry from library.json
+  const metaPath = path.join(UPLOADS_DIR, 'library.json');
+  try {
+    if (fs.existsSync(metaPath)) {
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      if (meta[safe]) {
+        delete meta[safe];
+        fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2), 'utf8');
+      }
+    }
+  } catch {}
   res.json({ ok: true });
 });
 

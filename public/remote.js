@@ -51,6 +51,21 @@
       if (msg.type === 'state') {
         state = msg.state;
         render();
+      } else if (msg.type === 'meta' && state) {
+        state.volume = msg.volume;
+        state.muted = msg.muted;
+        if (msg.eq) state.eq = msg.eq;
+        $('rVol').value = state.volume;
+        $('rVolVal').textContent = `${state.volume}%`;
+        $('rMute').textContent = state.muted || state.volume === 0 ? '🔇' : '🔊';
+        if (state.eq) {
+          document.querySelectorAll('[data-req]').forEach(c => {
+            const active = state.eq.enabled && state.eq.preset === c.dataset.req;
+            c.style.borderColor = active ? 'var(--sc)' : '';
+            c.style.color = active ? '#fff' : '';
+            c.style.background = active ? 'var(--sc-soft)' : '';
+          });
+        }
       } else if (msg.type === 'progress' && state) {
         state.position = msg.position;
         state.duration = msg.duration;

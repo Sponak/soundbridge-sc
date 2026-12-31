@@ -23,6 +23,8 @@
   let playedSet = new Set();
   let likedIds = new Set();
   let consecutiveSkipCount = 0;
+  let pendingSeekFrac = null; // { trackKey, frac } when clicking waveform of non-playing track
+  let hasDoneInitialSync = false;
   let lastQueueStructureSig = '';
   let lastQueueActiveIdx = -1;
   let likesTracks = [];
@@ -451,6 +453,18 @@
         }
         renderState();
         syncTrackIfNeeded();
+      } else if (msg.type === 'meta' && state) {
+        state.volume = msg.volume;
+        state.muted = msg.muted;
+        if (msg.eq) state.eq = msg.eq;
+        applyVolume();
+        $('muteBtn').textContent = state.muted || state.volume === 0 ? '🔇' : state.volume < 45 ? '🔉' : '🔊';
+        $('volBar').value = state.volume;
+        if (state.eq) {
+          const needSync = state.eq.preset !== eqState.preset || state.eq.enabled !== eqState.enabled || (state.eq.preset === 'custom' && JSON.stringify(state.eq.bands) !== JSON.stringify(eqState.bands));
+          if (needSync) syncEqFromServer(state.eq);
+          else updateEqButtonLabel();
+        }
       } else if (msg.type === 'command') {
         handleCommand(msg);
       }
@@ -551,7 +565,12 @@
             $('seekBar').value = pos;
           }
         }
-        sendWs({ type: 'pc_progress', position: pos, duration: dur });
+        const now = Date.now();
+        if (now - lastProgressSent > 700) {
+          lastProgressSent = now;
+          sendWs({ type: 'pc_progress', position: pos, duration: dur });
+          updateActiveRowWaveform(dur > 0 ? pos / dur : 0);
+        }
       });
     }
   }
@@ -651,6 +670,30 @@
       isLoadingTrack = false;
       consecutiveSkipCount = 0;
       applyVolume();
+
+      // Apply pending waveform click seek OR resume position after UI reload!
+      let targetSeekSec = null;
+      const curTk = trackKey(track);
+      if (pendingSeekFrac && pendingSeekFrac.trackKey === curTk) {
+        const dur = Number.isFinite(audioEl.duration) && audioEl.duration > 0
+          ? audioEl.duration
+          : ((track.durationMs || 0) / 1000);
+        if (dur > 0) targetSeekSec = dur * pendingSeekFrac.frac;
+        pendingSeekFrac = null;
+      } else if (!hasDoneInitialSync && state?.position > 2) {
+        targetSeekSec = state.position;
+      }
+      hasDoneInitialSync = true;
+
+      if (targetSeekSec && targetSeekSec > 0) {
+        const applyTargetSeek = () => {
+          if (mySeq !== loadSeq) return;
+          try { audioEl.currentTime = targetSeekSec; } catch {}
+        };
+        if (audioEl.readyState >= 1) applyTargetSeek();
+        else audioEl.addEventListener('loadedmetadata', applyTargetSeek, { once: true });
+      }
+
       if (autoplay || state?.isPlaying) {
         await safePlay(mySeq);
       }
@@ -1005,6 +1048,7 @@
           <div class="sc-row-actions">
             ${t.source === 'soundcloud' ? `<button class="icon-act ${(t.liked || likedIds.has(String(t.scId))) ? 'liked' : ''}" data-like-row="${i}" data-like-scid="${escHtml(t.scId)}" title="Лайк в SoundCloud">♥</button>` : ''}
             <button class="icon-act" data-add-row="${i}" title="В очередь">+</button>
+            ${listType === 'local' && t.filename ? `<button class="icon-act" data-del-local="${i}" title="Удалить файл с ПК">🗑</button>` : ''}
             <span class="sc-dur">${t.durationMs ? fmtTime(t.durationMs / 1000) : ''}</span>
           </div>
         </div>
@@ -1035,7 +1079,9 @@
           }
           return;
         }
-        // Start playing this track from queue context
+        // Start playing this track from queue context AND seek straight to clicked waveform position!
+        consecutiveSkipCount = 0;
+        pendingSeekFrac = { trackKey: trackKey(t), frac };
         const queueSrc = getFullQueueTracks ? getFullQueueTracks(t) : { tracks, startIndex: idx };
         await fetch('/api/shuffle/play-collection', {
           method: 'POST',
@@ -1045,8 +1091,26 @@
         return;
       }
 
+      const delLocalBtn = e.target.closest('[data-del-local]');
+      if (delLocalBtn) {
+        const t = tracks[Number(delLocalBtn.dataset.delLocal)];
+        if (!t?.filename) return;
+        if (!confirm(`Удалить файл «${t.title}» с ПК?`)) return;
+        try {
+          const res = await fetch(`/api/library/${encodeURIComponent(t.filename)}`, { method: 'DELETE' });
+          if (!res.ok) throw new Error('Не удалось удалить файл');
+          toast(`Удалён файл: ${t.title}`, 'ok');
+          loadLocalFiles();
+        } catch (err) {
+          toast(err.message, 'err');
+        }
+        return;
+      }
+
       const playBtn = e.target.closest('[data-play-row]');
       if (playBtn) {
+        consecutiveSkipCount = 0;
+        pendingSeekFrac = null;
         const idx = Number(playBtn.dataset.playRow);
         const t = tracks[idx];
         if (!t) return;
@@ -1290,6 +1354,7 @@
     control('eq', { enabled: true, preset: key, bands: eqState.bands });
   });
 
+  let eqSendTimer = null;
   $('eqSlidersGrid').addEventListener('input', (e) => {
     const sl = e.target.closest('[data-eq-band]');
     if (!sl) return;
@@ -1299,7 +1364,10 @@
     eqState.bands[idx] = Number(sl.value);
     applyEqToFilters(true);
     renderEqUi();
-    control('eq', { enabled: true, preset: 'custom', bands: eqState.bands });
+    if (eqSendTimer) clearTimeout(eqSendTimer);
+    eqSendTimer = setTimeout(() => {
+      control('eq', { enabled: true, preset: 'custom', bands: eqState.bands });
+    }, 90);
   });
 
   // ---------- SoundCloud Account Login / Logout ----------
@@ -1323,9 +1391,15 @@
   $('scLoginBtn').addEventListener('click', triggerLogin);
   $('heroLoginBtn').addEventListener('click', triggerLogin);
   $('scLogoutBtn').addEventListener('click', async () => {
+    if (!confirm('Выйти из аккаунта SoundCloud?')) return;
     await fetch('/api/sc/logout', { method: 'POST' });
     likesTracks = [];
+    likedIds.clear();
     feedTracks = [];
+    myPlaylists = [];
+    currentPlaylist = { title: '', artist: '', artwork: null, tracks: [] };
+    $('scUserAvatar').removeAttribute('src');
+    updateLikesStatsUi();
     toast('Вышел из аккаунта SoundCloud');
     loadRecs();
   });
@@ -1752,13 +1826,19 @@
   $('dropzone').addEventListener('drop', (e) => { e.preventDefault(); $('dropzone').classList.remove('drag'); uploadFiles(e.dataTransfer.files); });
 
   // ---------- Bottom Player Bar Controls ----------
-  $('playPauseBtn').addEventListener('click', () => control('toggle'));
-  $('prevBtn').addEventListener('click', () => control('prev'));
-  $('nextBtn').addEventListener('click', () => control('next'));
+  $('playPauseBtn').addEventListener('click', () => { consecutiveSkipCount = 0; control('toggle'); });
+  $('prevBtn').addEventListener('click', () => { consecutiveSkipCount = 0; control('prev'); });
+  $('nextBtn').addEventListener('click', () => { consecutiveSkipCount = 0; control('next'); });
   $('shuffleBtn').addEventListener('click', () => control('shuffle'));
   $('repeatBtn').addEventListener('click', () => control('repeat'));
   $('muteBtn').addEventListener('click', () => control('mute'));
-  $('volBar').addEventListener('input', () => control('volume', { volume: Number($('volBar').value) }));
+  let volSendTimer = null;
+  $('volBar').addEventListener('input', () => {
+    const v = Number($('volBar').value);
+    if (state) { state.volume = v; state.muted = false; applyVolume(); }
+    if (volSendTimer) clearTimeout(volSendTimer);
+    volSendTimer = setTimeout(() => control('volume', { volume: v }), 75);
+  });
 
   $('seekBar').addEventListener('input', () => {
     isSeeking = true;
@@ -1791,17 +1871,31 @@
 
   $('queueList').addEventListener('click', (e) => {
     const p = e.target.closest('[data-q-play]');
-    if (p) return control('playIndex', { index: Number(p.dataset.qPlay) });
+    if (p) { consecutiveSkipCount = 0; return control('playIndex', { index: Number(p.dataset.qPlay) }); }
     const r = e.target.closest('[data-q-rm]');
     if (r) return control('removeTrack', { index: Number(r.dataset.qRm) });
   });
   $('clearQueueBtn').addEventListener('click', () => control('clearQueue'));
 
-  // Spacebar play/pause when not typing
+  // Keyboard shortcuts: Space (play/pause), Escape (close drawers), Left/Right (±5s seek)
   window.addEventListener('keydown', (e) => {
-    if (e.code === 'Space' && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) {
+    if (e.code === 'Escape') {
+      closeDrawers();
+      return;
+    }
+    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
+    if (e.code === 'Space') {
       e.preventDefault();
       control('toggle');
+    } else if (e.code === 'ArrowRight') {
+      e.preventDefault();
+      const curPos = Number($('seekBar').value) || 0;
+      const maxDur = Number($('seekBar').max) || 0;
+      if (maxDur > 0) control('seek', { position: Math.min(maxDur, curPos + 5) });
+    } else if (e.code === 'ArrowLeft') {
+      e.preventDefault();
+      const curPos = Number($('seekBar').value) || 0;
+      control('seek', { position: Math.max(0, curPos - 5) });
     }
   });
 

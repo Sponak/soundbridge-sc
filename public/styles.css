@@ -744,3 +744,18 @@ body.remote-page { overflow: auto; }
   50% { box-shadow: 0 0 18px 2px rgba(56, 189, 248, 0.55); }
 }
 
+/* Responsive compact navbar so nothing clips at 980px-1280px window widths */
+@media (max-width: 1280px) {
+  .sc-navbar { gap: 8px; padding: 0 12px; }
+  .sc-logo span { display: none; }
+  .sc-nav-btn { padding: 0 10px; font-size: 13px; }
+  .sc-search-wrap { min-width: 140px; }
+  .sink-select { max-width: 130px; }
+  .nav-pill { padding: 0 9px; font-size: 12px; }
+}
+@media (max-width: 1080px) {
+  .sc-nav-btn { padding: 0 8px; font-size: 12.5px; }
+  .sink-select { max-width: 105px; }
+  .pb-now { max-width: 170px; min-width: 110px; }
+}
+
