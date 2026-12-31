@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#070a11" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>SoundBridge Пульт 🎧</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body class="remote-page">
+  <div class="remote-shell">
+    <!-- Sticky Header -->
+    <header class="remote-header">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <div class="brand-logo" style="width:34px;height:34px;font-size:18px;">🎧</div>
+        <div>
+          <div style="font-weight:800;font-size:15px;">SoundBridge <span class="ny-pill">2027</span></div>
+          <div id="pcStatusText" style="font-size:11.5px;color:var(--text-muted);">Подключение к ПК...</div>
+        </div>
+      </div>
+      <span class="dot" id="pcStatusDot"></span>
+    </header>
+
+    <main class="remote-main">
+      <!-- Warning if PC tab is not open or locked -->
+      <div id="pcWarn" class="remote-card hidden" style="border-color:rgba(251,191,36,0.45);background:rgba(251,191,36,0.1);font-size:13px;">
+        ⚠️ <span id="pcWarnText">Открой SoundBridge на ПК, чтобы звук шёл в наушники.</span>
+      </div>
+
+      <!-- TAB 1: PLAYER -->
+      <section class="remote-section active" id="sec-player">
+        <div class="remote-cover" id="rCover">🎵</div>
+        <div style="text-align:center;margin-bottom:14px;">
+          <div class="source-badge" id="rBadge">Наушники ПК</div>
+          <div class="track-title" id="rTitle" style="font-size:19px;">Ничего не играет</div>
+          <div class="track-artist" id="rArtist">Выбери SoundCloud или файл во вкладках ниже</div>
+        </div>
+
+        <div class="progress-row" style="margin-bottom:16px;">
+          <span class="time-label" id="rCur">0:00</span>
+          <input type="range" id="rSeek" min="0" max="100" value="0" step="0.5" />
+          <span class="time-label" id="rDur" style="text-align:right;">0:00</span>
+        </div>
+
+        <div style="display:flex;align-items:center;justify-content:center;gap:14px;margin-bottom:20px;">
+          <button class="btn-icon" id="rShuffle">🔀</button>
+          <button class="btn-icon" id="rPrev" style="width:46px;height:46px;font-size:18px;">⏮</button>
+          <button class="btn-play-main" id="rPlay" style="width:66px;height:66px;font-size:24px;">▶</button>
+          <button class="btn-icon" id="rNext" style="width:46px;height:46px;font-size:18px;">⏭</button>
+          <button class="btn-icon" id="rRepeat">🔁</button>
+        </div>
+
+        <div class="remote-card">
+          <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px;">
+            <button class="btn-icon" id="rMute" style="width:34px;height:34px;">🔊</button>
+            <input type="range" id="rVol" min="0" max="100" value="85" style="flex:1;" />
+            <span id="rVolVal" style="font-size:12.5px;color:var(--text-muted);min-width:34px;text-align:right;">85%</span>
+          </div>
+          <div style="font-size:12px;font-weight:700;color:var(--text-muted);margin-bottom:8px;">🎚 Эквалайзер на ПК</div>
+          <div class="chips" id="rEqChips" style="margin-bottom:0;">
+            <button class="chip" data-req="auto">✨ Авто ИИ</button>
+            <button class="chip" data-req="bass">🔥 Bass</button>
+            <button class="chip" data-req="phonk">⚡ Phonk</button>
+            <button class="chip" data-req="hiphop">🎤 Рэп</button>
+            <button class="chip" data-req="electronic">🎛 EDM</button>
+            <button class="chip" data-req="vocal">🎙 Вокал</button>
+            <button class="chip" data-req="chill">🌙 Ночной</button>
+            <button class="chip" data-req="flat">⚪ Выкл</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: SOUNDCLOUD -->
+      <section class="remote-section" id="sec-sc">
+        <div class="remote-card">
+          <div style="font-weight:700;font-size:14px;margin-bottom:6px;">🔀 Мои любимые (Умная перемешка)</div>
+          <p style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">
+            Играет твои любимые треки из SoundCloud на ПК без повторов прослушанных!
+          </p>
+          <div style="display:flex;gap:8px;">
+            <button class="btn btn-sc" id="rSmartShuffleAllBtn" style="flex:1;padding:11px;">🔀 Перемешать ВСЕ</button>
+            <button class="btn" id="rSmartShuffleLikesBtn" style="flex:1;padding:11px;">✨ Только новые</button>
+          </div>
+        </div>
+
+        <div class="remote-card">
+          <div style="font-weight:700;font-size:14px;margin-bottom:8px;">🔗 Ссылка из приложения SoundCloud</div>
+          <p style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">
+            В SoundCloud на телефоне нажми «Поделиться → Скопировать ссылку» и вставь сюда — заиграет в наушниках ПК!
+          </p>
+          <div style="display:flex;gap:8px;">
+            <input type="text" id="rLinkInput" placeholder="https://on.soundcloud.com/..." />
+            <button class="btn btn-sc" id="rLinkPlayBtn">▶</button>
+          </div>
+        </div>
+
+        <div class="remote-card">
+          <div style="font-weight:700;font-size:14px;margin-bottom:8px;">☁️ Поиск по SoundCloud</div>
+          <div style="display:flex;gap:8px;margin-bottom:10px;">
+            <input type="search" id="rSearchInput" placeholder="Артист или название трека..." />
+            <button class="btn btn-sc" id="rSearchBtn">Найти</button>
+          </div>
+          <div class="chips" id="rChips">
+            <button class="chip" data-q="phonk">🔥 Phonk</button>
+            <button class="chip" data-q="new year mix">🎄 2027 Mix</button>
+            <button class="chip" data-q="lofi chill">🌙 Lo-Fi</button>
+            <button class="chip" data-q="deep house">🚗 House</button>
+          </div>
+          <div class="track-list" id="rScResults">
+            <div class="empty-state">Найди любой трек SoundCloud и нажми на него — он сразу заиграет на ПК!</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: PHONE FILES -->
+      <section class="remote-section" id="sec-files">
+        <div class="remote-card" style="text-align:center;">
+          <div style="font-size:34px;margin-bottom:6px;">📲 ➔ 🎧</div>
+          <div style="font-weight:700;font-size:15px;">Отправить треки с телефона на ПК</div>
+          <p style="font-size:12.5px;color:var(--text-muted);margin:6px 0 14px;">
+            Выбери MP3, M4A, FLAC или WAV на телефоне — они мгновенно заиграют в наушниках ПК.
+          </p>
+          <button class="btn btn-sc" id="rPickFileBtn" style="width:100%;padding:13px;">📂 Выбрать музыку с телефона</button>
+          <input type="file" id="rFileInput" accept="audio/*" multiple class="hidden" />
+          <div id="rUploadStatus" style="font-size:12.5px;color:var(--bt);margin-top:8px;"></div>
+        </div>
+
+        <div class="remote-card">
+          <div style="font-weight:700;font-size:14px;margin-bottom:10px;">Загруженные треки</div>
+          <div class="track-list" id="rLibList"></div>
+        </div>
+      </section>
+
+      <!-- TAB 4: BLUETOOTH -->
+      <section class="remote-section" id="sec-bt">
+        <div class="bt-card" id="rBtCard">
+          <div style="display:flex;align-items:center;justify-content:space-between;">
+            <div style="font-weight:800;font-size:15px;">🔵 Весь звук с телефона → в ПК</div>
+            <button class="btn btn-sm" id="rBtRefresh">↻</button>
+          </div>
+          <p style="font-size:12.5px;color:var(--text-muted);margin-top:6px;">
+            Подключи Bluetooth-приёмник на ПК, и ты сможешь слушать родное приложение SoundCloud (и любой другой звук с телефона) прямо в наушниках ПК!
+          </p>
+          <div id="rBtActive" class="hidden" style="margin-top:12px;padding:10px 12px;border-radius:10px;background:rgba(16,185,129,0.18);border:1px solid rgba(52,211,153,0.45);">
+            <div style="font-weight:700;color:#6ee7b7;">🔊 Bluetooth-аудио активно!</div>
+            <div id="rBtActiveName" style="font-size:12.5px;margin-top:2px;"></div>
+            <button class="btn btn-danger btn-sm" id="rBtDisconnect" style="width:100%;margin-top:8px;">Отключить</button>
+          </div>
+          <div id="rBtList" style="margin-top:10px;"></div>
+        </div>
+      </section>
+
+      <!-- TAB 5: QUEUE -->
+      <section class="remote-section" id="sec-queue">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
+          <div style="font-weight:700;font-size:15px;">Очередь на ПК <span id="rQueueCount" style="color:var(--text-muted);">(0)</span></div>
+          <button class="btn btn-sm btn-danger" id="rClearQueue">Очистить</button>
+        </div>
+        <div class="track-list" id="rQueueList"></div>
+      </section>
+    </main>
+
+    <!-- Bottom Tab Bar -->
+    <nav class="bottom-nav">
+      <button class="nav-item active" data-sec="player"><span class="ico">🎧</span>Плеер</button>
+      <button class="nav-item" data-sec="sc"><span class="ico">☁️</span>SoundCloud</button>
+      <button class="nav-item" data-sec="files"><span class="ico">📂</span>Файлы</button>
+      <button class="nav-item" data-sec="bt"><span class="ico">🔵</span>Bluetooth</button>
+      <button class="nav-item" data-sec="queue"><span class="ico">🎶</span>Очередь</button>
+    </nav>
+  </div>
+
+  <div class="toast-container" id="toasts" style="bottom:86px;right:14px;left:14px;"></div>
+  <script src="/remote.js"></script>
+</body>
+</html>

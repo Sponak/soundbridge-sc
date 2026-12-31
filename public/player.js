@@ -1,0 +1,1774 @@
+(() => {
+  const isDesktopApp = new URLSearchParams(location.search).get('desktop') === '1';
+  if (isDesktopApp) document.body.classList.add('desktop-app');
+
+  const $ = (id) => document.getElementById(id);
+  const audioEl = $('audioEl');
+  const canvas = $('visualizer');
+  const ctx2d = canvas.getContext('2d');
+
+  let ws = null;
+  let state = null;
+  let hls = null;
+  let lastLoadKey = null;
+  let loadSeq = 0;
+  let isLoadingTrack = false;
+  let audioUnlocked = isDesktopApp;
+  let isSeeking = false;
+  let usingWidget = false;
+
+  // Data caches
+  let playedSet = new Set();
+  let likesTracks = [];
+  let likesStats = { total: 0, played: 0, remaining: 0 };
+  let feedTracks = [];
+  let searchTracks = [];
+  let localTracks = [];
+  let currentPlaylist = { title: '', artist: '', artwork: null, tracks: [] };
+  let previousView = 'home';
+  let btDevices = [];
+  let networks = [];
+  let selectedNetIdx = 0;
+
+  // Web Audio API (10-Band EQ + Anti-Clipping Compressor + Live Auto-AI Analyzer)
+  const EQ_FREQS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+  const EQ_LABELS = ['32', '64', '125', '250', '500', '1K', '2K', '4K', '8K', '16K'];
+  const EQ_PRESETS = {
+    auto:       { label: '✨ Авто ИИ (под каждую песню)', short: 'Авто ИИ', ai: true, bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+    flat:       { label: '⚪ Ровный (Flat)',               short: 'Flat',    bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+    bass:       { label: '🔥 Bass Boost',                 short: 'Bass',    bands: [7, 6, 4, 1, 0, 0, 1, 2, 3, 2] },
+    phonk:      { label: '⚡ Phonk / Trap / 808',          short: 'Phonk',   bands: [8, 7, 3, -2, -1, 1, 3, 4, 3, 2] },
+    hiphop:     { label: '🎤 Рэп / Хип-Хоп',              short: 'Рэп',     bands: [6, 5, 2, 0, -1, 1, 2, 3, 2, 1] },
+    electronic: { label: '🎛 Электроника / DnB',           short: 'EDM',     bands: [6, 5, 2, -1, -2, 0, 2, 4, 5, 4] },
+    rock:       { label: '🎸 Рок / Метал',                short: 'Рок',     bands: [4, 3, 1, -1, -2, 1, 3, 4, 4, 3] },
+    vocal:      { label: '🎙 Чистый вокал / Поп',         short: 'Вокал',   bands: [-1, 0, 1, 2, 3, 4, 4, 3, 2, 1] },
+    chill:      { label: '🌙 Ночной / Lo-Fi',             short: 'Ночной',  bands: [3, 3, 2, 1, 0, -1, -2, -2, -3, -3] },
+    club:       { label: '🪩 Клуб / Объём',               short: 'Клуб',    bands: [6, 5, 3, 0, -1, 1, 2, 4, 5, 5] },
+    custom:     { label: '🎚 Своя настройка',             short: 'Своя',    bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+  };
+
+  let audioCtx = null;
+  let sourceNode = null;
+  let eqFilters = [];
+  let compressor = null;
+  let analyser = null;
+  let freqData = null;
+
+  // Local Auto-AI EQ state
+  let eqState = {
+    enabled: true,
+    preset: 'auto',
+    bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    aiSummary: 'Ожидание трека...',
+  };
+  let aiTrackUid = null;
+  let aiBaseBands = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  let aiBaseLabel = 'Универсальный баланс';
+  let aiSamples = { count: 0, sub: 0, low: 0, mid: 0, high: 0 };
+  let aiLastApplyTs = 0;
+
+  function toast(msg, kind = '') {
+    const box = $('toasts');
+    while (box.children.length >= 2) box.firstChild.remove();
+    const el = document.createElement('div');
+    el.className = `toast ${kind}`;
+    el.textContent = msg;
+    box.appendChild(el);
+    setTimeout(() => el.remove(), 3200);
+  }
+
+  function fmtTime(sec) {
+    if (!Number.isFinite(sec) || sec < 0) return '0:00';
+    const s = Math.floor(sec);
+    return `${Math.floor(s / 60)}:${(s % 60) < 10 ? '0' : ''}${s % 60}`;
+  }
+
+  function fmtPlays(n) {
+    if (!n) return '';
+    if (n >= 1e6) return (n / 1e6).toFixed(1) + 'M';
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K';
+    return String(n);
+  }
+
+  function escHtml(str) {
+    return String(str || '').replace(/[&<>"']/g, c => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]));
+  }
+
+  function trackKey(t) {
+    if (!t) return '';
+    if (t.source === 'soundcloud' && t.scId) return `sc:${t.scId}`;
+    if (t.source === 'local' && t.filename) return `local:${t.filename}`;
+    return t.uid || '';
+  }
+
+  // Deterministic SoundCloud-style waveform bars per track
+  function makeWaveformHtml(seedStr, progressFrac = 0) {
+    let h = 2166136261;
+    const s = String(seedStr || 'sc');
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    const bars = 46;
+    let html = '';
+    for (let i = 0; i < bars; i++) {
+      h ^= h << 13; h ^= h >>> 17; h ^= h << 5;
+      const pct = 22 + (Math.abs(h) % 78);
+      const lit = progressFrac > 0 && (i / bars) <= progressFrac ? ' lit' : '';
+      html += `<span class="sc-wave-bar${lit}" style="height:${pct}%"></span>`;
+    }
+    return html;
+  }
+
+  // ---------- Web Audio Pipeline (10-Band EQ + Soft Limiter + Analyzer) ----------
+  function ensureAudioGraph() {
+    if (audioCtx) {
+      if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+      return;
+    }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    audioCtx = new AC();
+    sourceNode = audioCtx.createMediaElementSource(audioEl);
+
+    eqFilters = EQ_FREQS.map((freq, idx) => {
+      const f = audioCtx.createBiquadFilter();
+      f.type = idx === 0 ? 'lowshelf' : idx === EQ_FREQS.length - 1 ? 'highshelf' : 'peaking';
+      f.frequency.value = freq;
+      f.Q.value = 1.35;
+      f.gain.value = 0;
+      return f;
+    });
+
+    // Soft mastering limiter prevents distortion/clipping when user boosts bass or highs
+    compressor = audioCtx.createDynamicsCompressor();
+    compressor.threshold.value = -4;
+    compressor.knee.value = 18;
+    compressor.ratio.value = 4;
+    compressor.attack.value = 0.005;
+    compressor.release.value = 0.14;
+
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 256;
+    analyser.smoothingTimeConstant = 0.8;
+    freqData = new Uint8Array(analyser.frequencyBinCount);
+
+    let node = sourceNode;
+    for (const f of eqFilters) {
+      node.connect(f);
+      node = f;
+    }
+    node.connect(compressor);
+    compressor.connect(analyser);
+    analyser.connect(audioCtx.destination);
+
+    applyEqToFilters(true);
+  }
+
+  function applyEqToFilters(instant = false) {
+    if (!eqFilters.length || !audioCtx) return;
+    const now = audioCtx.currentTime;
+    const active = Boolean(eqState.enabled);
+    for (let i = 0; i < eqFilters.length; i++) {
+      const target = active ? Math.max(-12, Math.min(12, Number(eqState.bands[i]) || 0)) : 0;
+      if (instant) {
+        eqFilters[i].gain.setValueAtTime(target, now);
+      } else {
+        eqFilters[i].gain.setTargetAtTime(target, now, 0.12);
+      }
+    }
+  }
+
+  // ---------- Lightweight Local Auto-AI Audio Classifier + Spectral Tuner ----------
+  function classifyTrackForAi(track) {
+    const text = `${track?.genre || ''} ${track?.title || ''} ${track?.artist || ''}`.toLowerCase();
+
+    // Already heavily bass-boosted tracks: protect clarity and prevent mud/clipping!
+    if (/bass\s*boost|earrape|extreme\s*bass/.test(text)) {
+      return { label: 'Bass Boosted (защита чистоты)', bands: [1, 1, 0, -3, -1, 1, 2, 3, 3, 2] };
+    }
+    if (/slowed|reverb|chopped/.test(text)) {
+      return { label: 'Slowed + Reverb (воздух и чистота)', bands: [3, 2, 0, -3, -2, 1, 2, 4, 5, 4] };
+    }
+    if (/sped\s*up|nightcore/.test(text)) {
+      return { label: 'Sped Up (мягкие верха + плотный низ)', bands: [4, 4, 2, 0, 0, 0, -1, -2, -2, -1] };
+    }
+    if (/phonk|brazilian|funk|memphis|drift|cowbell/.test(text)) {
+      return { label: 'Phonk / 808 (ударный низ + панч)', bands: [6, 5, 2, -2, -1, 1, 3, 3, 2, 2] };
+    }
+    if (/plugg|trap|drill|rap|hip[\s-]*hop|рэп|хип|underground|cloud/.test(text)) {
+      return { label: 'Рэп / Trap / Plugg (глубокий 808 + вокал)', bands: [5, 4, 2, -1, -1, 2, 3, 2, 2, 1] };
+    }
+    if (/dnb|drum|house|techno|trance|edm|electronic|dubstep|electro|hyperpop|hardstyle|club|rave/.test(text)) {
+      return { label: 'Электроника / Клуб (драйв + искристые верха)', bands: [5, 4, 2, -1, -2, 0, 2, 4, 4, 4] };
+    }
+    if (/rock|metal|punk|grunge|post-punk|постпанк|рок|метал|indie|alt/.test(text)) {
+      return { label: 'Рок / Инди (плотные гитары + чёткость)', bands: [3, 2, 1, -1, -1, 1, 3, 4, 3, 2] };
+    }
+    if (/lofi|lo-fi|chill|ambient|sleep|study|jazz|piano|acoustic|акустик/.test(text)) {
+      return { label: 'Lo-Fi / Chill (тёплая мягкость)', bands: [2, 2, 1, 1, 0, 1, 0, -1, -1, 1] };
+    }
+    if (/pop|vocal|r&b|rnb|soul|ballad|поп/.test(text)) {
+      return { label: 'Поп / Вокал (чистый голос + баланс)', bands: [2, 2, 1, 0, 1, 3, 3, 2, 2, 2] };
+    }
+    return { label: 'Адаптивный профиль', bands: [3, 2, 1, -1, 0, 1, 2, 2, 2, 2] };
+  }
+
+  function resetAiForTrack(track) {
+    aiTrackUid = track ? track.uid : null;
+    aiSamples = { count: 0, sub: 0, low: 0, mid: 0, high: 0 };
+    aiLastApplyTs = 0;
+
+    if (!track) {
+      aiBaseLabel = 'Ожидание трека...';
+      aiBaseBands = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+      if (eqState.preset === 'auto') {
+        eqState.aiSummary = 'Включи трек — ИИ подберёт эквалайзер автоматически.';
+        renderEqUi();
+      }
+      return;
+    }
+
+    const cls = classifyTrackForAi(track);
+    aiBaseLabel = cls.label;
+    aiBaseBands = [...cls.bands];
+
+    if (eqState.enabled && eqState.preset === 'auto') {
+      eqState.bands = [...aiBaseBands];
+      eqState.aiSummary = `${aiBaseLabel} · слушаю спектр трека...`;
+      applyEqToFilters(false);
+      renderEqUi();
+    }
+  }
+
+  function updateAutoAiFromSpectrum() {
+    if (!analyser || !freqData || audioEl.paused || !audioCtx) return;
+
+    // Bin width = sampleRate / fftSize (e.g. 48000 / 256 = 187.5 Hz/bin)
+    const binHz = audioCtx.sampleRate / analyser.fftSize;
+    const avgRange = (hzStart, hzEnd) => {
+      const i0 = Math.max(0, Math.floor(hzStart / binHz));
+      const i1 = Math.min(freqData.length - 1, Math.max(i0, Math.ceil(hzEnd / binHz)));
+      let sum = 0;
+      for (let i = i0; i <= i1; i++) sum += freqData[i];
+      return (sum / (i1 - i0 + 1)) / 255;
+    };
+
+    const sub = avgRange(20, 220);
+    const low = avgRange(220, 750);
+    const mid = avgRange(750, 3800);
+    const high = avgRange(3800, 16000);
+
+    // Update live zone bars if EQ drawer is visible
+    if (!$('drawer-eq').classList.contains('hidden')) {
+      $('aiZoneSub').style.width = `${Math.round(sub * 100)}%`;
+      $('aiZoneLow').style.width = `${Math.round(low * 100)}%`;
+      $('aiZoneMid').style.width = `${Math.round(mid * 100)}%`;
+      $('aiZoneHigh').style.width = `${Math.round(high * 100)}%`;
+    }
+
+    // Ignore silence / quiet intros
+    const totalEnergy = sub + low + mid + high;
+    if (totalEnergy < 0.25) return;
+
+    // Exponential moving average so AI adapts smoothly without jitter
+    const alpha = aiSamples.count < 40 ? 0.14 : 0.03;
+    if (aiSamples.count === 0) {
+      aiSamples.sub = sub;
+      aiSamples.low = low;
+      aiSamples.mid = mid;
+      aiSamples.high = high;
+    } else {
+      aiSamples.sub += (sub - aiSamples.sub) * alpha;
+      aiSamples.low += (low - aiSamples.low) * alpha;
+      aiSamples.mid += (mid - aiSamples.mid) * alpha;
+      aiSamples.high += (high - aiSamples.high) * alpha;
+    }
+    aiSamples.count++;
+
+    if (!eqState.enabled || eqState.preset !== 'auto') return;
+
+    const now = performance.now();
+    // Apply refined spectral adjustment every ~900ms after gathering initial audio
+    if (aiSamples.count >= 24 && (now - aiLastApplyTs) > 900) {
+      aiLastApplyTs = now;
+      const tot = aiSamples.sub + aiSamples.low + aiSamples.mid + aiSamples.high + 0.001;
+      const rSub = aiSamples.sub / tot;
+      const rLow = aiSamples.low / tot;
+      const rMid = aiSamples.mid / tot;
+      const rHigh = aiSamples.high / tot;
+
+      // Perceptual headphone target ratios (modern warm-clear curve)
+      const dSub = Math.max(-3.5, Math.min(4.0, (0.37 - rSub) * 18));
+      const dMud = Math.max(-3.5, Math.min(1.5, (0.26 - rLow) * 14));
+      const dMid = Math.max(-2.0, Math.min(3.0, (0.22 - rMid) * 14));
+      const dHigh = Math.max(-2.5, Math.min(4.0, (0.15 - rHigh) * 20));
+
+      const deltas = [
+        dSub * 0.95,
+        dSub * 0.85,
+        dSub * 0.45 + dMud * 0.3,
+        dMud,
+        dMud * 0.65 + dMid * 0.2,
+        dMid * 0.85,
+        dMid * 0.9,
+        dHigh * 0.75 + dMid * 0.25,
+        dHigh * 0.95,
+        dHigh * 0.85,
+      ];
+
+      const refined = aiBaseBands.map((base, idx) =>
+        Math.round(Math.max(-9, Math.min(9, base + deltas[idx])) * 2) / 2
+      );
+
+      eqState.bands = refined;
+      applyEqToFilters(false);
+
+      // Build human-friendly Russian explanation of what the AI tuned
+      const notes = [];
+      if (dSub > 1.0) notes.push('+саб-бас');
+      else if (dSub < -1.0) notes.push('сглажен бас');
+      if (dMud < -0.9) notes.push('убрана мутность');
+      if (dMid > 0.9) notes.push('+вокал');
+      if (dHigh > 1.0) notes.push('+воздух верхов');
+      else if (dHigh < -0.9) notes.push('мягкие верха');
+
+      eqState.aiSummary = notes.length
+        ? `${aiBaseLabel} · ИИ подстроил: ${notes.join(', ')}`
+        : `${aiBaseLabel} · оптимальный баланс`;
+      renderEqSlidersOnly();
+      if ($('eqAiSummary')) $('eqAiSummary').textContent = eqState.aiSummary;
+    }
+  }
+
+  function markUnlocked() {
+    ensureAudioGraph();
+    if (!audioUnlocked) {
+      audioUnlocked = true;
+      sendWs({ type: 'pc_unlocked', unlocked: true });
+    }
+  }
+
+  window.addEventListener('pointerdown', () => {
+    if (!audioUnlocked) markUnlocked();
+  }, { passive: true });
+
+  // Headphone Output Selector
+  async function loadAudioOutputs() {
+    if (!navigator.mediaDevices?.enumerateDevices || typeof audioEl.setSinkId !== 'function') return;
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const outputs = devices.filter(d => d.kind === 'audiooutput' && d.label);
+      if (!outputs.length) return;
+      $('sinkSelect').innerHTML = '';
+      outputs.forEach(d => {
+        const opt = document.createElement('option');
+        opt.value = d.deviceId;
+        opt.textContent = `🎧 ${d.label}`;
+        $('sinkSelect').appendChild(opt);
+      });
+    } catch {}
+  }
+  loadAudioOutputs();
+  $('sinkSelect').addEventListener('change', async () => {
+    if (typeof audioEl.setSinkId !== 'function') return;
+    try {
+      await audioEl.setSinkId($('sinkSelect').value);
+      toast('Наушники переключены!', 'ok');
+    } catch (e) {
+      toast('Ошибка выбора вывода: ' + e.message, 'err');
+    }
+  });
+
+  // Visualizer behind bottom scrubber
+  function drawVisualizer() {
+    requestAnimationFrame(drawVisualizer);
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx2d.clearRect(0, 0, w, h);
+    if (!analyser || !freqData || audioEl.paused) return;
+    analyser.getByteFrequencyData(freqData);
+    updateAutoAiFromSpectrum();
+    const bars = 44;
+    const gap = 3;
+    const bw = (w - gap * (bars - 1)) / bars;
+    for (let i = 0; i < bars; i++) {
+      const idx = Math.min(freqData.length - 1, Math.floor((i / bars) * freqData.length * 0.85));
+      const bh = Math.max(2, (freqData[idx] / 255) * h);
+      ctx2d.fillStyle = '#ff5500';
+      ctx2d.fillRect(i * (bw + gap), h - bh, bw, bh);
+    }
+  }
+  drawVisualizer();
+
+  // ---------- WebSocket Sync ----------
+  function sendWs(obj) {
+    if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
+  }
+  function control(action, extra = {}) {
+    markUnlocked();
+    sendWs({ type: 'control', action, ...extra });
+  }
+
+  function connectWs() {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    ws = new WebSocket(`${proto}//${location.host}/ws`);
+    ws.onopen = () => sendWs({ type: 'register', role: 'pc', audioUnlocked });
+
+    ws.onmessage = (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+
+      if (msg.type === 'state') {
+        const prevUserId = state?.scUser?.id || null;
+        state = msg.state;
+        if (msg.event?.kind === 'played_marked' && msg.event.trackKey) {
+          playedSet.add(msg.event.trackKey);
+          updateLikesStatsUi();
+          refreshActiveTrackMarks();
+        }
+        if (msg.event?.kind === 'history_reset') {
+          playedSet.clear();
+          updateLikesStatsUi();
+          refreshActiveTrackMarks();
+        }
+        if (msg.event?.kind === 'queue_cycle_complete') {
+          toast('Все треки в круге прослушаны! Нажми «Перемешать новые» для нового круга.', 'ok');
+        }
+        if (msg.event?.kind === 'auth' || (state.scUser?.id || null) !== prevUserId) {
+          onAuthStateUpdated();
+        }
+        if (msg.event?.kind === 'update_available') {
+          toast('✨ Доступно обновление SoundBridge — нажми «🔄 Обновить» вверху!', 'ok');
+        }
+        renderState();
+        syncTrackIfNeeded();
+      } else if (msg.type === 'command') {
+        handleCommand(msg);
+      }
+    };
+    ws.onclose = () => setTimeout(connectWs, 1500);
+  }
+  connectWs();
+
+  // ---------- Audio Playback Engine ----------
+  function destroyHls() {
+    if (hls) { hls.destroy(); hls = null; }
+  }
+  function hideWidgetFallback() {
+    usingWidget = false;
+    $('scWidgetWrap').classList.remove('visible');
+    $('scWidgetWrap').innerHTML = '';
+  }
+  function showWidgetFallback(permalinkUrl) {
+    destroyHls();
+    audioEl.pause();
+    audioEl.removeAttribute('src');
+    usingWidget = true;
+    const src = `https://w.soundcloud.com/player/?url=${encodeURIComponent(permalinkUrl)}&color=%23ff5500&auto_play=true&hide_related=true&show_comments=false&show_user=true`;
+    $('scWidgetWrap').innerHTML = `<iframe allow="autoplay" src="${src}"></iframe>`;
+    $('scWidgetWrap').classList.add('visible');
+  }
+
+  async function loadCurrentTrack(autoplay = true, force = false) {
+    if (!state || state.currentIndex < 0 || !state.queue[state.currentIndex]) {
+      stopPlayback();
+      return;
+    }
+    const track = state.queue[state.currentIndex];
+    const key = `${track.uid}:${state.playNonce}`;
+    if (!force && key === lastLoadKey) return;
+    lastLoadKey = key;
+    const mySeq = ++loadSeq;
+    isLoadingTrack = true;
+    resetAiForTrack(track);
+
+    hideWidgetFallback();
+    destroyHls();
+    audioEl.pause();
+    audioEl.removeAttribute('src');
+    try { audioEl.load(); } catch {}
+
+    try {
+      if (track.source === 'local') {
+        audioEl.src = track.streamUrl;
+        audioEl.load();
+      } else if (track.source === 'soundcloud') {
+        const res = await fetch(`/api/sc/stream/${encodeURIComponent(track.scId)}`);
+        const data = await res.json();
+        if (mySeq !== loadSeq) return;
+        if (!res.ok || !data.proxiedUrl) throw new Error(data.error || 'Поток недоступен');
+
+        if (data.protocol === 'hls' && window.Hls && window.Hls.isSupported()) {
+          const hlsInst = new window.Hls({
+            enableWorker: true,
+            lowLatencyMode: false,
+            startPosition: 0,
+            maxBufferLength: 30,
+          });
+          hls = hlsInst;
+
+          await new Promise((resolve, reject) => {
+            let settled = false;
+            const done = (fn, arg) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timeout);
+              fn(arg);
+            };
+            const timeout = setTimeout(() => done(reject, new Error('HLS timeout')), 12000);
+
+            hlsInst.on(window.Hls.Events.MEDIA_ATTACHED, () => {
+              if (mySeq !== loadSeq) return done(resolve);
+              hlsInst.loadSource(data.proxiedUrl);
+            });
+            hlsInst.on(window.Hls.Events.MANIFEST_PARSED, () => {
+              hlsInst.startLoad(0);
+              done(resolve);
+            });
+            hlsInst.on(window.Hls.Events.ERROR, (_, errData) => {
+              if (!errData.fatal) return;
+              if (errData.type === window.Hls.ErrorTypes.MEDIA_ERROR) {
+                try { hlsInst.recoverMediaError(); return; } catch {}
+              }
+              done(reject, new Error(errData.details || 'HLS error'));
+            });
+            hlsInst.attachMedia(audioEl);
+          });
+          if (mySeq !== loadSeq) return;
+        } else {
+          audioEl.src = data.proxiedUrl;
+          audioEl.load();
+        }
+      }
+
+      if (mySeq !== loadSeq) return;
+      isLoadingTrack = false;
+      applyVolume();
+      if (autoplay || state?.isPlaying) {
+        await safePlay(mySeq);
+      }
+    } catch (err) {
+      if (mySeq !== loadSeq) return;
+      isLoadingTrack = false;
+      if (track.source === 'soundcloud' && track.permalinkUrl) {
+        showWidgetFallback(track.permalinkUrl);
+      } else {
+        toast('Ошибка воспроизведения: ' + err.message, 'err');
+      }
+    }
+  }
+
+  async function safePlay(expectedSeq = loadSeq) {
+    if (usingWidget || expectedSeq !== loadSeq) return;
+    ensureAudioGraph();
+    if (audioCtx && audioCtx.state === 'suspended') {
+      try { await audioCtx.resume(); } catch {}
+    }
+
+    const attempt = async () => {
+      if (expectedSeq !== loadSeq || !state?.isPlaying) return true;
+      try {
+        await audioEl.play();
+        markUnlocked();
+        return true;
+      } catch (err) {
+        return false;
+      }
+    };
+
+    if (await attempt()) return;
+
+    // Wait for audio buffer (canplay) and retry cleanly so track switches never stall!
+    await new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        audioEl.removeEventListener('canplay', onReady);
+        audioEl.removeEventListener('loadeddata', onReady);
+        clearTimeout(t1);
+        clearTimeout(t2);
+        resolve();
+      };
+      const onReady = async () => {
+        if (await attempt()) finish();
+      };
+      audioEl.addEventListener('canplay', onReady);
+      audioEl.addEventListener('loadeddata', onReady);
+      const t1 = setTimeout(onReady, 350);
+      const t2 = setTimeout(async () => { await attempt(); finish(); }, 1500);
+    });
+  }
+
+  function stopPlayback() {
+    loadSeq++;
+    isLoadingTrack = false;
+    lastLoadKey = null;
+    hideWidgetFallback();
+    destroyHls();
+    audioEl.pause();
+    audioEl.removeAttribute('src');
+  }
+
+  function applyVolume() {
+    if (!state) return;
+    audioEl.volume = state.muted ? 0 : Math.max(0, Math.min(1, state.volume / 100));
+    applyEqToFilters(false);
+  }
+
+  function syncEqFromServer(srvEq) {
+    if (!srvEq) return;
+    const presetChanged = srvEq.preset !== eqState.preset;
+    const enabledChanged = srvEq.enabled !== eqState.enabled;
+    eqState.enabled = Boolean(srvEq.enabled);
+    eqState.preset = srvEq.preset || 'auto';
+
+    if (eqState.preset === 'auto') {
+      if (presetChanged || enabledChanged) {
+        const cur = state?.currentIndex >= 0 ? state.queue[state.currentIndex] : null;
+        resetAiForTrack(cur);
+      }
+    } else if (EQ_PRESETS[eqState.preset] && eqState.preset !== 'custom') {
+      eqState.bands = [...EQ_PRESETS[eqState.preset].bands];
+    } else if (Array.isArray(srvEq.bands) && srvEq.bands.length === 10) {
+      eqState.bands = srvEq.bands.map(v => Number(v) || 0);
+    }
+    applyEqToFilters(false);
+    renderEqUi();
+  }
+
+  function syncTrackIfNeeded() {
+    if (!state) return;
+    applyVolume();
+    if (state.currentIndex < 0) {
+      if (lastLoadKey) stopPlayback();
+      return;
+    }
+    const cur = state.queue[state.currentIndex];
+    if (!cur) return;
+    const key = `${cur.uid}:${state.playNonce}`;
+    if (key !== lastLoadKey) loadCurrentTrack(state.isPlaying);
+  }
+
+  function handleCommand(msg) {
+    if (msg.cmd === 'load_current') loadCurrentTrack(Boolean(msg.autoplay));
+    else if (msg.cmd === 'play') safePlay();
+    else if (msg.cmd === 'pause') audioEl.pause();
+    else if (msg.cmd === 'stop') stopPlayback();
+    else if (msg.cmd === 'seek' && Number.isFinite(msg.position) && !usingWidget) {
+      try { audioEl.currentTime = msg.position; } catch {}
+    } else if (msg.cmd === 'volume') applyVolume();
+    else if (msg.cmd === 'eq' && msg.eq) syncEqFromServer(msg.eq);
+  }
+
+  let lastProgressSent = 0;
+  audioEl.addEventListener('timeupdate', () => {
+    if (isLoadingTrack) return;
+    const pos = audioEl.currentTime || 0;
+    const dur = Number.isFinite(audioEl.duration) && audioEl.duration > 0
+      ? audioEl.duration
+      : ((state?.queue[state?.currentIndex]?.durationMs || 0) / 1000);
+
+    if (!isSeeking) {
+      $('curTime').textContent = fmtTime(pos);
+      $('durTime').textContent = fmtTime(dur);
+      $('seekBar').max = dur || 100;
+      $('seekBar').value = pos;
+    }
+
+    const now = Date.now();
+    if (now - lastProgressSent > 700) {
+      lastProgressSent = now;
+      sendWs({ type: 'pc_progress', position: pos, duration: dur, isPlaying: !audioEl.paused });
+      updateActiveRowWaveform(dur > 0 ? pos / dur : 0);
+    }
+  });
+
+  audioEl.addEventListener('ended', () => sendWs({ type: 'pc_ended' }));
+
+  function updateActiveRowWaveform(frac) {
+    document.querySelectorAll('.sc-row.playing .sc-wave').forEach(w => {
+      const bars = w.children;
+      const litCount = Math.floor(bars.length * frac);
+      for (let i = 0; i < bars.length; i++) {
+        bars[i].classList.toggle('lit', i <= litCount);
+      }
+    });
+  }
+
+  // ---------- Render Global State ----------
+  function renderState() {
+    if (!state) return;
+
+    // Account UI
+    const u = state.scUser;
+    $('appUpdateBtn')?.classList.toggle('hidden', !state.updateAvailable?.available);
+    $('scLoginBtn').classList.toggle('hidden', Boolean(u));
+    $('scUserPill').classList.toggle('hidden', !u);
+    $('loginPromoBanner').classList.toggle('hidden', Boolean(u));
+    $('homeQuickLogged').classList.toggle('hidden', !u);
+    if (u) {
+      $('scUserName').textContent = u.username;
+      $('scUserAvatar').src = u.avatar || '';
+    }
+
+    // Remote status
+    const rc = state.remotesCount || 0;
+    $('remoteDot').className = rc > 0 ? 'dot green' : 'dot';
+    $('remoteConnectedLabel').textContent = `Подключено телефонов по Wi-Fi: ${rc}`;
+
+    // Bluetooth
+    renderBtState(state.bluetooth);
+
+    // Bottom Player
+    const cur = state.currentIndex >= 0 ? state.queue[state.currentIndex] : null;
+    const btConn = state.bluetooth?.status === 'connected';
+
+    if (btConn && !state.isPlaying) {
+      $('nowTitle').textContent = `Bluetooth: ${state.bluetooth.deviceName || 'Телефон'}`;
+      $('nowArtist').textContent = 'Звук с телефона → Наушники ПК';
+      $('nowArt').innerHTML = '📱';
+    } else if (cur) {
+      $('nowTitle').textContent = cur.title;
+      $('nowArtist').textContent = cur.artist;
+      $('nowArt').innerHTML = cur.artwork ? `<img src="${escHtml(cur.artwork)}" />` : (cur.source === 'local' ? '🎧' : '☁️');
+      $('nowLikeBtn').classList.toggle('liked', Boolean(cur.liked));
+      updateMediaSession(cur, state.isPlaying);
+    } else {
+      $('nowTitle').textContent = 'Выбери трек';
+      $('nowArtist').textContent = 'SoundBridge → Наушники ПК';
+      $('nowArt').innerHTML = '☁️';
+      $('nowLikeBtn').classList.remove('liked');
+      updateMediaSession(null, false);
+    }
+
+    $('playPauseBtn').textContent = state.isPlaying ? '⏸' : '▶';
+    $('shuffleBtn').classList.toggle('active', Boolean(state.shuffle));
+    $('shuffleBtn').title = state.shuffle
+      ? 'Умная перемешка без повторов: ВКЛ'
+      : 'Перемешка: ВЫКЛ';
+    $('repeatBtn').classList.toggle('active', state.repeat !== 'off');
+    $('repeatBtn').textContent = state.repeat === 'one' ? '🔂' : '🔁';
+    $('muteBtn').textContent = state.muted || state.volume === 0 ? '🔇' : state.volume < 45 ? '🔉' : '🔊';
+    $('volBar').value = state.volume;
+    if (state.eq) {
+      const needSync = state.eq.preset !== eqState.preset || state.eq.enabled !== eqState.enabled || (state.eq.preset === 'custom' && JSON.stringify(state.eq.bands) !== JSON.stringify(eqState.bands));
+      if (needSync) syncEqFromServer(state.eq);
+      else updateEqButtonLabel();
+    }
+
+    // Queue Drawer
+    $('queueCount').textContent = String(state.queue.length);
+    $('queueContextLabel').textContent = state.queueContextTitle || '';
+    renderQueueDrawer();
+    highlightPlayingRows();
+  }
+
+  function highlightPlayingRows() {
+    const cur = state?.currentIndex >= 0 ? state.queue[state.currentIndex] : null;
+    const curKey = trackKey(cur);
+    document.querySelectorAll('.sc-row[data-tkey]').forEach(row => {
+      const isNow = curKey && row.dataset.tkey === curKey;
+      row.classList.toggle('playing', Boolean(isNow));
+      const btn = row.querySelector('.sc-play-circle');
+      if (btn) btn.textContent = (isNow && state?.isPlaying) ? '⏸' : '▶';
+    });
+  }
+
+  function refreshActiveTrackMarks() {
+    document.querySelectorAll('.sc-row[data-tkey]').forEach(row => {
+      const isPlayed = playedSet.has(row.dataset.tkey);
+      row.classList.toggle('played-row', isPlayed);
+      const chip = row.querySelector('.played-chip');
+      if (chip) chip.classList.toggle('hidden', !isPlayed);
+    });
+  }
+
+  function renderQueueDrawer() {
+    const el = $('queueList');
+    if (!state?.queue?.length) {
+      el.innerHTML = '<div class="empty-state">Очередь пуста. Включи любой трек или нажми «Умная перемешка любимых»!</div>';
+      return;
+    }
+    el.innerHTML = state.queue.map((t, i) => {
+      const isCur = i === state.currentIndex;
+      const isPl = playedSet.has(trackKey(t));
+      return `
+        <div class="track-item ${isCur ? 'active' : ''}">
+          <div class="item-art">${t.artwork ? `<img src="${escHtml(t.artwork)}" />` : (t.source === 'local' ? '🎵' : '☁️')}</div>
+          <div class="item-info" data-q-play="${i}">
+            <div class="item-title">${isCur ? '▶ ' : ''}${escHtml(t.title)}</div>
+            <div class="item-sub">${escHtml(t.artist)}${isPl ? ' · ✓ прослушан' : ''}</div>
+          </div>
+          <button class="btn btn-sm" data-q-rm="${i}" title="Убрать">✕</button>
+        </div>
+      `;
+    }).join('');
+  }
+
+  // ---------- Reusable SoundCloud Track Row Renderer ----------
+  function renderTrackRows(container, tracks, listType) {
+    if (!tracks.length) {
+      container.innerHTML = '<div class="empty-state">Треков пока нет.</div>';
+      return;
+    }
+    const cur = state?.currentIndex >= 0 ? state.queue[state.currentIndex] : null;
+    const curKey = trackKey(cur);
+
+    container.innerHTML = tracks.map((t, i) => {
+      const tk = trackKey(t);
+      const isNow = curKey && tk === curKey;
+      const isPlayed = playedSet.has(tk);
+      const playsStr = fmtPlays(t.playbackCount);
+      return `
+        <div class="sc-row ${isNow ? 'playing' : ''} ${isPlayed ? 'played-row' : ''}" data-tkey="${escHtml(tk)}" data-list="${listType}" data-idx="${i}">
+          <div class="sc-row-art" data-play-row="${i}">
+            ${t.artwork ? `<img src="${escHtml(t.artwork)}" loading="lazy" />` : (t.source === 'local' ? '🎵' : '☁️')}
+          </div>
+          <button class="sc-play-circle" data-play-row="${i}" title="Воспроизвести">${isNow && state?.isPlaying ? '⏸' : '▶'}</button>
+          <div class="sc-row-body">
+            <div class="sc-row-top">
+              <div style="min-width:0;">
+                <div class="sc-row-artist">
+                  ${escHtml(t.artist)}${t.repostedBy ? ` · ↻ ${escHtml(t.repostedBy)}` : ''}${playsStr ? ` · ▶ ${playsStr}` : ''}
+                </div>
+                <div class="sc-row-title" data-play-row="${i}">${escHtml(t.title)}</div>
+              </div>
+              <span class="played-chip ${isPlayed ? '' : 'hidden'}">✓ Прослушано</span>
+            </div>
+            <div class="sc-wave">${makeWaveformHtml(tk, isNow ? 0.3 : 0)}</div>
+          </div>
+          <div class="sc-row-actions">
+            ${t.source === 'soundcloud' ? `<button class="icon-act ${t.liked ? 'liked' : ''}" data-like-row="${i}" title="Лайк в SoundCloud">♥</button>` : ''}
+            <button class="icon-act" data-add-row="${i}" title="В очередь">+</button>
+            <span class="sc-dur">${t.durationMs ? fmtTime(t.durationMs / 1000) : ''}</span>
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  function wireTrackListClicks(container, getTracks, contextTitle) {
+    container.addEventListener('click', async (e) => {
+      const tracks = getTracks();
+      const playBtn = e.target.closest('[data-play-row]');
+      if (playBtn) {
+        const idx = Number(playBtn.dataset.playRow);
+        const t = tracks[idx];
+        if (!t) return;
+        const cur = state?.currentIndex >= 0 ? state.queue[state.currentIndex] : null;
+        if (cur && trackKey(cur) === trackKey(t)) {
+          control('toggle');
+          return;
+        }
+        // Start playing this collection from clicked index
+        await fetch('/api/shuffle/play-collection', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ tracks, startIndex: idx, title: contextTitle, smartShuffle: false }),
+        });
+        return;
+      }
+
+      const addBtn = e.target.closest('[data-add-row]');
+      if (addBtn) {
+        const t = tracks[Number(addBtn.dataset.addRow)];
+        if (t) {
+          control('addTrack', { track: t, playNow: false });
+          toast(`В очереди: ${t.title}`, 'ok');
+        }
+        return;
+      }
+
+      const likeBtn = e.target.closest('[data-like-row]');
+      if (likeBtn) {
+        const idx = Number(likeBtn.dataset.likeRow);
+        const t = tracks[idx];
+        if (!t || !t.scId) return;
+        if (!state?.scUser) {
+          toast('Сначала войди в аккаунт SoundCloud', 'err');
+          return;
+        }
+        const nextLiked = !t.liked;
+        try {
+          const res = await fetch('/api/sc/like', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ trackId: t.scId, liked: nextLiked }),
+          });
+          if (!res.ok) throw new Error('Не удалось изменить лайк');
+          t.liked = nextLiked;
+          likeBtn.classList.toggle('liked', nextLiked);
+          toast(nextLiked ? `♥ Добавлено в любимые: ${t.title}` : `Убрано из любимых`, 'ok');
+        } catch (err) {
+          toast(err.message, 'err');
+        }
+      }
+    });
+  }
+
+  // ---------- Navigation & Views ----------
+  function showView(name) {
+    if (name !== 'playlist') previousView = name;
+    document.querySelectorAll('.view-section').forEach(s => s.classList.remove('active'));
+    $(`view-${name}`).classList.add('active');
+    document.querySelectorAll('.sc-nav-btn').forEach(b => b.classList.toggle('active', b.dataset.view === name));
+
+    if (name === 'library') {
+      if (state?.scUser && !likesTracks.length) loadLikes();
+      loadLocalFiles();
+    } else if (name === 'feed' && state?.scUser && !feedTracks.length) {
+      loadFeed();
+    }
+  }
+
+  document.querySelectorAll('.sc-nav-btn').forEach(b => b.addEventListener('click', () => showView(b.dataset.view)));
+  $('logoBtn').addEventListener('click', () => showView('home'));
+  $('backFromPlaylistBtn').addEventListener('click', () => showView(previousView || 'home'));
+
+  // Library Subtabs
+  document.querySelectorAll('.subtab').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.subtab').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      const t = btn.dataset.libtab;
+      $('libtab-likes').classList.toggle('hidden', t !== 'likes');
+      $('libtab-playlists').classList.toggle('hidden', t !== 'playlists');
+      $('libtab-files').classList.toggle('hidden', t !== 'files');
+      if (t === 'playlists' && state?.scUser) loadPlaylists();
+      if (t === 'files') loadLocalFiles();
+    });
+  });
+
+  // Drawers (toggleable; Queue & EQ stay non-blocking with zero blur!)
+  let activeDrawerId = null;
+  function openDrawer(id) {
+    if (activeDrawerId === id) {
+      closeDrawers();
+      return;
+    }
+    closeDrawers();
+    activeDrawerId = id;
+    const needsBackdrop = (id === 'drawer-bt' || id === 'drawer-remote');
+    $('drawerBackdrop').classList.toggle('hidden', !needsBackdrop);
+    $(id).classList.remove('hidden');
+    if (id === 'drawer-bt') loadBtDevices();
+    if (id === 'drawer-remote') loadServerInfo();
+  }
+  function closeDrawers() {
+    activeDrawerId = null;
+    $('drawerBackdrop').classList.add('hidden');
+    document.querySelectorAll('.drawer').forEach(d => d.classList.add('hidden'));
+  }
+  $('drawerBackdrop').addEventListener('click', closeDrawers);
+  document.querySelectorAll('[data-close-drawer]').forEach(b => b.addEventListener('click', closeDrawers));
+  $('openBtBtn').addEventListener('click', () => openDrawer('drawer-bt'));
+  $('heroBtBtn').addEventListener('click', () => openDrawer('drawer-bt'));
+  $('openRemoteBtn').addEventListener('click', () => openDrawer('drawer-remote'));
+  $('openQueueBtn').addEventListener('click', () => openDrawer('drawer-queue'));
+  $('openEqBtn').addEventListener('click', () => {
+    renderEqUi();
+    openDrawer('drawer-eq');
+  });
+
+  $('appUpdateBtn')?.addEventListener('click', async () => {
+    const btn = $('appUpdateBtn');
+    btn.disabled = true;
+    btn.textContent = '⏳ Обновляю...';
+    try {
+      const res = await fetch('/api/app/update', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json();
+      if (data.mode === 'reload') {
+        location.reload();
+      } else {
+        toast('Перезапускаю SoundBridge с обновлением...', 'ok');
+      }
+    } catch {
+      location.reload();
+    }
+  });
+
+  // ---------- Equalizer UI Wiring ----------
+  function buildEqControlsOnce() {
+    // Presets grid
+    const presetKeys = ['auto', 'flat', 'bass', 'phonk', 'hiphop', 'electronic', 'rock', 'vocal', 'chill', 'club', 'custom'];
+    $('eqPresetsGrid').innerHTML = presetKeys.map(key => {
+      const p = EQ_PRESETS[key];
+      const isAi = key === 'auto';
+      return `<button class="eq-preset-btn ${isAi ? 'ai-pill' : ''}" data-eq-preset="${key}">
+        <span>${p.label}</span>
+        ${isAi ? '<span style="font-size:11px;opacity:0.85;">Локальный ИИ</span>' : ''}
+      </button>`;
+    }).join('');
+
+    // 10 vertical sliders
+    $('eqSlidersGrid').innerHTML = EQ_FREQS.map((_, idx) => `
+      <div class="eq-band">
+        <span class="eq-band-val" id="eqVal-${idx}">0</span>
+        <div class="eq-band-slider-wrap">
+          <input type="range" id="eqSlider-${idx}" data-eq-band="${idx}" min="-12" max="12" step="0.5" value="0" />
+        </div>
+        <span class="eq-band-hz">${EQ_LABELS[idx]}</span>
+      </div>
+    `).join('');
+  }
+  buildEqControlsOnce();
+
+  function updateEqButtonLabel() {
+    const btn = $('openEqBtn');
+    if (!btn) return;
+    if (!eqState.enabled) {
+      btn.textContent = '🎚 EQ · Выкл';
+      btn.classList.remove('eq-on');
+      return;
+    }
+    const p = EQ_PRESETS[eqState.preset] || EQ_PRESETS.custom;
+    btn.textContent = `🎚 EQ · ${p.short}`;
+    btn.classList.toggle('eq-on', eqState.preset !== 'flat');
+  }
+
+  function renderEqSlidersOnly() {
+    for (let i = 0; i < 10; i++) {
+      const val = Number(eqState.bands[i]) || 0;
+      const sl = $(`eqSlider-${i}`);
+      const lbl = $(`eqVal-${i}`);
+      if (sl) sl.value = val;
+      if (lbl) lbl.textContent = val > 0 ? `+${val}` : String(val);
+    }
+  }
+
+  function renderEqUi() {
+    updateEqButtonLabel();
+    if ($('eqEnabledCheck')) $('eqEnabledCheck').checked = Boolean(eqState.enabled);
+    document.querySelectorAll('[data-eq-preset]').forEach(b => {
+      b.classList.toggle('active', b.dataset.eqPreset === eqState.preset);
+    });
+    const aiBox = $('eqAiBox');
+    if (aiBox) {
+      const isAi = eqState.enabled && eqState.preset === 'auto';
+      aiBox.classList.toggle('idle', !isAi);
+      $('eqAiSummary').textContent = isAi
+        ? eqState.aiSummary
+        : eqState.enabled
+          ? `Выбран пресет: ${(EQ_PRESETS[eqState.preset]?.label || 'Своя настройка')}. Нажми «✨ Авто ИИ», чтобы эквалайзер сам подстраивался под каждую песню.`
+          : 'Эквалайзер выключен — звук идёт без обработки.';
+    }
+    renderEqSlidersOnly();
+  }
+
+  $('eqEnabledCheck').addEventListener('change', () => {
+    eqState.enabled = $('eqEnabledCheck').checked;
+    applyEqToFilters(false);
+    renderEqUi();
+    control('eq', { enabled: eqState.enabled, preset: eqState.preset, bands: eqState.bands });
+  });
+
+  $('eqResetBtn').addEventListener('click', () => {
+    eqState.enabled = true;
+    eqState.preset = 'flat';
+    eqState.bands = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    applyEqToFilters(false);
+    renderEqUi();
+    control('eq', { enabled: true, preset: 'flat', bands: eqState.bands });
+  });
+
+  $('eqPresetsGrid').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-eq-preset]');
+    if (!btn) return;
+    const key = btn.dataset.eqPreset;
+    eqState.enabled = true;
+    eqState.preset = key;
+    if (key === 'auto') {
+      const cur = state?.currentIndex >= 0 ? state.queue[state.currentIndex] : null;
+      resetAiForTrack(cur);
+    } else if (key !== 'custom' && EQ_PRESETS[key]) {
+      eqState.bands = [...EQ_PRESETS[key].bands];
+      applyEqToFilters(false);
+    }
+    renderEqUi();
+    control('eq', { enabled: true, preset: key, bands: eqState.bands });
+  });
+
+  $('eqSlidersGrid').addEventListener('input', (e) => {
+    const sl = e.target.closest('[data-eq-band]');
+    if (!sl) return;
+    const idx = Number(sl.dataset.eqBand);
+    eqState.enabled = true;
+    eqState.preset = 'custom';
+    eqState.bands[idx] = Number(sl.value);
+    applyEqToFilters(true);
+    renderEqUi();
+    control('eq', { enabled: true, preset: 'custom', bands: eqState.bands });
+  });
+
+  // ---------- SoundCloud Account Login / Logout ----------
+  async function triggerLogin() {
+    toast('Открываю окно входа SoundCloud...');
+    try {
+      const res = await fetch('/api/sc/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      const data = await res.json();
+      if (data.ok && data.user) {
+        toast(`Добро пожаловать, ${data.user.username}! Загружаю твои треки и реки ☁️`, 'ok');
+      } else if (data.canceled) {
+        toast('Вход отменён');
+      } else if (data.error) {
+        toast(data.error, 'err');
+      }
+    } catch (err) {
+      toast('Ошибка входа: ' + err.message, 'err');
+    }
+  }
+
+  $('scLoginBtn').addEventListener('click', triggerLogin);
+  $('heroLoginBtn').addEventListener('click', triggerLogin);
+  $('scLogoutBtn').addEventListener('click', async () => {
+    await fetch('/api/sc/logout', { method: 'POST' });
+    likesTracks = [];
+    feedTracks = [];
+    toast('Вышел из аккаунта SoundCloud');
+    loadRecs();
+  });
+
+  function onAuthStateUpdated() {
+    loadRecs();
+    if (state?.scUser) {
+      loadLikes(false);
+      loadFeed();
+    } else {
+      $('likesList').innerHTML = '<div class="empty-state">Войди в SoundCloud, чтобы увидеть все твои любимые треки.</div>';
+      $('feedList').innerHTML = '<div class="empty-state">Войди в SoundCloud, чтобы увидеть свою ленту подписок.</div>';
+    }
+  }
+
+  // ---------- Load Recs ("Мои реки") ----------
+  let lastRecShelves = [];
+  let lastWaveTracks = [];
+
+  async function loadRecs() {
+    $('recsContainer').innerHTML = '<div class="empty-state">Загружаю рекомендации SoundCloud...</div>';
+    try {
+      const res = await fetch('/api/sc/recs');
+      const data = await res.json();
+      if (Array.isArray(data.playedKeys)) playedSet = new Set(data.playedKeys);
+
+      lastRecShelves = data.shelves || [];
+      lastWaveTracks = data.waveTracks || [];
+      const trending = data.trending || [];
+
+      let html = '';
+
+      // Personalized shelves (Mixed Selections)
+      lastRecShelves.forEach((shelf, sIdx) => {
+        html += `
+          <div class="section-head">
+            <div>
+              <h3>${escHtml(shelf.title)}</h3>
+              ${shelf.description ? `<div class="sub">${escHtml(shelf.description)}</div>` : ''}
+            </div>
+          </div>
+          <div class="sc-cards-grid">
+            ${shelf.items.map((item, iIdx) => `
+              <div class="sc-card" data-open-shelf="${sIdx}" data-open-item="${iIdx}">
+                <div class="sc-card-art">
+                  ${item.artwork ? `<img src="${escHtml(item.artwork)}" loading="lazy" />` : '☁️'}
+                  <button class="sc-card-play" data-play-shelf="${sIdx}" data-play-item="${iIdx}" title="Включить микс">▶</button>
+                </div>
+                <div class="sc-card-title">${escHtml(item.title)}</div>
+                <div class="sc-card-sub">${escHtml(item.subtitle || (item.trackCount ? item.trackCount + ' треков' : 'Микс'))}</div>
+              </div>
+            `).join('')}
+          </div>
+        `;
+      });
+
+      // Personalized Wave based on user's likes
+      if (lastWaveTracks.length) {
+        html += `
+          <div class="section-head">
+            <div>
+              <h3>🌊 Волна по твоим любимым</h3>
+              <div class="sub">Похожие треки, которых ещё нет в твоих лайках</div>
+            </div>
+            <button class="btn btn-sc btn-sm" id="playWaveShuffleBtn">🔀 Включить волну</button>
+          </div>
+          <div id="waveTracksList" class="sc-track-list"></div>
+        `;
+      }
+
+      // Fallback trending if not logged in & no shelves
+      if (!lastRecShelves.length && !lastWaveTracks.length && trending.length) {
+        lastWaveTracks = trending;
+        html += `
+          <div class="section-head">
+            <div><h3>🔥 Популярное сейчас</h3><div class="sub">Войди в аккаунт выше, чтобы увидеть персональные реки</div></div>
+          </div>
+          <div id="waveTracksList" class="sc-track-list"></div>
+        `;
+      }
+
+      $('recsContainer').innerHTML = html || '<div class="empty-state">Нажми «Войти в SoundCloud» или используй поиск сверху!</div>';
+
+      if (lastWaveTracks.length && $('waveTracksList')) {
+        renderTrackRows($('waveTracksList'), lastWaveTracks, 'wave');
+        wireTrackListClicks($('waveTracksList'), () => lastWaveTracks, 'Волна рекомендаций');
+        $('playWaveShuffleBtn')?.addEventListener('click', () => playCollectionSmart(lastWaveTracks, 'Волна по любимым'));
+      }
+    } catch (err) {
+      $('recsContainer').innerHTML = `<div class="empty-state">Не удалось загрузить рекомендации: ${escHtml(err.message)}</div>`;
+    }
+  }
+
+  $('recsContainer').addEventListener('click', async (e) => {
+    const playBtn = e.target.closest('[data-play-shelf]');
+    if (playBtn) {
+      e.stopPropagation();
+      const item = lastRecShelves[Number(playBtn.dataset.playShelf)]?.items[Number(playBtn.dataset.playItem)];
+      if (item) await openOrPlayMixItem(item, true);
+      return;
+    }
+    const card = e.target.closest('[data-open-shelf]');
+    if (card) {
+      const item = lastRecShelves[Number(card.dataset.openShelf)]?.items[Number(card.dataset.openItem)];
+      if (item) await openOrPlayMixItem(item, false);
+    }
+  });
+
+  async function openOrPlayMixItem(item, autoPlay) {
+    toast(`Загружаю «${item.title}»...`);
+    try {
+      let tracks = item.tracks || [];
+      if (tracks.length < (item.rawTrackIds?.length || 0) || !tracks.length) {
+        const res = await fetch('/api/sc/playlist/tracks', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: item.id, permalinkUrl: item.permalinkUrl, rawTrackIds: item.rawTrackIds }),
+        });
+        const data = await res.json();
+        if (Array.isArray(data.tracks) && data.tracks.length) tracks = data.tracks;
+      }
+      if (!tracks.length) return toast('Треки в этом миксе не найдены', 'err');
+
+      if (autoPlay) {
+        await playCollectionSmart(tracks, item.title);
+      } else {
+        openPlaylistDetail({ title: item.title, artist: item.subtitle || 'SoundCloud', artwork: item.artwork, tracks });
+      }
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  }
+
+  function openPlaylistDetail(pl) {
+    currentPlaylist = pl;
+    $('plTitle').textContent = pl.title;
+    $('plSub').textContent = `${pl.artist || 'SoundCloud'} · ${pl.tracks.length} треков`;
+    $('plArt').innerHTML = pl.artwork ? `<img src="${escHtml(pl.artwork)}" style="width:100%;height:100%;object-fit:cover;" />` : '📀';
+    renderTrackRows($('plTracksList'), pl.tracks, 'playlist');
+    showView('playlist');
+  }
+  wireTrackListClicks($('plTracksList'), () => currentPlaylist.tracks, 'Плейлист');
+  $('plPlayAllBtn').addEventListener('click', async () => {
+    if (!currentPlaylist.tracks.length) return;
+    await fetch('/api/shuffle/play-collection', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tracks: currentPlaylist.tracks, startIndex: 0, title: currentPlaylist.title, smartShuffle: false }),
+    });
+  });
+  $('plSmartShuffleBtn').addEventListener('click', () => playCollectionSmart(currentPlaylist.tracks, currentPlaylist.title));
+
+  // ---------- Load Likes + Smart Shuffle ----------
+  function updateLikesStatsUi() {
+    if (!likesTracks.length) {
+      $('likesStatsText').textContent = 'Нет загруженных лайков';
+      $('likesMeterFill').style.width = '0%';
+      $('homeShuffleHint').textContent = '';
+      return;
+    }
+    let played = 0;
+    for (const t of likesTracks) if (playedSet.has(trackKey(t))) played++;
+    const total = likesTracks.length;
+    const rem = total - played;
+    likesStats = { total, played, remaining: rem };
+    $('likesStatsText').textContent = `Новых (не прослушано): ${rem} из ${total}`;
+    $('likesMeterFill').style.width = `${Math.round((played / total) * 100)}%`;
+    $('homeShuffleHint').textContent = `В любимых: ${total} треков · Не прослушано: ${rem}`;
+  }
+
+  function renderFilteredLikes() {
+    const q = $('likesFilterInput').value.trim().toLowerCase();
+    const hidePlayed = $('hidePlayedCheck').checked;
+    const filtered = likesTracks.filter(t => {
+      if (hidePlayed && playedSet.has(trackKey(t))) return false;
+      if (!q) return true;
+      return (t.title || '').toLowerCase().includes(q) || (t.artist || '').toLowerCase().includes(q);
+    });
+    renderTrackRows($('likesList'), filtered, 'likes');
+  }
+
+  async function loadLikes(force = false) {
+    if (!state?.scUser) return;
+    $('likesList').innerHTML = '<div class="empty-state">Загружаю ВСЕ твои любимые треки из SoundCloud...</div>';
+    try {
+      const res = await fetch(`/api/sc/likes${force ? '?refresh=1' : ''}`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Ошибка загрузки лайков');
+      likesTracks = data.tracks || [];
+      playedSet = new Set(data.playedKeys || []);
+      updateLikesStatsUi();
+      renderFilteredLikes();
+    } catch (err) {
+      $('likesList').innerHTML = `<div class="empty-state">${escHtml(err.message)}</div>`;
+    }
+  }
+
+  wireTrackListClicks($('likesList'), () => {
+    const q = $('likesFilterInput').value.trim().toLowerCase();
+    const hidePlayed = $('hidePlayedCheck').checked;
+    return likesTracks.filter(t => {
+      if (hidePlayed && playedSet.has(trackKey(t))) return false;
+      if (!q) return true;
+      return (t.title || '').toLowerCase().includes(q) || (t.artist || '').toLowerCase().includes(q);
+    });
+  }, 'Мои любимые');
+
+  $('likesFilterInput').addEventListener('input', renderFilteredLikes);
+  $('hidePlayedCheck').addEventListener('change', renderFilteredLikes);
+  $('refreshLikesBtn').addEventListener('click', () => loadLikes(true));
+
+  async function startSmartShuffleLikes(includePlayed = false) {
+    if (!state?.scUser) {
+      toast('Сначала войди в аккаунт SoundCloud!', 'err');
+      return triggerLogin();
+    }
+    toast(includePlayed
+      ? 'Запускаю умную перемешку ВСЕХ любимых (без повторов)...'
+      : 'Запускаю умную перемешку непрослушанных любимых...');
+    try {
+      const res = await fetch('/api/shuffle/play-likes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ includePlayed }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Ошибка перемешки');
+      toast(
+        includePlayed
+          ? `Умная перемешка ВСЕХ любимых: ${data.queued} треков без повторов 🔀`
+          : data.cycleReset
+            ? `Новый круг! Перемешано всех любимых: ${data.queued} треков 🔀`
+            : `Только новые: ${data.queued} непрослушанных из ${data.total} ✨`,
+        'ok'
+      );
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  }
+
+  async function playCollectionSmart(tracks, title, includePlayed = true) {
+    if (!tracks?.length) return;
+    try {
+      const res = await fetch('/api/shuffle/play-collection', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tracks, title, smartShuffle: true, includePlayed }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Ошибка');
+      toast(`Умная перемешка «${title}»: ${data.queued} треков без повторов 🔀`, 'ok');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  }
+
+  $('smartShuffleAllLikesBtn').addEventListener('click', () => startSmartShuffleLikes(true));
+  $('homeShuffleAllLikesBtn').addEventListener('click', () => startSmartShuffleLikes(true));
+  $('smartShuffleLikesBtn').addEventListener('click', () => startSmartShuffleLikes(false));
+  $('homeShuffleLikesBtn').addEventListener('click', () => startSmartShuffleLikes(false));
+  $('homeRefreshRecsBtn').addEventListener('click', loadRecs);
+
+  $('resetHistoryBtn').addEventListener('click', async () => {
+    await fetch('/api/shuffle/reset', { method: 'POST' });
+    playedSet.clear();
+    updateLikesStatsUi();
+    renderFilteredLikes();
+    toast('История прослушанных сброшена — все любимые снова в перемешке!', 'ok');
+  });
+
+  // ---------- Playlists ----------
+  let myPlaylists = [];
+  async function loadPlaylists() {
+    $('playlistsGrid').innerHTML = '<div class="empty-state">Загружаю плейлисты...</div>';
+    try {
+      const res = await fetch('/api/sc/playlists');
+      const data = await res.json();
+      myPlaylists = data.playlists || [];
+      if (!myPlaylists.length) {
+        $('playlistsGrid').innerHTML = '<div class="empty-state">Плейлистов пока нет.</div>';
+        return;
+      }
+      $('playlistsGrid').innerHTML = myPlaylists.map((pl, i) => `
+        <div class="sc-card" data-open-pl="${i}">
+          <div class="sc-card-art">
+            ${pl.artwork ? `<img src="${escHtml(pl.artwork)}" loading="lazy" />` : '📀'}
+            <button class="sc-card-play" data-play-pl="${i}">▶</button>
+          </div>
+          <div class="sc-card-title">${escHtml(pl.title)}</div>
+          <div class="sc-card-sub">${escHtml(pl.artist)} · ${pl.trackCount} трек.</div>
+        </div>
+      `).join('');
+    } catch (err) {
+      $('playlistsGrid').innerHTML = `<div class="empty-state">${escHtml(err.message)}</div>`;
+    }
+  }
+
+  $('playlistsGrid').addEventListener('click', async (e) => {
+    const playBtn = e.target.closest('[data-play-pl]');
+    const card = e.target.closest('[data-open-pl]');
+    const idx = Number((playBtn || card)?.dataset.playPl ?? card?.dataset.openPl);
+    const pl = myPlaylists[idx];
+    if (!pl) return;
+    if (playBtn) e.stopPropagation();
+    await openOrPlayMixItem(pl, Boolean(playBtn));
+  });
+
+  // ---------- Stream / Feed ----------
+  async function loadFeed() {
+    if (!state?.scUser) return;
+    $('feedList').innerHTML = '<div class="empty-state">Загружаю ленту подписок...</div>';
+    try {
+      const res = await fetch('/api/sc/stream-feed');
+      const data = await res.json();
+      feedTracks = data.tracks || [];
+      if (Array.isArray(data.playedKeys)) playedSet = new Set(data.playedKeys);
+      renderTrackRows($('feedList'), feedTracks, 'feed');
+    } catch (err) {
+      $('feedList').innerHTML = `<div class="empty-state">${escHtml(err.message)}</div>`;
+    }
+  }
+  wireTrackListClicks($('feedList'), () => feedTracks, 'Лента SoundCloud');
+  $('feedRefreshBtn').addEventListener('click', loadFeed);
+  $('feedShuffleBtn').addEventListener('click', () => playCollectionSmart(feedTracks, 'Лента подписок'));
+
+  // ---------- Search & SoundCloud URL ----------
+  async function runSearch(raw) {
+    const q = (raw ?? $('scSearchInput').value).trim();
+    if (!q) return;
+    markUnlocked();
+
+    if (/soundcloud\.com|on\.soundcloud\.com/i.test(q)) {
+      toast('Открываю ссылку SoundCloud...');
+      try {
+        const res = await fetch('/api/sc/resolve', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: q, playNow: true }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Ошибка ссылки');
+        toast(`Включено: ${data.title} (${data.count} трек.)`, 'ok');
+        $('scSearchInput').value = '';
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+      return;
+    }
+
+    showView('search');
+    $('searchHeading').textContent = `Поиск: «${q}»`;
+    $('searchResultsList').innerHTML = '<div class="empty-state">Ищу в SoundCloud...</div>';
+    try {
+      const res = await fetch(`/api/sc/search?q=${encodeURIComponent(q)}`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Ошибка поиска');
+      searchTracks = data.tracks || [];
+      $('searchSub').textContent = `Найдено треков: ${searchTracks.length}`;
+      renderTrackRows($('searchResultsList'), searchTracks, 'search');
+    } catch (err) {
+      $('searchResultsList').innerHTML = `<div class="empty-state">${escHtml(err.message)}</div>`;
+    }
+  }
+
+  $('scSearchBtn').addEventListener('click', () => runSearch());
+  $('scSearchInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') runSearch(); });
+  $('scChips').addEventListener('click', (e) => {
+    const c = e.target.closest('.chip');
+    if (!c) return;
+    $('scSearchInput').value = c.dataset.q;
+    runSearch(c.dataset.q);
+  });
+  wireTrackListClicks($('searchResultsList'), () => searchTracks, 'Поиск SoundCloud');
+  $('searchShuffleBtn').addEventListener('click', () => playCollectionSmart(searchTracks, 'Поиск SoundCloud'));
+
+  // ---------- Local / Phone Files ----------
+  async function loadLocalFiles() {
+    try {
+      const res = await fetch('/api/library');
+      const data = await res.json();
+      localTracks = data.tracks || [];
+      renderTrackRows($('localFilesList'), localTracks, 'local');
+    } catch {}
+  }
+  wireTrackListClicks($('localFilesList'), () => localTracks, 'Файлы с телефона');
+
+  async function uploadFiles(files) {
+    if (!files?.length) return;
+    const fd = new FormData();
+    for (const f of files) fd.append('files', f);
+    fd.append('playNow', 'true');
+    toast(`Загружаю файлов: ${files.length}...`);
+    try {
+      const res = await fetch('/api/upload', { method: 'POST', body: fd });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Ошибка загрузки');
+      toast(`Загружено и включено (${data.count})`, 'ok');
+      loadLocalFiles();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  }
+  $('dropzone').addEventListener('click', () => $('fileInput').click());
+  $('fileInput').addEventListener('change', () => { uploadFiles($('fileInput').files); $('fileInput').value = ''; });
+  $('dropzone').addEventListener('dragover', (e) => { e.preventDefault(); $('dropzone').classList.add('drag'); });
+  $('dropzone').addEventListener('dragleave', () => $('dropzone').classList.remove('drag'));
+  $('dropzone').addEventListener('drop', (e) => { e.preventDefault(); $('dropzone').classList.remove('drag'); uploadFiles(e.dataTransfer.files); });
+
+  // ---------- Bottom Player Bar Controls ----------
+  $('playPauseBtn').addEventListener('click', () => control('toggle'));
+  $('prevBtn').addEventListener('click', () => control('prev'));
+  $('nextBtn').addEventListener('click', () => control('next'));
+  $('shuffleBtn').addEventListener('click', () => control('shuffle'));
+  $('repeatBtn').addEventListener('click', () => control('repeat'));
+  $('muteBtn').addEventListener('click', () => control('mute'));
+  $('volBar').addEventListener('input', () => control('volume', { volume: Number($('volBar').value) }));
+
+  $('seekBar').addEventListener('input', () => {
+    isSeeking = true;
+    $('curTime').textContent = fmtTime(Number($('seekBar').value));
+  });
+  $('seekBar').addEventListener('change', () => {
+    isSeeking = false;
+    control('seek', { position: Number($('seekBar').value) });
+  });
+
+  $('nowLikeBtn').addEventListener('click', async () => {
+    const cur = state?.currentIndex >= 0 ? state.queue[state.currentIndex] : null;
+    if (!cur || cur.source !== 'soundcloud') return;
+    if (!state?.scUser) return toast('Сначала войди в аккаунт SoundCloud', 'err');
+    const nextLiked = !cur.liked;
+    try {
+      const res = await fetch('/api/sc/like', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ trackId: cur.scId, liked: nextLiked }),
+      });
+      if (!res.ok) throw new Error('Ошибка лайка');
+      cur.liked = nextLiked;
+      $('nowLikeBtn').classList.toggle('liked', nextLiked);
+      toast(nextLiked ? '♥ Добавлено в любимые!' : 'Убрано из любимых', 'ok');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  $('queueList').addEventListener('click', (e) => {
+    const p = e.target.closest('[data-q-play]');
+    if (p) return control('playIndex', { index: Number(p.dataset.qPlay) });
+    const r = e.target.closest('[data-q-rm]');
+    if (r) return control('removeTrack', { index: Number(r.dataset.qRm) });
+  });
+  $('clearQueueBtn').addEventListener('click', () => control('clearQueue'));
+
+  // Spacebar play/pause when not typing
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'Space' && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) {
+      e.preventDefault();
+      control('toggle');
+    }
+  });
+
+  // Windows SMTC / MediaSession (media overlay + hardware media keys)
+  let lastMsKey = '';
+  function updateMediaSession(track, isPlaying) {
+    if (!('mediaSession' in navigator)) return;
+    try {
+      navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
+      const key = track ? `${track.uid}:${track.title}` : 'none';
+      if (key !== lastMsKey) {
+        lastMsKey = key;
+        if (track) {
+          navigator.mediaSession.metadata = new MediaMetadata({
+            title: track.title || 'SoundBridge',
+            artist: track.artist || 'SoundCloud',
+            album: 'SoundBridge',
+            artwork: track.artwork ? [{ src: track.artwork, sizes: '500x500', type: 'image/jpeg' }] : [],
+          });
+        } else {
+          navigator.mediaSession.metadata = null;
+        }
+      }
+    } catch {}
+  }
+
+  if ('mediaSession' in navigator) {
+    try {
+      navigator.mediaSession.setActionHandler('play', () => control('play', { fromMediaKey: true }));
+      navigator.mediaSession.setActionHandler('pause', () => control('pause', { fromMediaKey: true }));
+      navigator.mediaSession.setActionHandler('nexttrack', () => control('next', { fromMediaKey: true }));
+      navigator.mediaSession.setActionHandler('previoustrack', () => control('prev', { fromMediaKey: true }));
+      navigator.mediaSession.setActionHandler('seekto', (details) => {
+        if (Number.isFinite(details?.seekTime)) control('seek', { position: details.seekTime });
+      });
+    } catch {}
+  }
+
+  // ---------- Network QR ----------
+  async function loadServerInfo() {
+    try {
+      const res = await fetch('/api/info');
+      const data = await res.json();
+      networks = data.networks || [];
+      renderNetworkQr();
+    } catch {}
+  }
+  function renderNetworkQr() {
+    if (!networks.length) return;
+    $('netTabs').innerHTML = networks.map((n, i) => `
+      <button class="net-tab ${i === selectedNetIdx ? 'active' : ''}" data-net="${i}">${escHtml(n.label)}</button>
+    `).join('');
+    const cur = networks[selectedNetIdx] || networks[0];
+    $('qrWrap').innerHTML = `<img src="${cur.qrDataUrl}" alt="QR" />`;
+    $('qrUrl').textContent = cur.remoteUrl;
+  }
+  $('netTabs').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-net]');
+    if (!b) return;
+    selectedNetIdx = Number(b.dataset.net);
+    renderNetworkQr();
+  });
+  $('qrUrl').addEventListener('click', () => {
+    navigator.clipboard?.writeText($('qrUrl').textContent).then(() => toast('Ссылка скопирована!', 'ok')).catch(() => {});
+  });
+
+  // ---------- Bluetooth A2DP Receiver ----------
+  function renderBtState(bt) {
+    if (!bt) return;
+    const conn = bt.status === 'connected';
+    const loading = bt.status === 'connecting';
+
+    $('openBtBtn').classList.toggle('bt-active', conn);
+    $('btCard').classList.toggle('connected', conn);
+    $('btActiveBanner').classList.toggle('hidden', !conn);
+
+    if (conn) {
+      $('btTopDot').className = 'dot blue';
+      $('btTopText').textContent = `${bt.deviceName || 'Телефон'} → ПК`;
+      $('btActiveDevice').textContent = `Устройство: ${bt.deviceName || 'Телефон'}`;
+    } else if (loading) {
+      $('btTopDot').className = 'dot orange';
+      $('btTopText').textContent = 'Подключение...';
+    } else {
+      $('btTopDot').className = 'dot';
+      $('btTopText').textContent = 'Bluetooth';
+    }
+
+    if (bt.error) {
+      $('btErrorBox').textContent = bt.error;
+      $('btErrorBox').classList.remove('hidden');
+    } else {
+      $('btErrorBox').classList.add('hidden');
+    }
+    renderBtDevices();
+  }
+
+  function renderBtDevices() {
+    const el = $('btDevicesList');
+    if (!btDevices.length) {
+      el.innerHTML = '<div style="font-size:12.5px;color:var(--text-dim);">Сопряжённые телефоны не найдены. Подключи телефон в Параметрах Windows → Bluetooth и нажми ↻.</div>';
+      return;
+    }
+    const curId = state?.bluetooth?.deviceId;
+    const status = state?.bluetooth?.status;
+    el.innerHTML = btDevices.map((d, i) => {
+      const isThis = curId === d.id && status === 'connected';
+      const isLoad = curId === d.id && status === 'connecting';
+      return `
+        <div class="bt-device-row">
+          <div style="font-weight:700;font-size:13.5px;">📱 ${escHtml(d.name)}</div>
+          ${isThis
+            ? '<span style="color:#86efac;font-size:12px;font-weight:700;">Активно</span>'
+            : `<button class="btn btn-sm btn-bt" data-bt-idx="${i}" ${isLoad ? 'disabled' : ''}>${isLoad ? 'Подключение...' : 'Слушать'}</button>`}
+        </div>
+      `;
+    }).join('');
+  }
+
+  async function loadBtDevices() {
+    try {
+      const res = await fetch('/api/bt/devices');
+      const data = await res.json();
+      btDevices = data.devices || [];
+      if (data.state) renderBtState(data.state);
+      else renderBtDevices();
+    } catch {}
+  }
+
+  $('btRefreshBtn').addEventListener('click', loadBtDevices);
+  $('btDevicesList').addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-bt-idx]');
+    if (!btn) return;
+    const dev = btDevices[Number(btn.dataset.btIdx)];
+    if (!dev) return;
+    if (state?.isPlaying) control('pause');
+    btn.disabled = true;
+    btn.textContent = 'Подключение...';
+    $('btErrorBox').classList.add('hidden');
+    try {
+      const res = await fetch('/api/bt/connect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: dev.id, name: dev.name }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось подключиться');
+      toast(`Bluetooth подключён! Включай музыку на ${dev.name} 🎧`, 'ok');
+    } catch (err) {
+      toast(err.message, 'err');
+      loadBtDevices();
+    }
+  });
+  $('btDisconnectBtn').addEventListener('click', async () => {
+    await fetch('/api/bt/disconnect', { method: 'POST' });
+    toast('Bluetooth отключён');
+  });
+
+  // Boot
+  (async function init() {
+    try {
+      const hist = await (await fetch('/api/shuffle/history')).json();
+      playedSet = new Set(hist.playedKeys || []);
+    } catch {}
+    await loadBtDevices();
+    await loadServerInfo();
+    const meRes = await (await fetch('/api/sc/me')).json().catch(() => ({}));
+    if (meRes?.user) {
+      if (!state) {
+        const stRes = await (await fetch('/api/state')).json().catch(() => null);
+        if (stRes) state = stRes;
+      }
+      if (state) {
+        state.scUser = meRes.user;
+        renderState();
+      }
+      loadLikes(false);
+    }
+    loadRecs();
+  })();
+})();
