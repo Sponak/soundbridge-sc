@@ -8,11 +8,13 @@
   let btDevices = [];
 
   function toast(msg, kind = '') {
+    const box = $('toasts');
+    while (box.children.length >= 2) box.firstChild.remove();
     const el = document.createElement('div');
     el.className = `toast ${kind}`;
     el.textContent = msg;
-    $('toasts').appendChild(el);
-    setTimeout(() => el.remove(), 3200);
+    box.appendChild(el);
+    setTimeout(() => el.remove(), 3000);
   }
 
   function fmtTime(sec) {
@@ -140,10 +142,10 @@
     $('rQueueList').innerHTML = !state.queue.length
       ? '<div class="empty-state">Очередь пуста</div>'
       : state.queue.map((t, i) => `
-        <div class="track-item ${i === state.currentIndex ? 'active' : ''}">
-          <div class="item-art">${t.artwork ? `<img src="${escHtml(t.artwork)}" />` : '🎵'}</div>
+        <div class="track-item ${i === state.currentIndex ? 'active' : ''}" ${i === state.currentIndex ? 'id="rActiveQueueRow"' : ''}>
+          <div class="item-art">${t.artwork ? `<img src="${escHtml(t.artwork)}" loading="lazy" />` : '🎵'}</div>
           <div class="item-info" data-q-play="${i}">
-            <div class="item-title">${escHtml(t.title)}</div>
+            <div class="item-title">${i === state.currentIndex ? '▶ ' : `${i + 1}. `}${escHtml(t.title)}</div>
             <div class="item-sub">${escHtml(t.artist)}</div>
           </div>
           <button class="btn btn-sm" data-q-rm="${i}">✕</button>
@@ -162,6 +164,7 @@
       $(`sec-${btn.dataset.sec}`).classList.add('active');
       if (btn.dataset.sec === 'files') loadLib();
       if (btn.dataset.sec === 'bt') loadBt();
+      if (btn.dataset.sec === 'queue') setTimeout(() => $('rActiveQueueRow')?.scrollIntoView({ block: 'center' }), 30);
     });
   });
 
@@ -367,14 +370,22 @@
     $('rBtActive').classList.toggle('hidden', !conn);
     if (conn) $('rBtActiveName').textContent = `Устройство: ${bt.deviceName || 'Телефон'}`;
 
+    const curId = bt?.deviceId;
+    const status = bt?.status;
     $('rBtList').innerHTML = !btDevices.length
       ? '<div style="font-size:12.5px;color:var(--text-dim);">Нажми ↻ чтобы найти сопряжённые устройства на ПК.</div>'
-      : btDevices.map((d, i) => `
-        <div class="bt-device-row">
-          <div class="bt-device-name">📱 ${escHtml(d.name)}</div>
-          <button class="btn btn-sm btn-bt" data-rbt="${i}">Подключить</button>
-        </div>
-      `).join('');
+      : btDevices.map((d, i) => {
+        const isThis = curId === d.id && status === 'connected';
+        const isLoad = curId === d.id && status === 'connecting';
+        return `
+          <div class="bt-device-row">
+            <div class="bt-device-name">📱 ${escHtml(d.name)}</div>
+            ${isThis
+              ? '<span style="color:#86efac;font-size:12px;font-weight:700;">Активно</span>'
+              : `<button class="btn btn-sm btn-bt" data-rbt="${i}" ${isLoad ? 'disabled' : ''}>${isLoad ? 'Подключение...' : 'Подключить'}</button>`}
+          </div>
+        `;
+      }).join('');
   }
 
   $('rBtRefresh').addEventListener('click', loadBt);

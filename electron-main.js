@@ -245,10 +245,10 @@ function registerGlobalMediaKeys() {
   }
 }
 
-function relaunchApp() {
+async function relaunchApp() {
   isQuitting = true;
   try { globalShortcut.unregisterAll(); } catch {}
-  stopServer();
+  await stopServer();
   app.relaunch({ args: process.argv.slice(1) });
   app.exit(0);
 }

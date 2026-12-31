@@ -16,9 +16,15 @@
   let audioUnlocked = isDesktopApp;
   let isSeeking = false;
   let usingWidget = false;
+  let scWidget = null;
+  let widgetProgressTimer = null;
 
   // Data caches
   let playedSet = new Set();
+  let likedIds = new Set();
+  let consecutiveSkipCount = 0;
+  let lastQueueStructureSig = '';
+  let lastQueueActiveIdx = -1;
   let likesTracks = [];
   let likesStats = { total: 0, played: 0, remaining: 0 };
   let feedTracks = [];
@@ -459,17 +465,95 @@
   }
   function hideWidgetFallback() {
     usingWidget = false;
+    scWidget = null;
+    if (widgetProgressTimer) { clearInterval(widgetProgressTimer); widgetProgressTimer = null; }
     $('scWidgetWrap').classList.remove('visible');
     $('scWidgetWrap').innerHTML = '';
   }
-  function showWidgetFallback(permalinkUrl) {
+
+  function ensureScWidgetApi() {
+    if (window.SC && window.SC.Widget) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      let existing = document.querySelector('script[src*="w.soundcloud.com/player/api.js"]');
+      if (!existing) {
+        existing = document.createElement('script');
+        existing.src = 'https://w.soundcloud.com/player/api.js';
+        document.head.appendChild(existing);
+      }
+      const start = Date.now();
+      const poll = setInterval(() => {
+        if (window.SC && window.SC.Widget) {
+          clearInterval(poll);
+          resolve(true);
+        } else if (Date.now() - start > 5000) {
+          clearInterval(poll);
+          resolve(false);
+        }
+      }, 100);
+    });
+  }
+
+  function skipUnplayableTrack(trackTitle, reason, expectedSeq) {
+    if (expectedSeq !== loadSeq) return;
+    consecutiveSkipCount++;
+    toast(`⛔ «${trackTitle}»: ${reason || 'недоступен'} — пропускаю`, 'err');
+    if (consecutiveSkipCount <= 5 && state?.queue?.length > 1) {
+      setTimeout(() => {
+        if (expectedSeq === loadSeq) control('next');
+      }, 450);
+    }
+  }
+
+  async function showWidgetFallback(permalinkUrl, expectedSeq, trackTitle = '') {
     destroyHls();
     audioEl.pause();
     audioEl.removeAttribute('src');
     usingWidget = true;
+    isLoadingTrack = false;
+
+    await ensureScWidgetApi();
+    if (expectedSeq !== loadSeq) return;
+
     const src = `https://w.soundcloud.com/player/?url=${encodeURIComponent(permalinkUrl)}&color=%23ff5500&auto_play=true&hide_related=true&show_comments=false&show_user=true`;
-    $('scWidgetWrap').innerHTML = `<iframe allow="autoplay" src="${src}"></iframe>`;
+    $('scWidgetWrap').innerHTML = `<iframe id="scFallbackFrame" allow="autoplay" src="${src}"></iframe>`;
     $('scWidgetWrap').classList.add('visible');
+
+    const iframe = $('scFallbackFrame');
+    if (iframe && window.SC && window.SC.Widget) {
+      const w = window.SC.Widget(iframe);
+      scWidget = w;
+      w.bind(window.SC.Widget.Events.READY, () => {
+        if (expectedSeq !== loadSeq || !usingWidget) return;
+        w.setVolume(state?.muted ? 0 : (state?.volume ?? 85));
+        if (state?.isPlaying) w.play();
+      });
+      w.bind(window.SC.Widget.Events.PLAY, () => {
+        if (expectedSeq !== loadSeq || !usingWidget) return;
+        consecutiveSkipCount = 0;
+      });
+      w.bind(window.SC.Widget.Events.ERROR, () => {
+        if (expectedSeq !== loadSeq || !usingWidget) return;
+        skipUnplayableTrack(trackTitle, 'ограничен SoundCloud', expectedSeq);
+      });
+      w.bind(window.SC.Widget.Events.FINISH, () => {
+        if (expectedSeq !== loadSeq || !usingWidget) return;
+        sendWs({ type: 'pc_ended' });
+      });
+      w.bind(window.SC.Widget.Events.PLAY_PROGRESS, (ev) => {
+        if (expectedSeq !== loadSeq || !usingWidget) return;
+        const pos = (ev.currentPosition || 0) / 1000;
+        const dur = (state?.queue[state?.currentIndex]?.durationMs || 0) / 1000;
+        if (!isSeeking) {
+          $('curTime').textContent = fmtTime(pos);
+          if (dur > 0) {
+            $('durTime').textContent = fmtTime(dur);
+            $('seekBar').max = dur;
+            $('seekBar').value = pos;
+          }
+        }
+        sendWs({ type: 'pc_progress', position: pos, duration: dur });
+      });
+    }
   }
 
   async function loadCurrentTrack(autoplay = true, force = false) {
@@ -499,9 +583,28 @@
         const res = await fetch(`/api/sc/stream/${encodeURIComponent(track.scId)}`);
         const data = await res.json();
         if (mySeq !== loadSeq) return;
-        if (!res.ok || !data.proxiedUrl) throw new Error(data.error || 'Поток недоступен');
+        if (!res.ok) throw new Error(data.error || 'Поток недоступен');
 
-        if (data.protocol === 'hls' && window.Hls && window.Hls.isSupported()) {
+        // Geo/author-blocked track (policy: BLOCK): auto-skip cleanly instead of stalling!
+        if (data.blocked) {
+          isLoadingTrack = false;
+          skipUnplayableTrack(track.title, data.reason, mySeq);
+          return;
+        }
+
+        // DRM-protected track (only cbc/ctr-encrypted-hls): play seamlessly via official SC.Widget!
+        if (data.drmOnly || !data.proxiedUrl) {
+          if (track.permalinkUrl) {
+            await showWidgetFallback(track.permalinkUrl, mySeq, track.title);
+            return;
+          }
+          isLoadingTrack = false;
+          skipUnplayableTrack(track.title, 'нет потока', mySeq);
+          return;
+        }
+
+        const isHls = String(data.protocol || '').toLowerCase().includes('hls');
+        if (isHls && window.Hls && window.Hls.isSupported()) {
           const hlsInst = new window.Hls({
             enableWorker: true,
             lowLatencyMode: false,
@@ -546,6 +649,7 @@
 
       if (mySeq !== loadSeq) return;
       isLoadingTrack = false;
+      consecutiveSkipCount = 0;
       applyVolume();
       if (autoplay || state?.isPlaying) {
         await safePlay(mySeq);
@@ -554,9 +658,9 @@
       if (mySeq !== loadSeq) return;
       isLoadingTrack = false;
       if (track.source === 'soundcloud' && track.permalinkUrl) {
-        showWidgetFallback(track.permalinkUrl);
+        await showWidgetFallback(track.permalinkUrl, mySeq, track.title);
       } else {
-        toast('Ошибка воспроизведения: ' + err.message, 'err');
+        skipUnplayableTrack(track.title, err.message, mySeq);
       }
     }
   }
@@ -616,6 +720,9 @@
   function applyVolume() {
     if (!state) return;
     audioEl.volume = state.muted ? 0 : Math.max(0, Math.min(1, state.volume / 100));
+    if (usingWidget && scWidget) {
+      try { scWidget.setVolume(state.muted ? 0 : state.volume); } catch {}
+    }
     applyEqToFilters(false);
   }
 
@@ -655,11 +762,16 @@
 
   function handleCommand(msg) {
     if (msg.cmd === 'load_current') loadCurrentTrack(Boolean(msg.autoplay));
-    else if (msg.cmd === 'play') safePlay();
-    else if (msg.cmd === 'pause') audioEl.pause();
-    else if (msg.cmd === 'stop') stopPlayback();
-    else if (msg.cmd === 'seek' && Number.isFinite(msg.position) && !usingWidget) {
-      try { audioEl.currentTime = msg.position; } catch {}
+    else if (msg.cmd === 'play') {
+      if (usingWidget && scWidget) { try { scWidget.play(); } catch {} }
+      else safePlay();
+    } else if (msg.cmd === 'pause') {
+      if (usingWidget && scWidget) { try { scWidget.pause(); } catch {} }
+      else audioEl.pause();
+    } else if (msg.cmd === 'stop') stopPlayback();
+    else if (msg.cmd === 'seek' && Number.isFinite(msg.position)) {
+      if (usingWidget && scWidget) { try { scWidget.seekTo(msg.position * 1000); } catch {} }
+      else { try { audioEl.currentTime = msg.position; } catch {} }
     } else if (msg.cmd === 'volume') applyVolume();
     else if (msg.cmd === 'eq' && msg.eq) syncEqFromServer(msg.eq);
   }
@@ -735,7 +847,8 @@
       $('nowTitle').textContent = cur.title;
       $('nowArtist').textContent = cur.artist;
       $('nowArt').innerHTML = cur.artwork ? `<img src="${escHtml(cur.artwork)}" />` : (cur.source === 'local' ? '🎧' : '☁️');
-      $('nowLikeBtn').classList.toggle('liked', Boolean(cur.liked));
+      const curLiked = Boolean(cur.liked || (cur.scId && likedIds.has(String(cur.scId))));
+      $('nowLikeBtn').classList.toggle('liked', curLiked);
       updateMediaSession(cur, state.isPlaying);
     } else {
       $('nowTitle').textContent = 'Выбери трек';
@@ -790,23 +903,71 @@
   function renderQueueDrawer() {
     const el = $('queueList');
     if (!state?.queue?.length) {
-      el.innerHTML = '<div class="empty-state">Очередь пуста. Включи любой трек или нажми «Умная перемешка любимых»!</div>';
+      lastQueueStructureSig = '';
+      lastQueueActiveIdx = -1;
+      el.innerHTML = '<div class="empty-state">Очередь пуста. Включи любой трек или нажми «Перемешать ВСЕ»!</div>';
       return;
     }
-    el.innerHTML = state.queue.map((t, i) => {
-      const isCur = i === state.currentIndex;
-      const isPl = playedSet.has(trackKey(t));
-      return `
-        <div class="track-item ${isCur ? 'active' : ''}">
-          <div class="item-art">${t.artwork ? `<img src="${escHtml(t.artwork)}" />` : (t.source === 'local' ? '🎵' : '☁️')}</div>
-          <div class="item-info" data-q-play="${i}">
-            <div class="item-title">${isCur ? '▶ ' : ''}${escHtml(t.title)}</div>
-            <div class="item-sub">${escHtml(t.artist)}${isPl ? ' · ✓ прослушан' : ''}</div>
+
+    // Only rebuild the full DOM when queue items or played count actually changed (eliminates slider lag!)
+    const sig = `${state.queue.length}:${state.playedCount}:${state.queue.map(t => t.uid).join('|')}`;
+    if (sig !== lastQueueStructureSig) {
+      lastQueueStructureSig = sig;
+      lastQueueActiveIdx = state.currentIndex;
+      el.innerHTML = state.queue.map((t, i) => {
+        const isCur = i === state.currentIndex;
+        const isPl = playedSet.has(trackKey(t));
+        return `
+          <div class="track-item ${isCur ? 'active' : ''}" data-q-row="${i}" ${isCur ? 'id="activeQueueRow"' : ''}>
+            <div class="item-art">${t.artwork ? `<img src="${escHtml(t.artwork)}" loading="lazy" />` : (t.source === 'local' ? '🎵' : '☁️')}</div>
+            <div class="item-info" data-q-play="${i}">
+              <div class="item-title">${isCur ? '▶ ' : `${i + 1}. `}${escHtml(t.title)}</div>
+              <div class="item-sub">${escHtml(t.artist)}${isPl ? ' · ✓ прослушан' : ''}</div>
+            </div>
+            <button class="btn btn-sm" data-q-rm="${i}" title="Убрать">✕</button>
           </div>
-          <button class="btn btn-sm" data-q-rm="${i}" title="Убрать">✕</button>
-        </div>
-      `;
-    }).join('');
+        `;
+      }).join('');
+      if (!$('drawer-queue').classList.contains('hidden')) {
+        $('activeQueueRow')?.scrollIntoView({ block: 'nearest' });
+      }
+      return;
+    }
+
+    // Fast O(1) active-row highlight update when only currentIndex changed
+    if (state.currentIndex !== lastQueueActiveIdx) {
+      const oldRow = el.querySelector('.track-item.active');
+      if (oldRow) {
+        const oi = Number(oldRow.dataset.qRow);
+        oldRow.classList.remove('active');
+        oldRow.removeAttribute('id');
+        const ot = oldRow.querySelector('.item-title');
+        if (ot && state.queue[oi]) ot.textContent = `${oi + 1}. ${state.queue[oi].title}`;
+      }
+      const newRow = el.querySelector(`[data-q-row="${state.currentIndex}"]`);
+      if (newRow) {
+        newRow.classList.add('active');
+        newRow.id = 'activeQueueRow';
+        const nt = newRow.querySelector('.item-title');
+        if (nt && state.queue[state.currentIndex]) nt.textContent = `▶ ${state.queue[state.currentIndex].title}`;
+        if (!$('drawer-queue').classList.contains('hidden')) {
+          newRow.scrollIntoView({ block: 'nearest' });
+        }
+      }
+      lastQueueActiveIdx = state.currentIndex;
+    }
+  }
+
+  function syncLikedHeartsInDom(scId, isLiked) {
+    const idStr = String(scId);
+    if (isLiked) likedIds.add(idStr);
+    else likedIds.delete(idStr);
+    document.querySelectorAll(`[data-like-scid="${idStr}"]`).forEach(b => b.classList.toggle('liked', isLiked));
+    const cur = state?.currentIndex >= 0 ? state.queue[state.currentIndex] : null;
+    if (cur && String(cur.scId) === idStr) {
+      cur.liked = isLiked;
+      $('nowLikeBtn').classList.toggle('liked', isLiked);
+    }
   }
 
   // ---------- Reusable SoundCloud Track Row Renderer ----------
@@ -839,10 +1000,10 @@
               </div>
               <span class="played-chip ${isPlayed ? '' : 'hidden'}">✓ Прослушано</span>
             </div>
-            <div class="sc-wave">${makeWaveformHtml(tk, isNow ? 0.3 : 0)}</div>
+            <div class="sc-wave" data-wave-row="${i}" title="Кликни по волне для перемотки">${makeWaveformHtml(tk, isNow ? 0.3 : 0)}</div>
           </div>
           <div class="sc-row-actions">
-            ${t.source === 'soundcloud' ? `<button class="icon-act ${t.liked ? 'liked' : ''}" data-like-row="${i}" title="Лайк в SoundCloud">♥</button>` : ''}
+            ${t.source === 'soundcloud' ? `<button class="icon-act ${(t.liked || likedIds.has(String(t.scId))) ? 'liked' : ''}" data-like-row="${i}" data-like-scid="${escHtml(t.scId)}" title="Лайк в SoundCloud">♥</button>` : ''}
             <button class="icon-act" data-add-row="${i}" title="В очередь">+</button>
             <span class="sc-dur">${t.durationMs ? fmtTime(t.durationMs / 1000) : ''}</span>
           </div>
@@ -851,9 +1012,39 @@
     }).join('');
   }
 
-  function wireTrackListClicks(container, getTracks, contextTitle) {
+  function wireTrackListClicks(container, getTracks, contextTitle, getFullQueueTracks = null) {
     container.addEventListener('click', async (e) => {
       const tracks = getTracks();
+
+      // Click on SoundCloud waveform seeks cleanly!
+      const waveEl = e.target.closest('[data-wave-row]');
+      if (waveEl) {
+        const idx = Number(waveEl.dataset.waveRow);
+        const t = tracks[idx];
+        if (!t) return;
+        const rect = waveEl.getBoundingClientRect();
+        const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+        const cur = state?.currentIndex >= 0 ? state.queue[state.currentIndex] : null;
+        if (cur && trackKey(cur) === trackKey(t)) {
+          const dur = Number.isFinite(audioEl.duration) && audioEl.duration > 0
+            ? audioEl.duration
+            : ((t.durationMs || 0) / 1000);
+          if (dur > 0) {
+            control('seek', { position: dur * frac });
+            updateActiveRowWaveform(frac);
+          }
+          return;
+        }
+        // Start playing this track from queue context
+        const queueSrc = getFullQueueTracks ? getFullQueueTracks(t) : { tracks, startIndex: idx };
+        await fetch('/api/shuffle/play-collection', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ tracks: queueSrc.tracks, startIndex: queueSrc.startIndex, title: contextTitle, smartShuffle: false }),
+        });
+        return;
+      }
+
       const playBtn = e.target.closest('[data-play-row]');
       if (playBtn) {
         const idx = Number(playBtn.dataset.playRow);
@@ -864,11 +1055,12 @@
           control('toggle');
           return;
         }
-        // Start playing this collection from clicked index
+        // Preserve full Likes collection even when filter box is active
+        const queueSrc = getFullQueueTracks ? getFullQueueTracks(t) : { tracks, startIndex: idx };
         await fetch('/api/shuffle/play-collection', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ tracks, startIndex: idx, title: contextTitle, smartShuffle: false }),
+          body: JSON.stringify({ tracks: queueSrc.tracks, startIndex: queueSrc.startIndex, title: contextTitle, smartShuffle: false }),
         });
         return;
       }
@@ -892,7 +1084,8 @@
           toast('Сначала войди в аккаунт SoundCloud', 'err');
           return;
         }
-        const nextLiked = !t.liked;
+        const currentlyLiked = Boolean(t.liked || likedIds.has(String(t.scId)));
+        const nextLiked = !currentlyLiked;
         try {
           const res = await fetch('/api/sc/like', {
             method: 'POST',
@@ -901,7 +1094,7 @@
           });
           if (!res.ok) throw new Error('Не удалось изменить лайк');
           t.liked = nextLiked;
-          likeBtn.classList.toggle('liked', nextLiked);
+          syncLikedHeartsInDom(t.scId, nextLiked);
           toast(nextLiked ? `♥ Добавлено в любимые: ${t.title}` : `Убрано из любимых`, 'ok');
         } catch (err) {
           toast(err.message, 'err');
@@ -957,6 +1150,7 @@
     $(id).classList.remove('hidden');
     if (id === 'drawer-bt') loadBtDevices();
     if (id === 'drawer-remote') loadServerInfo();
+    if (id === 'drawer-queue') setTimeout(() => $('activeQueueRow')?.scrollIntoView({ block: 'center' }), 30);
   }
   function closeDrawers() {
     activeDrawerId = null;
@@ -1279,7 +1473,7 @@
     await fetch('/api/shuffle/play-collection', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ tracks: currentPlaylist.tracks, startIndex: 0, title: currentPlaylist.title, smartShuffle: false }),
+      body: JSON.stringify({ tracks: currentPlaylist.tracks, startIndex: 0, title: currentPlaylist.title, smartShuffle: false, forceOrder: true }),
     });
   });
   $('plSmartShuffleBtn').addEventListener('click', () => playCollectionSmart(currentPlaylist.tracks, currentPlaylist.title));
@@ -1321,23 +1515,40 @@
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Ошибка загрузки лайков');
       likesTracks = data.tracks || [];
+      likedIds = new Set(likesTracks.map(t => String(t.scId)));
       playedSet = new Set(data.playedKeys || []);
       updateLikesStatsUi();
       renderFilteredLikes();
+      // Sync hearts on any already-rendered lists & bottom player
+      for (const id of likedIds) {
+        document.querySelectorAll(`[data-like-scid="${id}"]`).forEach(b => b.classList.add('liked'));
+      }
+      renderState();
     } catch (err) {
       $('likesList').innerHTML = `<div class="empty-state">${escHtml(err.message)}</div>`;
     }
   }
 
-  wireTrackListClicks($('likesList'), () => {
-    const q = $('likesFilterInput').value.trim().toLowerCase();
-    const hidePlayed = $('hidePlayedCheck').checked;
-    return likesTracks.filter(t => {
-      if (hidePlayed && playedSet.has(trackKey(t))) return false;
-      if (!q) return true;
-      return (t.title || '').toLowerCase().includes(q) || (t.artist || '').toLowerCase().includes(q);
-    });
-  }, 'Мои любимые');
+  wireTrackListClicks(
+    $('likesList'),
+    () => {
+      const q = $('likesFilterInput').value.trim().toLowerCase();
+      const hidePlayed = $('hidePlayedCheck').checked;
+      return likesTracks.filter(t => {
+        if (hidePlayed && playedSet.has(trackKey(t))) return false;
+        if (!q) return true;
+        return (t.title || '').toLowerCase().includes(q) || (t.artist || '').toLowerCase().includes(q);
+      });
+    },
+    'Мои любимые',
+    (clickedTrack) => {
+      // Even when filtering Likes by search box, keep the full Likes pool in queue!
+      const hidePlayed = $('hidePlayedCheck').checked;
+      const pool = hidePlayed ? likesTracks.filter(t => !playedSet.has(trackKey(t))) : likesTracks;
+      const startIndex = Math.max(0, pool.findIndex(t => t.scId === clickedTrack.scId));
+      return { tracks: pool, startIndex };
+    }
+  );
 
   $('likesFilterInput').addEventListener('input', renderFilteredLikes);
   $('hidePlayedCheck').addEventListener('change', renderFilteredLikes);
@@ -1562,7 +1773,8 @@
     const cur = state?.currentIndex >= 0 ? state.queue[state.currentIndex] : null;
     if (!cur || cur.source !== 'soundcloud') return;
     if (!state?.scUser) return toast('Сначала войди в аккаунт SoundCloud', 'err');
-    const nextLiked = !cur.liked;
+    const currentlyLiked = Boolean(cur.liked || likedIds.has(String(cur.scId)));
+    const nextLiked = !currentlyLiked;
     try {
       const res = await fetch('/api/sc/like', {
         method: 'POST',
@@ -1570,8 +1782,7 @@
         body: JSON.stringify({ trackId: cur.scId, liked: nextLiked }),
       });
       if (!res.ok) throw new Error('Ошибка лайка');
-      cur.liked = nextLiked;
-      $('nowLikeBtn').classList.toggle('liked', nextLiked);
+      syncLikedHeartsInDom(cur.scId, nextLiked);
       toast(nextLiked ? '♥ Добавлено в любимые!' : 'Убрано из любимых', 'ok');
     } catch (err) {
       toast(err.message, 'err');

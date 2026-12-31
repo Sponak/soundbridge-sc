@@ -357,10 +357,10 @@ body.desktop-app .app-frame {
   flex-shrink: 0;
 }
 
-/* Stylized SoundCloud Waveform inside each row */
+/* Stylized SoundCloud Waveform inside each row (clickable to seek!) */
 .sc-wave {
   display: flex; align-items: flex-end; gap: 2px;
-  height: 24px; margin-top: 6px;
+  height: 24px; margin-top: 6px; cursor: pointer;
 }
 .sc-wave-bar {
   flex: 1; border-radius: 1px; background: #3f3f4a;

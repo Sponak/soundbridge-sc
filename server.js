@@ -217,6 +217,7 @@ function startUpdateWatcher() {
 }
 
 let markedCurrentPlayed = false;
+let originalQueueOrder = []; // Preserves unshuffled order so toggling shuffle OFF restores cleanly
 const sessionPlayedKeys = new Set();
 
 function markSessionPlayed(track) {
@@ -416,60 +417,26 @@ function handleNextTrack(fromAutoEnd = false) {
     return;
   }
 
-  let nextIdx = -1;
-
-  if (state.shuffle && state.queue.length > 1) {
-    if (state.shuffleMode === 'unplayed_only') {
-      // STRICT NO-REPEAT ACROSS HISTORY: pick ONLY from globally unplayed tracks!
-      nextIdx = shuffleMgr.pickNextUnplayedIndex(state.queue, state.currentIndex);
-      if (nextIdx === -1) {
-        if (state.repeat === 'all' || !fromAutoEnd) {
-          shuffleMgr.resetForTracks(state.queue);
-          nextIdx = shuffleMgr.pickNextUnplayedIndex(state.queue, state.currentIndex);
-          if (nextIdx === -1) nextIdx = 0;
-        } else {
-          state.isPlaying = false;
-          state.position = 0;
-          broadcastState({ kind: 'queue_cycle_complete' });
-          return;
+  // Queue order IS the exact playback order (shuffle shuffles state.queue directly!),
+  // so Next ALWAYS plays the exact next track in the Queue and Prev ALWAYS returns to the exact previous track!
+  let nextIdx = state.currentIndex + 1;
+  if (nextIdx >= state.queue.length) {
+    if (state.repeat === 'all' || !fromAutoEnd) {
+      if (state.shuffle && state.queue.length > 1) {
+        // Fresh Fisher-Yates cycle when wrapping around in shuffle mode
+        const reshuffled = shuffleMgr.fisherYates(state.queue);
+        // Avoid repeating the just-finished song as track #1 of the new cycle
+        if (cur && reshuffled[0]?.uid === cur.uid && reshuffled.length > 1) {
+          [reshuffled[0], reshuffled[1]] = [reshuffled[1], reshuffled[0]];
         }
+        state.queue = reshuffled;
       }
+      nextIdx = 0;
     } else {
-      // SMART NO-REPEAT OVER ALL TRACKS IN QUEUE (even if heard before, never repeats in this session!)
-      const candidates = [];
-      for (let i = 0; i < state.queue.length; i++) {
-        if (i === state.currentIndex) continue;
-        const k = shuffleMgr.getTrackKey(state.queue[i]);
-        if (!k || !sessionPlayedKeys.has(k)) candidates.push(i);
-      }
-      if (candidates.length) {
-        nextIdx = candidates[Math.floor(Math.random() * candidates.length)];
-      } else {
-        // Entire queue heard once in this session — start a clean new session cycle!
-        sessionPlayedKeys.clear();
-        if (cur) markSessionPlayed(cur);
-        if (state.repeat === 'all' || !fromAutoEnd) {
-          const allOthers = state.queue.map((_, i) => i).filter(i => i !== state.currentIndex);
-          nextIdx = allOthers.length ? allOthers[Math.floor(Math.random() * allOthers.length)] : 0;
-        } else {
-          state.isPlaying = false;
-          state.position = 0;
-          broadcastState({ kind: 'queue_cycle_complete' });
-          return;
-        }
-      }
-    }
-  } else {
-    nextIdx = state.currentIndex + 1;
-    if (nextIdx >= state.queue.length) {
-      if (state.repeat === 'all' || !fromAutoEnd) {
-        nextIdx = 0;
-      } else {
-        state.isPlaying = false;
-        state.position = 0;
-        broadcastState();
-        return;
-      }
+      state.isPlaying = false;
+      state.position = 0;
+      broadcastState({ kind: 'queue_cycle_complete' });
+      return;
     }
   }
 
@@ -502,6 +469,41 @@ function handlePrevTrack() {
   broadcastCommand('load_current', { autoplay: true });
 }
 
+function applyShuffleToCurrentQueue(enableShuffle) {
+  state.shuffle = Boolean(enableShuffle);
+  if (state.queue.length <= 1) return;
+
+  const cur = state.currentIndex >= 0 ? state.queue[state.currentIndex] : null;
+
+  if (state.shuffle) {
+    // Remember unshuffled order
+    originalQueueOrder = [...state.queue];
+    if (state.currentIndex >= 0) {
+      // Keep played history (0..currentIndex) intact so Prev ALWAYS goes back to what you just heard!
+      // Shuffle ONLY the upcoming tracks right after currentIndex!
+      const historyAndCurrent = state.queue.slice(0, state.currentIndex + 1);
+      const upcoming = shuffleMgr.fisherYates(state.queue.slice(state.currentIndex + 1));
+      state.queue = [...historyAndCurrent, ...upcoming];
+    } else {
+      state.queue = shuffleMgr.fisherYates(state.queue);
+    }
+  } else if (originalQueueOrder.length) {
+    // Restore original order while keeping currently playing track active
+    const existingUids = new Set(state.queue.map(t => t.uid));
+    const restored = originalQueueOrder.filter(t => existingUids.has(t.uid));
+    // Include any tracks added after shuffling
+    const restoredUids = new Set(restored.map(t => t.uid));
+    for (const t of state.queue) {
+      if (!restoredUids.has(t.uid)) restored.push(t);
+    }
+    state.queue = restored;
+    if (cur) {
+      const idx = state.queue.findIndex(t => t.uid === cur.uid);
+      if (idx >= 0) state.currentIndex = idx;
+    }
+  }
+}
+
 function replaceQueueAndPlay(tracks, startIndex = 0, contextTitle = '', shuffleMode = null, smartKind = 'all_no_repeat') {
   if (!Array.isArray(tracks) || !tracks.length) return;
   const fresh = tracks.map(t => ({
@@ -509,14 +511,24 @@ function replaceQueueAndPlay(tracks, startIndex = 0, contextTitle = '', shuffleM
     uid: `${t.source}-${t.scId || t.filename || 'item'}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
   }));
   sessionPlayedKeys.clear();
+  originalQueueOrder = [...fresh];
   state.queue = fresh;
   state.queueContextTitle = contextTitle;
   state.currentIndex = Math.max(0, Math.min(startIndex, fresh.length - 1));
-  markSessionPlayed(fresh[state.currentIndex]);
+  if (typeof shuffleMode === 'boolean') {
+    state.shuffle = shuffleMode;
+  } else if (state.shuffle && fresh.length > 1) {
+    // If global shuffle button is ON and user clicked a track in any list,
+    // put the clicked track FIRST and Fisher-Yates shuffle the rest right behind it!
+    const picked = fresh[state.currentIndex];
+    const others = fresh.filter((_, i) => i !== state.currentIndex);
+    state.queue = [picked, ...shuffleMgr.fisherYates(others)];
+    state.currentIndex = 0;
+  }
+  markSessionPlayed(state.queue[state.currentIndex]);
   state.position = 0;
-  state.duration = (fresh[state.currentIndex]?.durationMs || 0) / 1000;
+  state.duration = (state.queue[state.currentIndex]?.durationMs || 0) / 1000;
   state.isPlaying = true;
-  if (typeof shuffleMode === 'boolean') state.shuffle = shuffleMode;
   if (smartKind) state.shuffleMode = smartKind;
   state.playNonce++;
   markedCurrentPlayed = false;
@@ -643,7 +655,7 @@ function handleControl(msg) {
     }
 
     case 'shuffle':
-      state.shuffle = !state.shuffle;
+      applyShuffleToCurrentQueue(!state.shuffle);
       broadcastState();
       break;
 
@@ -698,6 +710,7 @@ function handleControl(msg) {
 
     case 'clearQueue':
       state.queue = [];
+      originalQueueOrder = [];
       state.queueContextTitle = '';
       state.currentIndex = -1;
       state.isPlaying = false;
@@ -812,18 +825,7 @@ app.post('/api/sc/playlist/tracks', async (req, res) => {
     const { id, permalinkUrl, rawTrackIds } = req.body || {};
     if (Array.isArray(rawTrackIds) && rawTrackIds.length) {
       const raw = await sc.fetchTracksByIds(rawTrackIds.slice(0, 100));
-      const tracks = raw.map(t => ({
-        uid: `sc-${t.id}`,
-        source: 'soundcloud',
-        scId: String(t.id),
-        title: t.title || 'Без названия',
-        artist: t.user?.username || 'SoundCloud',
-        durationMs: t.duration || 0,
-        artwork: (t.artwork_url || t.user?.avatar_url || '').replace('-large.', '-t500x500.') || null,
-        permalinkUrl: t.permalink_url || '',
-        playbackCount: t.playback_count || 0,
-        likesCount: t.likes_count || 0,
-      }));
+      const tracks = raw.map(t => sc.normalizeTrack(t)).filter(Boolean);
       return res.json({ tracks });
     }
     const data = await sc.getPlaylistTracks(id, permalinkUrl);
@@ -898,7 +900,7 @@ app.post('/api/shuffle/play-likes', async (req, res) => {
 
 app.post('/api/shuffle/play-collection', (req, res) => {
   try {
-    const { tracks, startIndex = 0, title = '', smartShuffle = false, includePlayed = true } = req.body || {};
+    const { tracks, startIndex = 0, title = '', smartShuffle = false, includePlayed = true, forceOrder = false } = req.body || {};
     if (!Array.isArray(tracks) || !tracks.length) {
       return res.status(400).json({ error: 'Список треков пуст' });
     }
@@ -912,7 +914,9 @@ app.post('/api/shuffle/play-collection', (req, res) => {
       replaceQueueAndPlay(built.tracks, 0, title || 'Умная перемешка новых', true, 'unplayed_only');
       return res.json({ ok: true, queued: built.tracks.length, total: built.totalCount, cycleReset: built.cycleReset });
     } else {
-      replaceQueueAndPlay(tracks, Number(startIndex) || 0, title, false, 'all_no_repeat');
+      // forceOrder=true explicitly disables shuffle ("Играть по порядку"); otherwise respect current toggle
+      const mode = forceOrder ? false : null;
+      replaceQueueAndPlay(tracks, Number(startIndex) || 0, title, mode, 'all_no_repeat');
       return res.json({ ok: true, queued: tracks.length });
     }
   } catch (err) {
@@ -969,7 +973,7 @@ app.post('/api/sc/resolve', async (req, res) => {
 app.get('/api/sc/stream/:id', async (req, res) => {
   try {
     const info = await sc.getTrackStream(req.params.id);
-    const proxiedUrl = `/api/sc/proxy?url=${encodeURIComponent(info.url)}`;
+    const proxiedUrl = info.url ? `/api/sc/proxy?url=${encodeURIComponent(info.url)}` : null;
     res.json({ ...info, proxiedUrl });
   } catch (err) {
     res.status(500).json({ error: err.message || 'Ошибка получения аудиопотока' });
@@ -1130,7 +1134,7 @@ app.post('/api/app/update', (req, res) => {
   res.json({ ok: true, mode: 'reload' });
 });
 
-function startServer(port = PORT) {
+function startServer(port = PORT, retriesLeft = 6) {
   return new Promise((resolve, reject) => {
     if (bt.supported) bt.start();
     startUpdateWatcher();
@@ -1144,9 +1148,20 @@ function startServer(port = PORT) {
         }
       }).catch(() => {});
     }
-    server.once('error', reject);
+
+    const onError = (err) => {
+      if (err.code === 'EADDRINUSE' && retriesLeft > 0) {
+        setTimeout(() => {
+          startServer(port, retriesLeft - 1).then(resolve, reject);
+        }, 300);
+        return;
+      }
+      reject(err);
+    };
+
+    server.once('error', onError);
     server.listen(port, '0.0.0.0', () => {
-      server.removeListener('error', reject);
+      server.removeListener('error', onError);
       console.log(`\n  SoundBridge 2027 запущен!`);
       console.log(`  Плеер на ПК:       http://localhost:${port}`);
       for (const n of getNetworkUrls()) {
@@ -1161,8 +1176,19 @@ function startServer(port = PORT) {
 function stopServer() {
   if (updateWatcherTimer) { clearInterval(updateWatcherTimer); updateWatcherTimer = null; }
   try { bt.shutdown(); } catch {}
-  try { wss.close(); } catch {}
-  try { server.close(); } catch {}
+  return new Promise((resolve) => {
+    const done = setTimeout(resolve, 450);
+    try {
+      for (const c of wss.clients) { try { c.terminate(); } catch {} }
+      wss.close();
+    } catch {}
+    try {
+      server.close(() => { clearTimeout(done); resolve(); });
+    } catch {
+      clearTimeout(done);
+      resolve();
+    }
+  });
 }
 
 if (require.main === module) {
