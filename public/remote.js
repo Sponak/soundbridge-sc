@@ -109,7 +109,8 @@
 
     if (!state.pcConnected && !btConn) {
       $('pcWarn').classList.remove('hidden');
-      $('pcWarnText').textContent = 'Открой страницу SoundBridge на ПК (http://localhost:3456), чтобы звук шёл в наушники.';
+      const p = location.port || '3456';
+      $('pcWarnText').textContent = `Открой SoundBridge на ПК (http://localhost:${p}), чтобы звук шёл в наушники.`;
     } else if (state.pcConnected && !state.pcAudioUnlocked && state.isPlaying) {
       $('pcWarn').classList.remove('hidden');
       $('pcWarnText').textContent = 'Нажми 1 раз кнопку «Включить звук» на экране ПК (ограничение браузера).';

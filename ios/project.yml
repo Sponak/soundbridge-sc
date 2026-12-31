@@ -1,0 +1,32 @@
+name: SoundBridge
+options:
+  bundleIdPrefix: com.kirillagut666
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "15.0"
+
+targets:
+  SoundBridge:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: SoundBridge
+        excludes:
+          - Info.plist
+    info:
+      path: SoundBridge/Info.plist
+    settings:
+      base:
+        PRODUCT_NAME: SoundBridge
+        PRODUCT_BUNDLE_IDENTIFIER: com.kirillagut666.soundbridge
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        ENABLE_BITCODE: NO

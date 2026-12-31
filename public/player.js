@@ -1753,6 +1753,11 @@
     if (!q) return;
     markUnlocked();
 
+    if (/^https?:\/\//i.test(q) && !/soundcloud\.com|on\.soundcloud\.com|soundcloud\.app\.goo\.gl/i.test(q)) {
+      toast('Это не ссылка SoundCloud — вставь ссылку вида soundcloud.com или on.soundcloud.com', 'err');
+      return;
+    }
+
     if (/soundcloud\.com|on\.soundcloud\.com/i.test(q)) {
       toast('Открываю ссылку SoundCloud...');
       try {

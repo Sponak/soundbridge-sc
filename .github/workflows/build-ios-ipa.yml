@@ -1,0 +1,67 @@
+name: Build iOS IPA (SoundBridge)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'ios/**'
+      - '.github/workflows/build-ios-ipa.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build unsigned SoundBridge.app for iOS (arm64)
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project SoundBridge.xcodeproj \
+            -scheme SoundBridge \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package SoundBridge.ipa
+        working-directory: ios
+        run: |
+          mkdir -p dist/Payload
+          cp -R build/Build/Products/Release-iphoneos/SoundBridge.app dist/Payload/
+          cd dist
+          zip -r -y SoundBridge.ipa Payload
+          ls -lh SoundBridge.ipa
+
+      - name: Upload SoundBridge.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SoundBridge-iOS-IPA
+          path: ios/dist/SoundBridge.ipa
+
+      - name: Publish GitHub Release (ios-latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete ios-latest --yes 2>/dev/null || true
+          git tag -f ios-latest
+          git push -f origin ios-latest
+          gh release create ios-latest ios/dist/SoundBridge.ipa \
+            --title "SoundBridge iOS (.ipa) — Latest" \
+            --notes "Нативное iOS-приложение **SoundBridge** (SoundCloud Dark + умная перемешка без повторов + 10-полосный EQ с локальным Авто-ИИ + фоновый звук + режим пульта для ПК). Устанавливается через SideStore / AltStore / Sideloadly."
