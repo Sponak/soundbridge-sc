@@ -18,6 +18,7 @@
   let usingWidget = false;
   let scWidget = null;
   let widgetProgressTimer = null;
+  let widgetWatchdogTimer = null;
 
   // Data caches
   let playedSet = new Set();
@@ -481,6 +482,7 @@
     usingWidget = false;
     scWidget = null;
     if (widgetProgressTimer) { clearInterval(widgetProgressTimer); widgetProgressTimer = null; }
+    if (widgetWatchdogTimer) { clearTimeout(widgetWatchdogTimer); widgetWatchdogTimer = null; }
     $('scWidgetWrap').classList.remove('visible');
     $('scWidgetWrap').innerHTML = '';
   }
@@ -533,6 +535,16 @@
     $('scWidgetWrap').classList.add('visible');
 
     const iframe = $('scFallbackFrame');
+    let widgetStarted = false;
+
+    // Watchdog: standard Electron lacks Widevine CDM, so DRM-only tracks can stall silently at 0:00.
+    // If SC.Widget hasn't advanced playback within 4.5s, notify clearly and auto-skip cleanly!
+    if (widgetWatchdogTimer) clearTimeout(widgetWatchdogTimer);
+    widgetWatchdogTimer = setTimeout(() => {
+      if (expectedSeq !== loadSeq || !usingWidget || widgetStarted || !state?.isPlaying) return;
+      skipUnplayableTrack(trackTitle, 'защищён DRM (Widevine) на SoundCloud', expectedSeq);
+    }, 4500);
+
     if (iframe && window.SC && window.SC.Widget) {
       const w = window.SC.Widget(iframe);
       scWidget = w;
@@ -547,7 +559,8 @@
       });
       w.bind(window.SC.Widget.Events.ERROR, () => {
         if (expectedSeq !== loadSeq || !usingWidget) return;
-        skipUnplayableTrack(trackTitle, 'ограничен SoundCloud', expectedSeq);
+        if (widgetWatchdogTimer) { clearTimeout(widgetWatchdogTimer); widgetWatchdogTimer = null; }
+        skipUnplayableTrack(trackTitle, 'ограничен SoundCloud (DRM)', expectedSeq);
       });
       w.bind(window.SC.Widget.Events.FINISH, () => {
         if (expectedSeq !== loadSeq || !usingWidget) return;
@@ -556,6 +569,11 @@
       w.bind(window.SC.Widget.Events.PLAY_PROGRESS, (ev) => {
         if (expectedSeq !== loadSeq || !usingWidget) return;
         const pos = (ev.currentPosition || 0) / 1000;
+        if (pos > 0.25) {
+          widgetStarted = true;
+          consecutiveSkipCount = 0;
+          if (widgetWatchdogTimer) { clearTimeout(widgetWatchdogTimer); widgetWatchdogTimer = null; }
+        }
         const dur = (state?.queue[state?.currentIndex]?.durationMs || 0) / 1000;
         if (!isSeeking) {
           $('curTime').textContent = fmtTime(pos);
@@ -662,12 +680,24 @@
               hlsInst.startLoad(targetSeekSec > 0 ? targetSeekSec : 0);
               done(resolve);
             });
+            let netRetries = 0;
+            let mediaRetries = 0;
             hlsInst.on(window.Hls.Events.ERROR, (_, errData) => {
-              if (!errData.fatal) return;
-              if (errData.type === window.Hls.ErrorTypes.MEDIA_ERROR) {
+              if (mySeq !== loadSeq || !errData.fatal) return;
+              if (errData.type === window.Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 2) {
+                mediaRetries++;
                 try { hlsInst.recoverMediaError(); return; } catch {}
               }
-              done(reject, new Error(errData.details || 'HLS error'));
+              if (errData.type === window.Hls.ErrorTypes.NETWORK_ERROR && netRetries < 2) {
+                netRetries++;
+                try { hlsInst.startLoad(); return; } catch {}
+              }
+              if (!settled) {
+                done(reject, new Error(errData.details || 'HLS error'));
+              } else {
+                // Fatal error occurred AFTER manifest parsed (e.g. audio segment failed) — recover cleanly!
+                skipUnplayableTrack(track.title, 'сбой загрузки сегмента', mySeq);
+              }
             });
             hlsInst.attachMedia(audioEl);
           });
