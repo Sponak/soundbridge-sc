@@ -531,7 +531,7 @@
     if (expectedSeq !== loadSeq) return;
 
     const src = `https://w.soundcloud.com/player/?url=${encodeURIComponent(permalinkUrl)}&color=%23ff5500&auto_play=true&hide_related=true&show_comments=false&show_user=true`;
-    $('scWidgetWrap').innerHTML = `<iframe id="scFallbackFrame" allow="autoplay" src="${src}"></iframe>`;
+    $('scWidgetWrap').innerHTML = `<iframe id="scFallbackFrame" allow="autoplay; encrypted-media" src="${src}"></iframe>`;
     $('scWidgetWrap').classList.add('visible');
 
     const iframe = $('scFallbackFrame');
@@ -1453,12 +1453,18 @@
   // ---------- Load Recs ("Мои реки") ----------
   let lastRecShelves = [];
   let lastWaveTracks = [];
+  let recsInFlight = false;
+  let recsLoadedUserId = undefined;
 
-  async function loadRecs() {
+  async function loadRecs(force = false) {
+    const uid = state?.scUser?.id || null;
+    if (!force && (recsInFlight || (recsLoadedUserId === uid && lastRecShelves.length))) return;
+    recsInFlight = true;
     $('recsContainer').innerHTML = '<div class="empty-state">Загружаю рекомендации SoundCloud...</div>';
     try {
       const res = await fetch('/api/sc/recs');
       const data = await res.json();
+      recsLoadedUserId = uid;
       if (Array.isArray(data.playedKeys)) playedSet = new Set(data.playedKeys);
 
       lastRecShelves = data.shelves || [];
@@ -1525,6 +1531,8 @@
       }
     } catch (err) {
       $('recsContainer').innerHTML = `<div class="empty-state">Не удалось загрузить рекомендации: ${escHtml(err.message)}</div>`;
+    } finally {
+      recsInFlight = false;
     }
   }
 
@@ -1712,7 +1720,7 @@
   $('homeShuffleAllLikesBtn').addEventListener('click', () => startSmartShuffleLikes(true));
   $('smartShuffleLikesBtn').addEventListener('click', () => startSmartShuffleLikes(false));
   $('homeShuffleLikesBtn').addEventListener('click', () => startSmartShuffleLikes(false));
-  $('homeRefreshRecsBtn').addEventListener('click', loadRecs);
+  $('homeRefreshRecsBtn').addEventListener('click', () => loadRecs(true));
 
   $('resetHistoryBtn').addEventListener('click', async () => {
     await fetch('/api/shuffle/reset', { method: 'POST' });
@@ -1923,19 +1931,28 @@
       closeDrawers();
       return;
     }
-    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
+    const activeTag = document.activeElement?.tagName;
+    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(activeTag)) return;
     if (e.code === 'Space') {
       e.preventDefault();
+      if (activeTag === 'BUTTON') document.activeElement.blur();
       control('toggle');
     } else if (e.code === 'ArrowRight') {
       e.preventDefault();
+      if (activeTag === 'BUTTON') document.activeElement.blur();
       const curPos = Number($('seekBar').value) || 0;
       const maxDur = Number($('seekBar').max) || 0;
       if (maxDur > 0) control('seek', { position: Math.min(maxDur, curPos + 5) });
     } else if (e.code === 'ArrowLeft') {
       e.preventDefault();
+      if (activeTag === 'BUTTON') document.activeElement.blur();
       const curPos = Number($('seekBar').value) || 0;
       control('seek', { position: Math.max(0, curPos - 5) });
+    }
+  });
+  window.addEventListener('keyup', (e) => {
+    if (e.code === 'Space' && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) {
+      e.preventDefault();
     }
   });
 
