@@ -181,10 +181,15 @@
     control('seek', { position: Number($('wSeek').value) });
   });
 
+  // Click on track artwork/title opens & focuses the main SoundBridge app window
+  $('wTrackOpen')?.addEventListener('click', () => {
+    fetch('/api/app/focus', { method: 'POST' }).catch(() => {});
+  });
+
   // Native window dragging support in Tauri v2 (mousedown on card background)
   document.querySelector('.widget-card')?.addEventListener('mousedown', (e) => {
     if (e.button !== 0) return;
-    if (e.target.closest('button, input, a')) return;
+    if (e.target.closest('button, input, a, .track-open')) return;
     fetch('/api/widget/drag', { method: 'POST' }).catch(() => {});
   });
 

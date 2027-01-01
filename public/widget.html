@@ -40,9 +40,28 @@
     .top-row {
       display: flex;
       align-items: center;
-      gap: 10px;
+      gap: 8px;
       min-width: 0;
       width: 100%;
+    }
+    .track-open {
+      -webkit-app-region: no-drag;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex: 1;
+      min-width: 0;
+      padding: 2px 4px 2px 2px;
+      margin: -2px 0 -2px -2px;
+      border-radius: 9px;
+      cursor: pointer;
+      transition: background 0.14s;
+    }
+    .track-open:hover {
+      background: rgba(255, 255, 255, 0.08);
+    }
+    .track-open:active {
+      background: rgba(var(--sc-rgb), 0.18);
     }
     .art {
       width: 42px; height: 42px;
@@ -259,10 +278,12 @@
 <body>
   <div class="widget-card">
     <div class="top-row">
-      <div class="art" id="wArt">☁️</div>
-      <div class="meta">
-        <div class="title" id="wTitle">SoundBridge</div>
-        <div class="artist" id="wArtist">Выбери трек в приложении</div>
+      <div class="track-open" id="wTrackOpen" title="Открыть SoundBridge">
+        <div class="art" id="wArt">☁️</div>
+        <div class="meta">
+          <div class="title" id="wTitle">SoundBridge</div>
+          <div class="artist" id="wArtist">Выбери трек в приложении</div>
+        </div>
       </div>
       <div class="top-actions">
         <button class="like-btn" id="wLikeBtn" title="Лайк / убрать лайк">♥</button>

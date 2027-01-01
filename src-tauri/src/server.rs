@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::SeekFrom;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::broadcast;
@@ -71,6 +71,7 @@ pub struct AppContext {
     pub ws_tx: broadcast::Sender<String>,
     pub clients: Mutex<HashMap<u64, String>>, // client_id -> role
     pub client_seq: AtomicU64,
+    pub wave_extending: AtomicBool,
     pub tauri_tx: tokio::sync::mpsc::UnboundedSender<TauriAction>,
 }
 
@@ -188,6 +189,7 @@ impl AppContext {
             ws_tx,
             clients: Mutex::new(HashMap::new()),
             client_seq: AtomicU64::new(1),
+            wave_extending: AtomicBool::new(false),
             tauri_tx,
         })
     }
@@ -461,7 +463,80 @@ impl AppContext {
         }
     }
 
-    pub fn handle_control(&self, msg: &Value) {
+    pub fn maybe_extend_my_wave(self: &Arc<Self>, resume_if_at_end: bool) {
+        let should_fetch = {
+            let st = self.state.lock().unwrap();
+            if st.queue_context_title != "🌊 Моя волна" || st.queue.is_empty() {
+                false
+            } else {
+                let cur = st.current_index.max(0) as usize;
+                let remaining = st.queue.len().saturating_sub(cur + 1);
+                remaining <= 5
+            }
+        };
+        if !should_fetch {
+            return;
+        }
+        if self.wave_extending.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let ctx = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let res = ctx.sc.generate_my_wave().await;
+            ctx.wave_extending.store(false, Ordering::SeqCst);
+            let Ok((new_tracks, _)) = res else {
+                return;
+            };
+            if new_tracks.is_empty() {
+                return;
+            }
+            let mut should_resume_load = false;
+            {
+                let mut st = ctx.state.lock().unwrap();
+                if st.queue_context_title != "🌊 Моя волна" {
+                    return;
+                }
+                let existing_ids: HashSet<String> =
+                    st.queue.iter().filter_map(|t| t.sc_id.clone()).collect();
+                let mut appended = 0usize;
+                for t in new_tracks {
+                    if let Some(ref tid) = t.sc_id {
+                        if !existing_ids.contains(tid) {
+                            st.queue.push(t);
+                            appended += 1;
+                        }
+                    }
+                }
+                if appended == 0 {
+                    return;
+                }
+                if st.queue.len() > 220 && st.current_index > 80 {
+                    let drop_n = (st.current_index - 40) as usize;
+                    st.queue.drain(0..drop_n);
+                    st.current_index -= drop_n as i32;
+                }
+                if resume_if_at_end && !st.is_playing {
+                    let next_i = st.current_index + 1;
+                    if (next_i as usize) < st.queue.len() {
+                        st.current_index = next_i;
+                        st.position = 0.0;
+                        st.duration = 0.0;
+                        st.is_playing = true;
+                        st.play_nonce += 1;
+                        *ctx.marked_current_played.lock().unwrap() = false;
+                        should_resume_load = true;
+                    }
+                }
+            }
+            ctx.persist_last_session();
+            ctx.broadcast_state(Some(json!({ "kind": "wave_extended" })));
+            if should_resume_load {
+                ctx.broadcast_command("load_current", json!({ "autoplay": true }));
+            }
+        });
+    }
+
+    pub fn handle_control(self: &Arc<Self>, msg: &Value) {
         let action = msg.get("action").and_then(|v| v.as_str()).unwrap_or("");
         match action {
             "play" => {
@@ -513,7 +588,7 @@ impl AppContext {
                         if let Some(cur) = st.queue.get(next_i as usize) {
                             self.session_played.lock().unwrap().insert(cur.canonical_key());
                         }
-                    } else if st.repeat == "all" {
+                    } else if st.repeat == "all" && st.queue_context_title != "🌊 Моя волна" {
                         if st.shuffle {
                             st.queue = SmartShuffleManager::fisher_yates(&st.queue);
                         }
@@ -526,7 +601,7 @@ impl AppContext {
                     } else {
                         st.is_playing = false;
                         stopped = true;
-                        cycle_done = st.shuffle;
+                        cycle_done = st.shuffle && st.queue_context_title != "🌊 Моя волна";
                     }
                 }
                 self.broadcast_state(if cycle_done {
@@ -540,6 +615,8 @@ impl AppContext {
                     self.persist_last_session();
                     self.broadcast_command("load_current", json!({ "autoplay": true }));
                 }
+                // Infinite My Wave: automatically prefetch & append fresh tracks when <= 5 left
+                self.maybe_extend_my_wave(stopped);
             }
             "prev" => {
                 let mut seek_zero = false;
@@ -685,6 +762,7 @@ impl AppContext {
                         self.persist_last_session();
                         self.broadcast_state(None);
                         self.broadcast_command("load_current", json!({ "autoplay": true }));
+                        self.maybe_extend_my_wave(false);
                     }
                 }
             }
@@ -752,7 +830,7 @@ impl AppContext {
         }
     }
 
-    pub fn handle_track_ended(&self) {
+    pub fn handle_track_ended(self: &Arc<Self>) {
         let repeat = self.state.lock().unwrap().repeat.clone();
         if repeat == "one" {
             {
