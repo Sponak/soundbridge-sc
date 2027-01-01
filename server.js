@@ -12,9 +12,9 @@ const shuffleMgr = require('./lib/shuffle');
 const offlineMgr = require('./lib/offline');
 
 const PORT = Number(process.env.PORT) || 3456;
-const UPLOADS_DIR = path.join(__dirname, 'uploads');
+const UPLOADS_DIR = process.env.SOUNDBRIDGE_UPLOADS_DIR || path.join(__dirname, 'uploads');
 const PUBLIC_DIR = path.join(__dirname, 'public');
-const DATA_DIR = path.join(__dirname, 'data');
+const DATA_DIR = process.env.SOUNDBRIDGE_DATA_DIR || path.join(__dirname, 'data');
 const EQ_FILE = path.join(DATA_DIR, 'eq.json');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
@@ -72,10 +72,10 @@ function getSavedWidgetPosition() {
 
 function loadSavedEq() {
   const def = {
-    enabled: true,
+    enabled: false,
     preset: 'auto',
     bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    aiSummary: 'Ожидание трека...',
+    aiSummary: 'Эквалайзер выключен. Включи его, чтобы активировать пресеты или Авто ИИ.',
   };
   try {
     if (fs.existsSync(EQ_FILE)) {
@@ -259,7 +259,7 @@ const state = {
 };
 
 function startUpdateWatcher() {
-  if (updateWatcherTimer) return;
+  if (updateWatcherTimer || process.env.SOUNDBRIDGE_PACKAGED === '1') return;
   updateWatcherTimer = setInterval(() => {
     let backendChanged = false;
     let frontendChanged = false;

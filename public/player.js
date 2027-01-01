@@ -70,12 +70,12 @@
   let analyser = null;
   let freqData = null;
 
-  // Local Auto-AI EQ state
+  // Local Auto-AI EQ state (OFF by default for everyone)
   let eqState = {
-    enabled: true,
+    enabled: false,
     preset: 'auto',
     bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    aiSummary: 'Ожидание трека...',
+    aiSummary: 'Эквалайзер выключен. Включи его, чтобы активировать пресеты или Авто ИИ.',
   };
   let aiTrackUid = null;
   let aiBaseBands = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -1583,6 +1583,7 @@
               <div class="sc-card" data-open-shelf="${sIdx}" data-open-item="${iIdx}">
                 <div class="sc-card-art">
                   ${item.artwork ? `<img src="${escHtml(item.artwork)}" loading="lazy" />` : '☁️'}
+                  <button class="sc-card-dl" data-dl-shelf="${sIdx}" data-dl-item="${iIdx}" title="Скачать весь микс офлайн">⬇</button>
                   <button class="sc-card-play" data-play-shelf="${sIdx}" data-play-item="${iIdx}" title="Включить микс">▶</button>
                 </div>
                 <div class="sc-card-title">${escHtml(item.title)}</div>
@@ -1601,7 +1602,10 @@
               <h3>🌊 Волна по твоим любимым</h3>
               <div class="sub">Похожие треки, которых ещё нет в твоих лайках</div>
             </div>
-            <button class="btn btn-sc btn-sm" id="playWaveShuffleBtn">🔀 Включить волну</button>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="btn btn-sc btn-sm" id="playWaveShuffleBtn">🔀 Включить волну</button>
+              <button class="btn btn-sm" id="waveDownloadAllBtn" title="Скачать всю волну офлайн">⬇ Скачать всё</button>
+            </div>
           </div>
           <div id="waveTracksList" class="sc-track-list"></div>
         `;
@@ -1613,6 +1617,7 @@
         html += `
           <div class="section-head">
             <div><h3>🔥 Популярное сейчас</h3><div class="sub">Войди в аккаунт выше, чтобы увидеть персональные реки</div></div>
+            <button class="btn btn-sm" id="waveDownloadAllBtn" title="Скачать подборку офлайн">⬇ Скачать всё</button>
           </div>
           <div id="waveTracksList" class="sc-track-list"></div>
         `;
@@ -1624,6 +1629,7 @@
         renderTrackRows($('waveTracksList'), lastWaveTracks, 'wave');
         wireTrackListClicks($('waveTracksList'), () => lastWaveTracks, 'Волна рекомендаций');
         $('playWaveShuffleBtn')?.addEventListener('click', () => playCollectionSmart(lastWaveTracks, 'Волна по любимым'));
+        $('waveDownloadAllBtn')?.addEventListener('click', () => downloadTrackCollection(lastWaveTracks, 'Волна рекомендаций'));
       }
     } catch (err) {
       $('recsContainer').innerHTML = `<div class="empty-state">Не удалось загрузить рекомендации: ${escHtml(err.message)}</div>`;
@@ -1633,6 +1639,13 @@
   }
 
   $('recsContainer').addEventListener('click', async (e) => {
+    const dlBtn = e.target.closest('[data-dl-shelf]');
+    if (dlBtn) {
+      e.stopPropagation();
+      const item = lastRecShelves[Number(dlBtn.dataset.dlShelf)]?.items[Number(dlBtn.dataset.dlItem)];
+      if (item) await openOrPlayMixItem(item, false, true);
+      return;
+    }
     const playBtn = e.target.closest('[data-play-shelf]');
     if (playBtn) {
       e.stopPropagation();
@@ -1647,7 +1660,7 @@
     }
   });
 
-  async function openOrPlayMixItem(item, autoPlay) {
+  async function openOrPlayMixItem(item, autoPlay, downloadAll = false) {
     toast(`Загружаю «${item.title}»...`);
     try {
       let tracks = item.tracks || [];
@@ -1662,7 +1675,9 @@
       }
       if (!tracks.length) return toast('Треки в этом миксе не найдены', 'err');
 
-      if (autoPlay) {
+      if (downloadAll) {
+        await downloadTrackCollection(tracks, item.title);
+      } else if (autoPlay) {
         await playCollectionSmart(tracks, item.title);
       } else {
         openPlaylistDetail({ title: item.title, artist: item.subtitle || 'SoundCloud', artwork: item.artwork, tracks });
@@ -1690,6 +1705,7 @@
     });
   });
   $('plSmartShuffleBtn').addEventListener('click', () => playCollectionSmart(currentPlaylist.tracks, currentPlaylist.title));
+  $('plDownloadAllBtn')?.addEventListener('click', () => downloadTrackCollection(currentPlaylist.tracks, currentPlaylist.title || 'Плейлист'));
 
   // ---------- Load Likes + Smart Shuffle ----------
   function updateLikesStatsUi() {
@@ -1842,6 +1858,7 @@
         <div class="sc-card" data-open-pl="${i}">
           <div class="sc-card-art">
             ${pl.artwork ? `<img src="${escHtml(pl.artwork)}" loading="lazy" />` : '📀'}
+            <button class="sc-card-dl" data-dl-pl="${i}" title="Скачать весь плейлист офлайн">⬇</button>
             <button class="sc-card-play" data-play-pl="${i}">▶</button>
           </div>
           <div class="sc-card-title">${escHtml(pl.title)}</div>
@@ -1854,6 +1871,13 @@
   }
 
   $('playlistsGrid').addEventListener('click', async (e) => {
+    const dlBtn = e.target.closest('[data-dl-pl]');
+    if (dlBtn) {
+      e.stopPropagation();
+      const pl = myPlaylists[Number(dlBtn.dataset.dlPl)];
+      if (pl) await openOrPlayMixItem(pl, false, true);
+      return;
+    }
     const playBtn = e.target.closest('[data-play-pl]');
     const card = e.target.closest('[data-open-pl]');
     const idx = Number((playBtn || card)?.dataset.playPl ?? card?.dataset.openPl);
@@ -1880,6 +1904,7 @@
   wireTrackListClicks($('feedList'), () => feedTracks, 'Лента SoundCloud');
   $('feedRefreshBtn').addEventListener('click', loadFeed);
   $('feedShuffleBtn').addEventListener('click', () => playCollectionSmart(feedTracks, 'Лента подписок'));
+  $('feedDownloadAllBtn')?.addEventListener('click', () => downloadTrackCollection(feedTracks, 'Лента подписок'));
 
   // ---------- Search & SoundCloud URL ----------
   async function runSearch(raw) {
@@ -1935,6 +1960,7 @@
   });
   wireTrackListClicks($('searchResultsList'), () => searchTracks, 'Поиск SoundCloud');
   $('searchShuffleBtn').addEventListener('click', () => playCollectionSmart(searchTracks, 'Поиск SoundCloud'));
+  $('searchDownloadAllBtn')?.addEventListener('click', () => downloadTrackCollection(searchTracks, 'Результаты поиска'));
 
   // ---------- Offline Mode (Download & Play Without Internet) ----------
   function syncOfflineButtonsInDom() {
@@ -2033,41 +2059,71 @@
     playCollectionSmart(offlineTracks, 'Офлайн-треки');
   });
 
-  $('cancelBatchOfflineBtn')?.addEventListener('click', () => {
-    batchOfflineCancel = true;
-    $('offlineBatchStatus').textContent = 'Останавливаю после текущего трека...';
-  });
+  function setBatchStatusText(txt) {
+    if ($('offlineBatchStatus')) $('offlineBatchStatus').textContent = txt;
+    if ($('globalOfflineStatus')) $('globalOfflineStatus').textContent = txt;
+  }
 
-  $('downloadAllLikesBtn')?.addEventListener('click', async () => {
-    if (batchOfflineRunning) return;
-    if (!state?.scUser) return toast('Сначала войди в аккаунт SoundCloud', 'err');
-    if (!likesTracks.length) await loadLikes(false);
-    const pending = likesTracks.filter(t => t.scId && !offlineIds.has(String(t.scId)));
-    if (!pending.length) return toast('Все доступные любимые треки уже скачаны офлайн! ✓', 'ok');
+  function setBatchBarsVisible(vis) {
+    $('offlineBatchBar')?.classList.toggle('hidden', !vis);
+    $('globalOfflineBar')?.classList.toggle('hidden', !vis);
+  }
+
+  function cancelBatchDownload() {
+    if (!batchOfflineRunning) return;
+    batchOfflineCancel = true;
+    setBatchStatusText('Останавливаю после текущего трека...');
+  }
+
+  $('cancelBatchOfflineBtn')?.addEventListener('click', cancelBatchDownload);
+  $('globalCancelOfflineBtn')?.addEventListener('click', cancelBatchDownload);
+
+  async function downloadTrackCollection(tracks, label = 'Подборка') {
+    if (batchOfflineRunning) {
+      toast('Уже идёт скачивание треков — дождись завершения или нажми «Остановить»', 'err');
+      return;
+    }
+    const scOnly = (tracks || []).filter(t => t && t.source === 'soundcloud' && t.scId);
+    if (!scOnly.length) {
+      toast('Нет SoundCloud-треков для скачивания в этой подборке', 'err');
+      return;
+    }
+    const pending = scOnly.filter(t => !offlineIds.has(String(t.scId)));
+    if (!pending.length) {
+      toast(`Все треки из «${label}» уже сохранены офлайн! ✓`, 'ok');
+      return;
+    }
 
     batchOfflineRunning = true;
     batchOfflineCancel = false;
-    $('downloadAllLikesBtn').disabled = true;
-    $('offlineBatchBar').classList.remove('hidden');
+    setBatchBarsVisible(true);
 
     let okCnt = 0;
     let skipCnt = 0;
     for (let i = 0; i < pending.length; i++) {
       if (batchOfflineCancel) break;
       const t = pending[i];
-      $('offlineBatchStatus').textContent = `Скачиваю ${i + 1} / ${pending.length}: ${t.title} (готово: ${okCnt}, пропущено DRM: ${skipCnt})`;
+      setBatchStatusText(`⬇ «${label}» · ${i + 1} / ${pending.length}: ${t.title} (готово: ${okCnt}, пропущено DRM: ${skipCnt})`);
       const r = await downloadSingleOffline(t, true);
       if (r.ok) okCnt++;
       else skipCnt++;
     }
 
     batchOfflineRunning = false;
-    $('downloadAllLikesBtn').disabled = false;
-    $('offlineBatchBar').classList.add('hidden');
+    setBatchBarsVisible(false);
     toast(batchOfflineCancel
-      ? `Скачивание остановлено: сохранено ${okCnt} трек.`
-      : `Офлайн-загрузка завершена! Сохранено: ${okCnt}${skipCnt ? `, пропущено DRM/недоступных: ${skipCnt}` : ''}`, 'ok');
-  });
+      ? `Скачивание «${label}» остановлено: сохранено ${okCnt} трек.`
+      : `«${label}» скачано офлайн! Сохранено: ${okCnt}${skipCnt ? `, пропущено DRM/недоступных: ${skipCnt}` : ''}`, 'ok');
+  }
+
+  async function triggerDownloadAllLikes() {
+    if (!state?.scUser) return toast('Сначала войди в аккаунт SoundCloud', 'err');
+    if (!likesTracks.length) await loadLikes(false);
+    await downloadTrackCollection(likesTracks, 'Мои любимые');
+  }
+
+  $('downloadAllLikesBtn')?.addEventListener('click', triggerDownloadAllLikes);
+  $('likesDownloadAllBtn')?.addEventListener('click', triggerDownloadAllLikes);
 
   // ---------- Local / Phone Files ----------
   async function loadLocalFiles() {

@@ -1,6 +1,14 @@
 const { app, BrowserWindow, Tray, Menu, nativeImage, shell, session, globalShortcut, screen } = require('electron');
 const path = require('path');
 const fs = require('fs');
+
+// When running from packaged installer (.exe / app.asar), store user data in writable %APPDATA%\SoundBridge
+if (app.isPackaged) {
+  process.env.SOUNDBRIDGE_PACKAGED = '1';
+  process.env.SOUNDBRIDGE_DATA_DIR = path.join(app.getPath('userData'), 'data');
+  process.env.SOUNDBRIDGE_UPLOADS_DIR = path.join(app.getPath('userData'), 'uploads');
+}
+
 const {
   startServer,
   stopServer,
@@ -265,8 +273,8 @@ function createWidgetWindow() {
     return;
   }
 
-  const W = 348;
-  const H = 122;
+  const W = 368;
+  const H = 132;
   const primary = screen.getPrimaryDisplay().workArea;
   const saved = getSavedWidgetPosition();
   let x = primary.x + primary.width - W - 20;

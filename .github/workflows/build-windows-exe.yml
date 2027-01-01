@@ -1,0 +1,104 @@
+name: Build Windows Installer (.exe)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'electron-main.js'
+      - 'server.js'
+      - 'package.json'
+      - 'lib/**'
+      - 'public/**'
+      - 'assets/**'
+      - '.github/workflows/build-windows-exe.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build Windows NSIS Setup & Portable (.exe)
+        env:
+          # Optional Authenticode certificate secrets (set WIN_CSC_LINK + WIN_CSC_KEY_PASSWORD in GitHub Secrets for signed releases)
+          CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          CSC_IDENTITY_AUTO_DISCOVERY: ${{ secrets.WIN_CSC_LINK != '' && 'true' || 'false' }}
+        run: npm run build:win
+
+      - name: Generate SHA-256 Checksums
+        shell: pwsh
+        run: |
+          $files = @("dist/SoundBridge-Setup.exe", "dist/SoundBridge-Portable.exe")
+          $lines = @()
+          foreach ($f in $files) {
+            if (Test-Path $f) {
+              $h = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+              $name = Split-Path $f -Leaf
+              $lines += "$h  $name"
+            }
+          }
+          $lines | Out-File -FilePath "dist/SHA256SUMS.txt" -Encoding utf8
+          Get-Content "dist/SHA256SUMS.txt"
+
+      - name: Upload Windows Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SoundBridge-Windows-x64
+          path: |
+            dist/SoundBridge-Setup.exe
+            dist/SoundBridge-Portable.exe
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release (windows-latest)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HAS_CERT: ${{ secrets.WIN_CSC_LINK != '' && '1' || '0' }}
+        run: |
+          gh release delete windows-latest --yes 2>$null
+          git tag -f windows-latest
+          git push -f origin windows-latest
+          $signedNote = if ($env:HAS_CERT -eq "1") {
+            "Подписано цифровой подписью Authenticode."
+          } else {
+            "Сборка открытого исходного кода (без платного коммерческого сертификата EV/OV). Если Windows SmartScreen покажет предупреждение — нажмите «Подробнее» -> «Выполнить в любом случае». Проверить файл можно по SHA256SUMS.txt."
+          }
+          $notes = @(
+            "**Создатель:** Krigan (@kirillagut666)",
+            "",
+            "### Скачать для Windows (64-bit)",
+            "- **SoundBridge-Setup.exe** — обычный установщик (создаёт ярлык на рабочем столе и в меню «Пуск», Node.js не нужен).",
+            "- **SoundBridge-Portable.exe** — портативная версия (запускается сразу без установки).",
+            "",
+            "### Что внутри",
+            "- SoundCloud Dark Desktop (реки, лента, все любимые до 5000 треков, плейлисты, поиск)",
+            "- Офлайн-режим (скачивание отдельных треков и целых плейлистов, работает без интернета и VPN)",
+            "- Мини-виджет поверх всех окон (лайк, переключение, пауза, громкость)",
+            "- Умная перемешка без повторов (Fisher-Yates + «Только новые»)",
+            "- 10-полосный эквалайзер + локальный «Авто ИИ» (выключен по умолчанию)",
+            "- Автосохранение всех настроек, громкости, наушников и позиции виджета",
+            "- Пульт с телефона (QR) и Bluetooth-приёмник звука с телефона в наушники ПК",
+            "",
+            $signedNote
+          ) -join "`n"
+          Set-Content -Path "dist/RELEASE_NOTES.md" -Value $notes -Encoding utf8
+          gh release create windows-latest `
+            dist/SoundBridge-Setup.exe `
+            dist/SoundBridge-Portable.exe `
+            dist/SHA256SUMS.txt `
+            --title "SoundBridge Windows (.exe) — Latest" `
+            --notes-file "dist/RELEASE_NOTES.md"

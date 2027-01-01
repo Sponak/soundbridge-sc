@@ -14,17 +14,18 @@
     }
     .widget-card {
       position: relative;
-      width: calc(100% - 8px);
-      height: calc(100% - 8px);
-      margin: 4px;
-      padding: 10px 12px 11px;
+      width: calc(100% - 10px);
+      height: calc(100% - 10px);
+      margin: 5px;
+      padding: 11px 13px 14px;
       border-radius: 14px;
-      background: rgba(16, 16, 20, 0.92);
-      border: 1px solid rgba(255, 85, 0, 0.42);
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.65);
+      background: rgba(16, 16, 20, 0.94);
+      border: 1px solid rgba(255, 85, 0, 0.45);
+      box-shadow: 0 8px 22px rgba(0, 0, 0, 0.65);
       display: flex;
       flex-direction: column;
       justify-content: space-between;
+      gap: 8px;
       overflow: hidden;
       -webkit-app-region: drag;
     }
@@ -33,9 +34,10 @@
       align-items: center;
       gap: 10px;
       min-width: 0;
+      width: 100%;
     }
     .art {
-      width: 46px; height: 46px;
+      width: 44px; height: 44px;
       border-radius: 8px;
       background: #24242c;
       flex-shrink: 0;
@@ -88,17 +90,20 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
-      margin-top: 6px;
+      gap: 10px;
+      min-width: 0;
+      width: 100%;
     }
     .transport {
       display: flex;
       align-items: center;
-      gap: 5px;
+      gap: 6px;
+      flex-shrink: 0;
       -webkit-app-region: no-drag;
     }
     .cbtn {
       width: 28px; height: 28px;
+      flex-shrink: 0;
       border-radius: 50%;
       border: none;
       background: rgba(255, 255, 255, 0.07);
@@ -123,11 +128,14 @@
       align-items: center;
       gap: 6px;
       flex: 1;
-      max-width: 155px;
+      min-width: 0;
+      max-width: 195px;
       -webkit-app-region: no-drag;
     }
     .vol-wrap input[type="range"] {
       flex: 1;
+      min-width: 0;
+      width: 100%;
       -webkit-appearance: none;
       appearance: none;
       height: 4px;
@@ -146,7 +154,8 @@
     .vol-pct {
       font-size: 10.5px;
       color: #a1a1aa;
-      min-width: 26px;
+      min-width: 30px;
+      flex-shrink: 0;
       text-align: right;
       font-variant-numeric: tabular-nums;
     }

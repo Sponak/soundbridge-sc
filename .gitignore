@@ -13,7 +13,8 @@ npm-debug.log*
 Thumbs.db
 .DS_Store
 
-# iOS local build artifacts
+# Build output & iOS local build artifacts
+dist/
 ios/build/
 ios/dist/
 ios/SoundBridge.xcodeproj/

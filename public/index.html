@@ -13,7 +13,7 @@
     <span style="color:#ff5500;">☁</span>
     <span>SoundBridge</span>
     <span style="opacity:0.4;">·</span>
-    <span style="font-weight:500;">SoundCloud Desktop + Телефон → Наушники ПК</span>
+    <span style="font-weight:500;">by Krigan · SoundCloud Desktop + Телефон → Наушники ПК</span>
   </div>
 
   <div class="app-frame">
@@ -72,6 +72,12 @@
     <main class="sc-main">
       <div class="sc-container">
 
+        <!-- Global Batch Offline Download Progress Banner (visible from any view) -->
+        <div id="globalOfflineBar" class="offline-progress-row hidden">
+          <span id="globalOfflineStatus">Скачиваю треки офлайн...</span>
+          <button class="btn btn-sm btn-danger" id="globalCancelOfflineBtn">Остановить</button>
+        </div>
+
         <!-- VIEW 1: HOME / RECOMMENDATIONS ("Мои реки") -->
         <section class="view-section active" id="view-home">
           <div class="sc-hero-banner" id="loginPromoBanner">
@@ -104,8 +110,9 @@
               <h3>Лента подписок</h3>
               <div class="sub">Новые треки и репосты от артистов, на которых ты подписан в SoundCloud</div>
             </div>
-            <div style="display:flex;gap:8px;">
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button class="btn btn-sc btn-sm" id="feedShuffleBtn">🔀 Умная перемешка</button>
+              <button class="btn btn-sm" id="feedDownloadAllBtn" title="Скачать все треки из ленты для офлайн-прослушивания">⬇ Скачать всё</button>
               <button class="btn btn-sm" id="feedRefreshBtn">↻ Обновить</button>
             </div>
           </div>
@@ -139,6 +146,7 @@
                 </div>
                 <button class="btn btn-sc" id="smartShuffleAllLikesBtn" title="Честная перемешка всех любимых без повторов в этой сессии">🔀 Перемешать ВСЕ</button>
                 <button class="btn" id="smartShuffleLikesBtn" title="Перемешать только треки, которые ты ещё не слушал">✨ Только новые</button>
+                <button class="btn btn-sm" id="likesDownloadAllBtn" title="Скачать все любимые треки на ПК для офлайн-прослушивания">⬇ Скачать всё</button>
                 <button class="btn btn-sm" id="resetHistoryBtn" title="Забыть историю прослушанных и начать круг заново">↺ Сбросить</button>
                 <button class="btn btn-sm" id="refreshLikesBtn" title="Обновить список из SoundCloud">↻</button>
               </div>
@@ -206,7 +214,10 @@
               <h3 id="searchHeading">Поиск по SoundCloud</h3>
               <div class="sub" id="searchSub">Введи запрос или вставь любую ссылку SoundCloud вверху</div>
             </div>
-            <button class="btn btn-sc btn-sm" id="searchShuffleBtn">🔀 Перемешать найденное</button>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="btn btn-sc btn-sm" id="searchShuffleBtn">🔀 Перемешать найденное</button>
+              <button class="btn btn-sm" id="searchDownloadAllBtn" title="Скачать все найденные треки офлайн">⬇ Скачать всё</button>
+            </div>
           </div>
           <div class="chips" id="scChips">
             <button class="chip" data-q="phonk 2026 2027">🔥 Phonk</button>
@@ -232,9 +243,10 @@
                 <p id="plSub" style="margin-top:4px;"></p>
               </div>
             </div>
-            <div style="display:flex;gap:8px;">
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button class="btn btn-sc" id="plPlayAllBtn">▶ Играть по порядку</button>
               <button class="btn" id="plSmartShuffleBtn">🔀 Умная перемешка</button>
+              <button class="btn" id="plDownloadAllBtn" title="Скачать все треки из этого плейлиста офлайн">⬇ Скачать всё</button>
             </div>
           </div>
           <div id="plTracksList" class="sc-track-list"></div>
@@ -268,7 +280,7 @@
           <input type="range" id="volBar" min="0" max="100" value="85" />
         </div>
 
-        <button class="btn btn-sm eq-btn-pill" id="openEqBtn" title="Эквалайзер и Авто ИИ">🎚 EQ · Авто ИИ</button>
+        <button class="btn btn-sm eq-btn-pill" id="openEqBtn" title="Эквалайзер и Авто ИИ">🎚 EQ · Выкл</button>
 
         <div class="pb-now">
           <div class="pb-now-art" id="nowArt">☁️</div>
@@ -366,7 +378,7 @@
     <div class="drawer-body">
       <div class="eq-top-bar">
         <label class="eq-switch">
-          <input type="checkbox" id="eqEnabledCheck" checked />
+          <input type="checkbox" id="eqEnabledCheck" />
           <span>Эквалайзер включён</span>
         </label>
         <button class="btn btn-sm" id="eqResetBtn">Сбросить в 0</button>
