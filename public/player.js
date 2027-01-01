@@ -592,6 +592,8 @@
           playedSet.add(msg.event.trackKey);
           updateLikesStatsUi();
           refreshActiveTrackMarks();
+          sessionTracksPlayedForStar++;
+          if (sessionTracksPlayedForStar >= 4) maybeShowStarPrompt();
         }
         if (msg.event?.kind === 'history_reset') {
           playedSet.clear();
@@ -1732,7 +1734,82 @@
   $('openRemoteBtn').addEventListener('click', () => { closeProfileMenu(); openDrawer('drawer-remote'); });
   $('openBugBtn')?.addEventListener('click', () => { closeProfileMenu(); openDrawer('drawer-bug'); });
   $('devToBugBtn')?.addEventListener('click', () => openDrawer('drawer-bug'));
+  $('devStarGithubBtn')?.addEventListener('click', () => {
+    markStarPromptRated();
+    openExternalSafe('https://github.com/kirillagut666/soundbridge-sc');
+    toast('Спасибо за ⭐ на GitHub! Это помогает развивать SoundBridge ♥', 'ok');
+  });
   $('openDevBtn')?.addEventListener('click', () => { closeProfileMenu(); openDrawer('drawer-dev'); });
+
+  // ---------- Rare GitHub Star Rating Prompt ----------
+  const GH_STAR_KEY = 'sb_gh_star_prompt_v1';
+  const GH_STAR_COOLDOWN_MS = 10 * 24 * 60 * 60 * 1000; // Once every 10 days at most
+  let sessionTracksPlayedForStar = 0;
+  let starPromptShownThisSession = false;
+
+  function readStarState() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(GH_STAR_KEY) || '{}');
+      return {
+        launches: Number(raw.launches) || 0,
+        lastShownAt: Number(raw.lastShownAt) || 0,
+        rated: Boolean(raw.rated),
+        never: Boolean(raw.never),
+      };
+    } catch {
+      return { launches: 0, lastShownAt: 0, rated: false, never: false };
+    }
+  }
+  function saveStarState(st) {
+    try { localStorage.setItem(GH_STAR_KEY, JSON.stringify(st)); } catch {}
+  }
+  function markStarPromptRated() {
+    const st = readStarState();
+    st.rated = true;
+    st.lastShownAt = Date.now();
+    saveStarState(st);
+    $('ghStarCard')?.classList.add('hidden');
+  }
+  function snoozeStarPrompt(forever = false) {
+    const st = readStarState();
+    st.lastShownAt = Date.now();
+    if (forever) st.never = true;
+    saveStarState(st);
+    $('ghStarCard')?.classList.add('hidden');
+  }
+  function maybeShowStarPrompt() {
+    if (starPromptShownThisSession || document.hidden) return;
+    const st = readStarState();
+    if (st.rated || st.never) return;
+    if (st.launches < 2) return;
+    if (st.lastShownAt && (Date.now() - st.lastShownAt) < GH_STAR_COOLDOWN_MS) return;
+    starPromptShownThisSession = true;
+    st.lastShownAt = Date.now();
+    saveStarState(st);
+    $('ghStarCard')?.classList.remove('hidden');
+  }
+
+  // Record launch once per app start
+  {
+    const st = readStarState();
+    st.launches = (st.launches || 0) + 1;
+    saveStarState(st);
+  }
+  $('ghStarGoBtn')?.addEventListener('click', () => {
+    markStarPromptRated();
+    openExternalSafe('https://github.com/kirillagut666/soundbridge-sc');
+    toast('Спасибо за ⭐ на GitHub! Это помогает развивать SoundBridge ♥', 'ok');
+  });
+  $('ghStarLaterBtn')?.addEventListener('click', () => snoozeStarPrompt(false));
+  $('ghStarCloseBtn')?.addEventListener('click', () => snoozeStarPrompt(false));
+  $('ghStarNeverBtn')?.addEventListener('click', () => {
+    snoozeStarPrompt(true);
+    toast('Ок, больше не будем напоминать');
+  });
+  // Also gently check after 8 minutes of active listening if not already triggered by tracks
+  setTimeout(() => {
+    if (!audioEl.paused || sessionTracksPlayedForStar >= 2) maybeShowStarPrompt();
+  }, 8 * 60 * 1000);
   $('copyDevEmailBtn')?.addEventListener('click', () => {
     const mail = $('devEmailText')?.textContent?.trim();
     if (mail) navigator.clipboard?.writeText(mail).then(() => toast('Почта скопирована!', 'ok')).catch(() => {});

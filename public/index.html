@@ -577,7 +577,8 @@
         </a>
       </div>
 
-      <button class="btn" id="devToBugBtn" style="width:100%;margin-top:14px;">🐛 Сообщить об ошибке</button>
+      <button class="btn btn-sc" id="devStarGithubBtn" style="width:100%;margin-top:14px;">⭐ Оценить проект на GitHub</button>
+      <button class="btn" id="devToBugBtn" style="width:100%;margin-top:8px;">🐛 Сообщить об ошибке</button>
     </div>
   </aside>
 
@@ -627,6 +628,22 @@
       </div>
     </div>
   </aside>
+
+  <!-- Rare GitHub Star Rating Prompt Card -->
+  <div class="gh-star-card hidden" id="ghStarCard" role="dialog" aria-label="Оценить SoundBridge на GitHub">
+    <div class="gh-star-head">
+      <div class="gh-star-title"><span>⭐</span><span>Нравится SoundBridge?</span></div>
+      <button class="gh-star-close" id="ghStarCloseBtn" title="Напомнить позже">✕</button>
+    </div>
+    <div class="gh-star-desc">
+      Поддержи проект звездой на GitHub — это помогает развивать плеер и быстрее получить официальную подпись Windows!
+    </div>
+    <div class="gh-star-actions">
+      <button class="btn btn-sc btn-sm" id="ghStarGoBtn" style="flex:1;">⭐ Поставить звезду</button>
+      <button class="btn btn-sm" id="ghStarLaterBtn">Позже</button>
+    </div>
+    <button type="button" class="gh-star-never" id="ghStarNeverBtn">Больше не напоминать</button>
+  </div>
 
   <div id="scWidgetWrap"></div>
   <audio id="audioEl" crossorigin="anonymous" preload="auto"></audio>

@@ -1015,6 +1015,84 @@ body.remote-page { overflow: auto; }
   box-shadow: 0 4px 18px rgba(var(--sc-rgb), 0.35);
 }
 
+/* Rare GitHub Star Rating Card */
+.gh-star-card {
+  position: fixed;
+  right: 18px;
+  bottom: 84px;
+  z-index: 65;
+  width: 320px;
+  max-width: calc(100vw - 36px);
+  padding: 14px 15px 12px;
+  border-radius: 13px;
+  background: rgba(18, 18, 22, 0.96);
+  border: 1px solid rgba(var(--sc-rgb), 0.55);
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.65), 0 0 24px rgba(var(--sc-rgb), 0.16);
+  backdrop-filter: blur(12px);
+  animation: ghStarSlideIn 0.28s ease-out;
+}
+@keyframes ghStarSlideIn {
+  from { opacity: 0; transform: translateY(14px) scale(0.97); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+.gh-star-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.gh-star-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  font-weight: 800;
+  color: #fff;
+}
+.gh-star-close {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+}
+.gh-star-close:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+}
+.gh-star-desc {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+  margin-bottom: 11px;
+}
+.gh-star-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.gh-star-never {
+  margin-top: 8px;
+  padding: 0;
+  width: 100%;
+  background: none;
+  border: none;
+  color: var(--text-dim);
+  font-size: 11px;
+  cursor: pointer;
+  text-align: center;
+}
+.gh-star-never:hover {
+  color: var(--text-muted);
+  text-decoration: underline;
+}
+
 /* Official SoundCloud OAuth 2.1 Settings Section */
 .oauth-status {
   font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 99px;
