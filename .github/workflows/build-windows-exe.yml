@@ -58,8 +58,18 @@ jobs:
           name: SoundBridge-Windows-Unsigned
           path: dist-release/*.exe
 
+      - name: Check SignPath configuration
+        id: check-signpath
+        shell: pwsh
+        env:
+          SP_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SP_ORG: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+        run: |
+          $ready = if ($env:SP_TOKEN -and $env:SP_ORG) { "true" } else { "false" }
+          "enabled=$ready" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - name: Sign Windows binaries via SignPath Foundation (when configured)
-        if: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        if: steps.check-signpath.outputs.enabled == 'true'
         uses: signpath/github-action-submit-signing-request@v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -97,12 +107,12 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          SIGNED: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' && '1' || '0' }}
+          SIGNED: ${{ steps.check-signpath.outputs.enabled }}
         run: |
           gh release delete windows-latest --yes 2>$null
           git tag -f windows-latest
           git push -f origin windows-latest
-          $signLine = if ($env:SIGNED -eq "1") {
+          $signLine = if ($env:SIGNED -eq "true") {
             "Цифровая подпись: Free code signing provided by SignPath.io, certificate by SignPath Foundation."
           } else {
             "Сборка открытого исходного кода (MIT) на GitHub Actions. Если Windows SmartScreen покажет предупреждение до активации сертификата SignPath Foundation — нажмите «Подробнее» -> «Выполнить в любом случае». Хэши для проверки: SHA256SUMS.txt."
