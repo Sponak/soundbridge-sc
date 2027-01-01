@@ -1665,8 +1665,11 @@ impl SoundCloudClient {
             || host == "sndcdn.com"
             || host.ends_with(".soundcloud.com")
             || host == "soundcloud.com"
+            || host.ends_with(".soundcloud.cloud")
+            || host == "soundcloud.cloud"
             || host.ends_with(".akamaized.net")
             || host.ends_with(".cloudfront.net")
+            || host.ends_with(".fastly.net")
     }
 
     pub fn rewrite_m3u8(m3u8: &str, base_url: &str) -> String {
