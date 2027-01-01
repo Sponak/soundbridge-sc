@@ -6,10 +6,11 @@
   <style>
     :root {
       --sc: #ff5500;
+      --sc-rgb: 255, 85, 0;
       --sc-hover: #ff6b1a;
-      --sc-soft: rgba(255, 85, 0, 0.18);
-      --sc-glow: rgba(255, 85, 0, 0.45);
-      --sc-border: rgba(255, 85, 0, 0.48);
+      --sc-light: #ff9f66;
+      --sc-soft: rgba(var(--sc-rgb), 0.18);
+      --sc-glow: rgba(var(--sc-rgb), 0.45);
     }
     * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
     html, body {
@@ -24,10 +25,10 @@
       width: calc(100% - 10px);
       height: calc(100% - 10px);
       margin: 5px;
-      padding: 10px 13px 10px;
+      padding: 10px 13px 11px;
       border-radius: 14px;
       background: rgba(16, 16, 20, 0.94);
-      border: 1px solid var(--sc-border);
+      border: 1px solid rgba(var(--sc-rgb), 0.48);
       box-shadow: 0 8px 22px rgba(0, 0, 0, 0.65);
       display: flex;
       flex-direction: column;
@@ -54,7 +55,10 @@
       border: 1px solid rgba(255, 255, 255, 0.08);
     }
     .art img { width: 100%; height: 100%; object-fit: cover; display: block; }
-    .meta { flex: 1; min-width: 0; }
+    .meta {
+      flex: 1;
+      min-width: 0;
+    }
     .title {
       font-size: 13px;
       font-weight: 800;
@@ -64,9 +68,9 @@
       text-overflow: ellipsis;
     }
     .artist {
-      font-size: 11.5px;
+      font-size: 11px;
       color: #a1a1aa;
-      margin-top: 1px;
+      margin-top: 2px;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -87,17 +91,17 @@
     .like-btn:hover { color: #fff; background: rgba(255, 255, 255, 0.12); }
     .like-btn.liked {
       color: var(--sc);
-      border-color: var(--sc-border);
+      border-color: rgba(var(--sc-rgb), 0.55);
       background: var(--sc-soft);
     }
 
-    /* Live Visualizer + Seek Scrubber Row (matches main player bar!) */
+    /* Middle Scrubber + Live Visualizer Row */
     .scrubber-row {
       display: flex;
       align-items: center;
       gap: 7px;
-      min-width: 0;
       width: 100%;
+      min-width: 0;
       -webkit-app-region: no-drag;
     }
     .w-time {
@@ -111,14 +115,13 @@
     }
     .w-time.dur {
       color: #a1a1aa;
-      font-weight: 600;
       text-align: left;
     }
     .w-scrub-wrap {
       flex: 1;
       min-width: 0;
-      height: 26px;
       position: relative;
+      height: 24px;
       display: flex;
       align-items: center;
     }
@@ -138,7 +141,7 @@
       -webkit-appearance: none;
       appearance: none;
       height: 4px;
-      background: rgba(255, 255, 255, 0.2);
+      background: rgba(255, 255, 255, 0.18);
       border-radius: 99px;
       outline: none;
       cursor: pointer;
@@ -241,7 +244,7 @@
     <div class="scrubber-row">
       <span class="w-time" id="wCur">0:00</span>
       <div class="w-scrub-wrap">
-        <canvas id="wViz" width="280" height="26"></canvas>
+        <canvas id="wViz" width="240" height="24"></canvas>
         <input type="range" id="wSeek" min="0" max="100" value="0" step="0.5" />
       </div>
       <span class="w-time dur" id="wDur">0:00</span>

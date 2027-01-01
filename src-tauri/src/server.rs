@@ -153,11 +153,7 @@ impl AppContext {
             },
             sink_id: saved.sink_id.clone(),
             widget_enabled: saved.widget_enabled,
-            accent_color: if saved.accent_color.starts_with('#') && saved.accent_color.len() == 7 {
-                saved.accent_color.clone()
-            } else {
-                "#ff5500".to_string()
-            },
+            accent_color: sanitize_hex_color(&saved.accent_color),
             bass_boost: 0,
             eq,
             pc_connected: false,
@@ -1040,14 +1036,17 @@ async fn handle_ws_socket(socket: WebSocket, ctx: Arc<AppContext>) {
                     ctx.broadcast_state(Some(json!({ "kind": "played_marked", "trackKey": tk })));
                 }
             }
+            "pc_viz" => {
+                // Relay compact frequency bars ONLY if a widget client is connected (zero overhead otherwise!)
+                let has_widget = ctx.clients.lock().unwrap().values().any(|r| r == "widget");
+                if has_widget {
+                    if let Some(bars) = val.get("bars") {
+                        ctx.broadcast_json(&json!({ "type": "viz", "bars": bars }));
+                    }
+                }
+            }
             "pc_ended" => {
                 ctx.handle_track_ended();
-            }
-            "pc_viz" => {
-                // Relay live visualizer spectrum bars to floating widget
-                if let Some(bars) = val.get("bars") {
-                    ctx.broadcast_json(&json!({ "type": "viz", "bars": bars }));
-                }
             }
             "control" => {
                 ctx.handle_control(&val);
@@ -1493,6 +1492,14 @@ async fn api_offline_artwork(
 
 // ---------- Settings, Widget, External Links ----------
 
+fn sanitize_hex_color(raw: &str) -> String {
+    let t = raw.trim();
+    if t.len() == 7 && t.starts_with('#') && t[1..].chars().all(|c| c.is_ascii_hexdigit()) {
+        return t.to_lowercase();
+    }
+    "#ff5500".to_string()
+}
+
 async fn api_settings_sink(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>) -> Json<Value> {
     let sink_id = body.get("sinkId").and_then(|v| v.as_str()).unwrap_or("").to_string();
     ctx.state.lock().unwrap().sink_id = sink_id.clone();
@@ -1501,16 +1508,8 @@ async fn api_settings_sink(State(ctx): State<Arc<AppContext>>, Json(body): Json<
 }
 
 async fn api_settings_theme(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>) -> Json<Value> {
-    let raw = body
-        .get("accentColor")
-        .and_then(|v| v.as_str())
-        .unwrap_or("#ff5500")
-        .trim()
-        .to_lowercase();
-    let valid = raw.len() == 7
-        && raw.starts_with('#')
-        && raw.chars().skip(1).all(|c| c.is_ascii_hexdigit());
-    let color = if valid { raw } else { "#ff5500".to_string() };
+    let raw = body.get("accentColor").and_then(|v| v.as_str()).unwrap_or("#ff5500");
+    let color = sanitize_hex_color(raw);
     ctx.state.lock().unwrap().accent_color = color.clone();
     ctx.persist_settings();
     ctx.broadcast_state(Some(json!({ "kind": "theme_changed", "accentColor": color })));

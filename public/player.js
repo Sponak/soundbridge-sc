@@ -443,23 +443,65 @@
     }
   });
 
+  function parseHexRgb(hex) {
+    const clean = String(hex || '').trim().toLowerCase();
+    if (!/^#[0-9a-f]{6}$/.test(clean)) return { hex: '#ff5500', r: 255, g: 85, b: 0 };
+    return {
+      hex: clean,
+      r: parseInt(clean.slice(1, 3), 16),
+      g: parseInt(clean.slice(3, 5), 16),
+      b: parseInt(clean.slice(5, 7), 16),
+    };
+  }
+
+  function rgbToHex(r, g, b) {
+    const clamp = (n) => Math.max(0, Math.min(255, Math.round(Number(n) || 0)));
+    return '#' + [clamp(r), clamp(g), clamp(b)].map(v => v.toString(16).padStart(2, '0')).join('');
+  }
+
+  function applyAccentColor(hex, syncInputs = true) {
+    const { hex: h, r, g, b } = parseHexRgb(hex);
+    currentAccentHex = h;
+    const hover = rgbToHex(r + (255 - r) * 0.16, g + (255 - g) * 0.16, b + (255 - b) * 0.16);
+    const light = rgbToHex(r + (255 - r) * 0.42, g + (255 - g) * 0.42, b + (255 - b) * 0.42);
+    const root = document.documentElement.style;
+    root.setProperty('--sc', h);
+    root.setProperty('--sc-rgb', `${r}, ${g}, ${b}`);
+    root.setProperty('--sc-hover', hover);
+    root.setProperty('--sc-light', light);
+    root.setProperty('--sc-soft', `rgba(${r}, ${g}, ${b}, 0.16)`);
+    root.setProperty('--sc-glow', `rgba(${r}, ${g}, ${b}, 0.36)`);
+
+    if (syncInputs) {
+      if ($('accentColorPicker')) $('accentColorPicker').value = h;
+      if ($('accentHexInput') && document.activeElement !== $('accentHexInput')) $('accentHexInput').value = h;
+      if ($('rgbR')) $('rgbR').value = r;
+      if ($('rgbG')) $('rgbG').value = g;
+      if ($('rgbB')) $('rgbB').value = b;
+      if ($('rgbRVal')) $('rgbRVal').textContent = String(r);
+      if ($('rgbGVal')) $('rgbGVal').textContent = String(g);
+      if ($('rgbBVal')) $('rgbBVal').textContent = String(b);
+      document.querySelectorAll('#rgbPresetsGrid .rgb-swatch').forEach(sw => {
+        sw.classList.toggle('active', (sw.dataset.color || '').toLowerCase() === h);
+      });
+    }
+  }
+
   // Visualizer behind bottom scrubber — runs ONLY while playing (~20 FPS, 0% CPU when paused!)
   let vizRafId = null;
   let lastVizTs = 0;
   let lastWidgetVizTs = 0;
-
-  function sendWidgetVizSnapshot() {
+  function emitWidgetVizBars(nowTs) {
     if (!state?.widgetEnabled || !analyser || !freqData || audioEl.paused) return;
-    const now = performance.now();
-    if (now - lastWidgetVizTs < 65) return;
-    lastWidgetVizTs = now;
-    const wBars = 26;
-    const out = new Array(wBars);
-    for (let i = 0; i < wBars; i++) {
-      const idx = Math.min(freqData.length - 1, Math.floor((i / wBars) * freqData.length * 0.85));
-      out[i] = freqData[idx];
+    if (nowTs - lastWidgetVizTs < 85) return;
+    lastWidgetVizTs = nowTs;
+    const count = 20;
+    const bars = [];
+    for (let i = 0; i < count; i++) {
+      const idx = Math.min(freqData.length - 1, Math.floor((i / count) * freqData.length * 0.8));
+      bars.push(Math.round((freqData[idx] / 255) * 20));
     }
-    sendWs({ type: 'pc_viz', bars: out });
+    sendWs({ type: 'pc_viz', bars });
   }
 
   function drawVisualizer(ts = 0) {
@@ -477,7 +519,7 @@
     if (!analyser || !freqData) return;
     analyser.getByteFrequencyData(freqData);
     updateAutoAiFromSpectrum();
-    sendWidgetVizSnapshot();
+    emitWidgetVizBars(ts);
     const bars = 36;
     const gap = 3;
     const bw = (w - gap * (bars - 1)) / bars;
@@ -503,20 +545,16 @@
     if (!document.hidden) startVisualizerLoop();
   });
 
-  // Keep Auto-AI & Floating Widget visualizer alive even when minimized to System Tray!
-  let bgAiTick = 0;
+  // Keep Auto-AI spectral equalizer & floating widget visualizer alive even when main window is in System Tray!
   setInterval(() => {
     if (!document.hidden || audioEl.paused || !analyser || !freqData) return;
     const needAi = eqState.enabled && eqState.preset === 'auto';
     const needWidget = Boolean(state?.widgetEnabled);
     if (!needAi && !needWidget) return;
     analyser.getByteFrequencyData(freqData);
-    if (needWidget) sendWidgetVizSnapshot();
-    bgAiTick++;
-    if (needAi && bgAiTick % 12 === 0) {
-      updateAutoAiFromSpectrum();
-    }
-  }, 80);
+    if (needAi) updateAutoAiFromSpectrum();
+    if (needWidget) emitWidgetVizBars(performance.now());
+  }, 150);
 
   // ---------- WebSocket Sync ----------
   function sendWs(obj) {
@@ -563,6 +601,9 @@
         }
         if (msg.event?.kind === 'offline_changed') {
           if (!batchOfflineRunning) scheduleOfflineListReload();
+        }
+        if (msg.event?.kind === 'theme_changed' && msg.event.accentColor) {
+          applyAccentColor(msg.event.accentColor);
         }
         if (state.sinkId && state.sinkId !== appliedSinkId) {
           applySavedSink(state.sinkId);
@@ -1020,41 +1061,49 @@
   function renderState() {
     if (!state) return;
 
-    // Account UI & Profile Menu State
+    // Account & Profile Dropdown UI
     const u = state.scUser;
-    if (state.accentColor && state.accentColor !== currentAccentHex) {
-      applyAccentColor(state.accentColor, false);
-    }
     $('appUpdateBtn')?.classList.toggle('hidden', !state.updateAvailable?.available);
+    if (state.accentColor && state.accentColor.toLowerCase() !== currentAccentHex.toLowerCase()) {
+      applyAccentColor(state.accentColor);
+    }
     const wOn = Boolean(state.widgetEnabled);
-    const wState = $('widgetMenuState');
-    if (wState) {
-      wState.textContent = wOn ? 'ВКЛ' : 'ВЫКЛ';
-      wState.classList.toggle('on', wOn);
+    const wBadge = $('widgetMenuBadge');
+    if (wBadge) {
+      wBadge.textContent = wOn ? 'ВКЛ' : 'ВЫКЛ';
+      wBadge.classList.toggle('on', wOn);
     }
     if ($('settingsWidgetCheck')) $('settingsWidgetCheck').checked = wOn;
+
     $('scLoginBtn').classList.toggle('hidden', Boolean(u));
-    $('guestMenuBtn')?.classList.toggle('hidden', Boolean(u));
-    $('scUserPill').classList.toggle('hidden', !u);
-    $('menuLogoutSep')?.classList.toggle('hidden', !u);
     $('scLogoutBtn')?.classList.toggle('hidden', !u);
+    $('logoutMenuSep')?.classList.toggle('hidden', !u);
     $('loginPromoBanner').classList.toggle('hidden', Boolean(u));
     $('homeQuickLogged').classList.toggle('hidden', !u);
+    const av = $('scUserAvatar');
+    const avFb = $('scUserAvatarFallback');
     if (u) {
       $('scUserName').textContent = u.username;
-      const av = $('scUserAvatar');
       if (u.avatar) {
         av.src = u.avatar;
         av.classList.remove('hidden');
+        avFb?.classList.add('hidden');
       } else {
         av.removeAttribute('src');
         av.classList.add('hidden');
+        if (avFb) { avFb.textContent = (u.username || 'U')[0].toUpperCase(); avFb.classList.remove('hidden'); }
       }
+    } else {
+      $('scUserName').textContent = 'Меню';
+      av.removeAttribute('src');
+      av.classList.add('hidden');
+      if (avFb) { avFb.textContent = '☰'; avFb.classList.remove('hidden'); }
     }
 
     // Remote status
     const rc = state.remotesCount || 0;
     $('remoteDot').className = rc > 0 ? 'dot green' : 'dot';
+    if ($('remoteMenuBadge')) $('remoteMenuBadge').textContent = String(rc);
     $('remoteConnectedLabel').textContent = `Подключено телефонов по Wi-Fi: ${rc}`;
 
     // Bluetooth
@@ -1436,9 +1485,26 @@
     });
   });
 
-  // Floating Always-On-Top Widget Toggle (from Profile Menu OR Settings Drawer)
-  async function toggleWidgetAction(desired = null) {
-    const next = typeof desired === 'boolean' ? desired : !Boolean(state?.widgetEnabled);
+  // Profile Dropdown Menu
+  function closeProfileMenu() {
+    $('profileDropdown')?.classList.add('hidden');
+    $('profileMenuBtn')?.classList.remove('open');
+  }
+  $('profileMenuBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const dd = $('profileDropdown');
+    if (!dd) return;
+    const willOpen = dd.classList.contains('hidden');
+    dd.classList.toggle('hidden', !willOpen);
+    $('profileMenuBtn')?.classList.toggle('open', willOpen);
+  });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('#profileMenuWrap')) closeProfileMenu();
+  });
+
+  // Floating Always-On-Top Widget Toggle
+  async function toggleFloatingWidget(explicitEnabled = null) {
+    const next = typeof explicitEnabled === 'boolean' ? explicitEnabled : !Boolean(state?.widgetEnabled);
     try {
       const res = await fetch('/api/widget/toggle', {
         method: 'POST',
@@ -1449,97 +1515,58 @@
       if (state) state.widgetEnabled = Boolean(data.enabled);
       renderState();
       toast(data.enabled
-        ? '📌 Виджет включён поверх всех окон (выключается в меню)'
+        ? '📌 Виджет включён поверх всех окон (закрыть можно только здесь)'
         : 'Виджет выключен', 'ok');
     } catch (err) {
       toast('Ошибка виджета: ' + err.message, 'err');
     }
   }
-  $('toggleWidgetBtn')?.addEventListener('click', () => { closeProfileMenu(); toggleWidgetAction(); });
-  $('settingsWidgetCheck')?.addEventListener('change', () => toggleWidgetAction($('settingsWidgetCheck').checked));
-
-  // Profile Dropdown Menu
-  function closeProfileMenu() {
-    $('profileMenu')?.classList.add('hidden');
-  }
-  function toggleProfileMenu(e) {
-    e?.stopPropagation();
-    $('profileMenu')?.classList.toggle('hidden');
-  }
-  $('scUserPill')?.addEventListener('click', toggleProfileMenu);
-  $('guestMenuBtn')?.addEventListener('click', toggleProfileMenu);
-  document.addEventListener('click', (e) => {
-    if (!e.target.closest('#profileMenuWrap')) closeProfileMenu();
+  $('toggleWidgetBtn')?.addEventListener('click', () => {
+    closeProfileMenu();
+    toggleFloatingWidget();
+  });
+  $('settingsWidgetCheck')?.addEventListener('change', () => {
+    toggleFloatingWidget($('settingsWidgetCheck').checked);
+  });
+  $('settingsOpenEqBtn')?.addEventListener('click', () => {
+    renderEqUi();
+    openDrawer('drawer-eq');
   });
 
-  // RGB Accent Color Engine (applies across entire UI + visualizer + floating widget)
+  // RGB Theme Color Controls (Settings Drawer)
   let themeSaveTimer = null;
-  function rgbToHex(r, g, b) {
-    const h = (n) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0');
-    return `#${h(r)}${h(g)}${h(b)}`;
+  function setAndPersistAccent(hex, syncInputs = true) {
+    const parsed = parseHexRgb(hex);
+    applyAccentColor(parsed.hex, syncInputs);
+    if (state) state.accentColor = parsed.hex;
+    if (themeSaveTimer) clearTimeout(themeSaveTimer);
+    themeSaveTimer = setTimeout(() => {
+      fetch('/api/settings/theme', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accentColor: parsed.hex }),
+      }).catch(() => {});
+    }, 100);
   }
-
-  function applyAccentColor(hex, persist = false) {
-    if (!/^#[0-9a-fA-F]{6}$/.test(hex || '')) return;
-    const clean = hex.toLowerCase();
-    currentAccentHex = clean;
-    const r = parseInt(clean.slice(1, 3), 16);
-    const g = parseInt(clean.slice(3, 5), 16);
-    const b = parseInt(clean.slice(5, 7), 16);
-    const lr = Math.min(255, Math.round(r + (255 - r) * 0.16));
-    const lg = Math.min(255, Math.round(g + (255 - g) * 0.16));
-    const lb = Math.min(255, Math.round(b + (255 - b) * 0.16));
-
-    const root = document.documentElement.style;
-    root.setProperty('--sc', clean);
-    root.setProperty('--sc-hover', `rgb(${lr}, ${lg}, ${lb})`);
-    root.setProperty('--sc-soft', `rgba(${r}, ${g}, ${b}, 0.16)`);
-    root.setProperty('--sc-glow', `rgba(${r}, ${g}, ${b}, 0.38)`);
-    root.setProperty('--sc-border', `rgba(${r}, ${g}, ${b}, 0.45)`);
-
-    if ($('accentColorPicker')) $('accentColorPicker').value = clean;
-    if ($('accentHexInput') && document.activeElement !== $('accentHexInput')) $('accentHexInput').value = clean;
-    if ($('rgbR')) { $('rgbR').value = r; $('rgbRVal').textContent = String(r); }
-    if ($('rgbG')) { $('rgbG').value = g; $('rgbGVal').textContent = String(g); }
-    if ($('rgbB')) { $('rgbB').value = b; $('rgbBVal').textContent = String(b); }
-    document.querySelectorAll('#accentSwatches .rgb-swatch').forEach(sw => {
-      sw.classList.toggle('active', sw.dataset.color === clean);
-    });
-
-    if (persist) {
-      if (state) state.accentColor = clean;
-      if (themeSaveTimer) clearTimeout(themeSaveTimer);
-      themeSaveTimer = setTimeout(() => {
-        fetch('/api/settings/theme', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ accentColor: clean }),
-        }).catch(() => {});
-      }, 120);
-    }
-  }
-
-  $('accentColorPicker')?.addEventListener('input', (e) => applyAccentColor(e.target.value, true));
-  $('accentHexInput')?.addEventListener('input', (e) => {
-    const v = e.target.value.trim();
-    if (/^#[0-9a-fA-F]{6}$/.test(v)) applyAccentColor(v, true);
+  $('accentColorPicker')?.addEventListener('input', () => setAndPersistAccent($('accentColorPicker').value, true));
+  $('accentHexInput')?.addEventListener('input', () => {
+    const v = $('accentHexInput').value.trim();
+    if (/^#[0-9a-fA-F]{6}$/.test(v)) setAndPersistAccent(v, true);
   });
-  function onRgbSliderInput() {
-    const hex = rgbToHex(Number($('rgbR').value), Number($('rgbG').value), Number($('rgbB').value));
-    applyAccentColor(hex, true);
-  }
-  $('rgbR')?.addEventListener('input', onRgbSliderInput);
-  $('rgbG')?.addEventListener('input', onRgbSliderInput);
-  $('rgbB')?.addEventListener('input', onRgbSliderInput);
-  $('accentSwatches')?.addEventListener('click', (e) => {
+  ['rgbR', 'rgbG', 'rgbB'].forEach(id => {
+    $(id)?.addEventListener('input', () => {
+      const hex = rgbToHex($('rgbR').value, $('rgbG').value, $('rgbB').value);
+      setAndPersistAccent(hex, true);
+    });
+  });
+  $('rgbPresetsGrid')?.addEventListener('click', (e) => {
     const sw = e.target.closest('.rgb-swatch');
-    if (sw?.dataset.color) applyAccentColor(sw.dataset.color, true);
+    if (sw?.dataset.color) setAndPersistAccent(sw.dataset.color, true);
   });
   $('resetAccentBtn')?.addEventListener('click', () => {
-    applyAccentColor('#ff5500', true);
-    toast('Возвращён стандартный цвет SoundCloud', 'ok');
+    setAndPersistAccent('#ff5500', true);
+    toast('Цвет сброшен на стандартный оранжевый', 'ok');
   });
-  $('settingsOpenEqBtn')?.addEventListener('click', () => { renderEqUi(); openDrawer('drawer-eq'); });
 
   // Drawers (toggleable; Queue & EQ stay non-blocking with zero blur!)
   let activeDrawerId = null;
@@ -1564,10 +1591,10 @@
   }
   $('drawerBackdrop').addEventListener('click', closeDrawers);
   document.querySelectorAll('[data-close-drawer]').forEach(b => b.addEventListener('click', closeDrawers));
+  $('openSettingsBtn')?.addEventListener('click', () => { closeProfileMenu(); openDrawer('drawer-settings'); });
   $('openBtBtn').addEventListener('click', () => { closeProfileMenu(); openDrawer('drawer-bt'); });
   $('heroBtBtn').addEventListener('click', () => openDrawer('drawer-bt'));
   $('openRemoteBtn').addEventListener('click', () => { closeProfileMenu(); openDrawer('drawer-remote'); });
-  $('openSettingsBtn')?.addEventListener('click', () => { closeProfileMenu(); openDrawer('drawer-settings'); });
   $('openBugBtn')?.addEventListener('click', () => { closeProfileMenu(); openDrawer('drawer-bug'); });
   $('devToBugBtn')?.addEventListener('click', () => openDrawer('drawer-bug'));
   $('openDevBtn')?.addEventListener('click', () => { closeProfileMenu(); openDrawer('drawer-dev'); });
@@ -1885,7 +1912,6 @@
   $('scLoginBtn').addEventListener('click', triggerLogin);
   $('heroLoginBtn').addEventListener('click', triggerLogin);
   $('scLogoutBtn').addEventListener('click', async () => {
-    closeProfileMenu();
     if (!confirm('Выйти из аккаунта SoundCloud?')) return;
     await fetch('/api/sc/logout', { method: 'POST' });
     likesTracks = [];
@@ -2725,14 +2751,17 @@
 
     if (conn) {
       $('btTopDot').className = 'dot blue';
-      $('btTopText').textContent = `${bt.deviceName || 'Телефон'} → ПК`;
+      $('btTopText').textContent = `Bluetooth: ${bt.deviceName || 'Телефон'}`;
       $('btActiveDevice').textContent = `Устройство: ${bt.deviceName || 'Телефон'}`;
+      if ($('btMenuBadge')) { $('btMenuBadge').textContent = 'ВКЛ'; $('btMenuBadge').className = 'pm-badge bt-on'; }
     } else if (loading) {
       $('btTopDot').className = 'dot orange';
-      $('btTopText').textContent = 'Подключение...';
+      $('btTopText').textContent = 'Bluetooth...';
+      if ($('btMenuBadge')) { $('btMenuBadge').textContent = '...'; $('btMenuBadge').className = 'pm-badge'; }
     } else {
       $('btTopDot').className = 'dot';
       $('btTopText').textContent = 'Bluetooth';
+      if ($('btMenuBadge')) { $('btMenuBadge').textContent = 'Выкл'; $('btMenuBadge').className = 'pm-badge'; }
     }
 
     if (bt.error) {

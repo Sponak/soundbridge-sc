@@ -94,8 +94,27 @@
     $('rPlay').textContent = state.isPlaying ? '⏸' : '▶';
   }
 
+  function applyRemoteAccent(hex) {
+    const clean = String(hex || '').trim().toLowerCase();
+    if (!/^#[0-9a-f]{6}$/.test(clean)) return;
+    const r = parseInt(clean.slice(1, 3), 16);
+    const g = parseInt(clean.slice(3, 5), 16);
+    const b = parseInt(clean.slice(5, 7), 16);
+    const toH = (n) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0');
+    const hover = '#' + toH(r + (255 - r) * 0.16) + toH(g + (255 - g) * 0.16) + toH(b + (255 - b) * 0.16);
+    const light = '#' + toH(r + (255 - r) * 0.42) + toH(g + (255 - g) * 0.42) + toH(b + (255 - b) * 0.42);
+    const root = document.documentElement.style;
+    root.setProperty('--sc', clean);
+    root.setProperty('--sc-rgb', `${r}, ${g}, ${b}`);
+    root.setProperty('--sc-hover', hover);
+    root.setProperty('--sc-light', light);
+    root.setProperty('--sc-soft', `rgba(${r}, ${g}, ${b}, 0.16)`);
+    root.setProperty('--sc-glow', `rgba(${r}, ${g}, ${b}, 0.36)`);
+  }
+
   function render() {
     if (!state) return;
+    if (state.accentColor) applyRemoteAccent(state.accentColor);
 
     const btConn = state.bluetooth?.status === 'connected';
     if (btConn) {

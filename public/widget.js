@@ -1,7 +1,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const vizCanvas = $('wViz');
-  const vizCtx = vizCanvas?.getContext('2d');
+  const vizCtx = vizCanvas ? vizCanvas.getContext('2d') : null;
 
   let ws = null;
   let state = null;
@@ -21,34 +21,36 @@
   }
 
   function applyAccentColor(hex) {
-    if (!/^#[0-9a-fA-F]{6}$/.test(hex || '')) return;
-    accentHex = hex.toLowerCase();
-    const r = parseInt(accentHex.slice(1, 3), 16);
-    const g = parseInt(accentHex.slice(3, 5), 16);
-    const b = parseInt(accentHex.slice(5, 7), 16);
-    const lr = Math.min(255, Math.round(r + (255 - r) * 0.16));
-    const lg = Math.min(255, Math.round(g + (255 - g) * 0.16));
-    const lb = Math.min(255, Math.round(b + (255 - b) * 0.16));
+    const clean = String(hex || '').trim().toLowerCase();
+    if (!/^#[0-9a-f]{6}$/.test(clean)) return;
+    accentHex = clean;
+    const r = parseInt(clean.slice(1, 3), 16);
+    const g = parseInt(clean.slice(3, 5), 16);
+    const b = parseInt(clean.slice(5, 7), 16);
+    const toH = (n) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0');
+    const hover = '#' + toH(r + (255 - r) * 0.16) + toH(g + (255 - g) * 0.16) + toH(b + (255 - b) * 0.16);
+    const light = '#' + toH(r + (255 - r) * 0.42) + toH(g + (255 - g) * 0.42) + toH(b + (255 - b) * 0.42);
     const root = document.documentElement.style;
-    root.setProperty('--sc', accentHex);
-    root.setProperty('--sc-hover', `rgb(${lr}, ${lg}, ${lb})`);
+    root.setProperty('--sc', clean);
+    root.setProperty('--sc-rgb', `${r}, ${g}, ${b}`);
+    root.setProperty('--sc-hover', hover);
+    root.setProperty('--sc-light', light);
     root.setProperty('--sc-soft', `rgba(${r}, ${g}, ${b}, 0.18)`);
     root.setProperty('--sc-glow', `rgba(${r}, ${g}, ${b}, 0.45)`);
-    root.setProperty('--sc-border', `rgba(${r}, ${g}, ${b}, 0.5)`);
   }
 
-  function drawWidgetViz(bars) {
-    if (!vizCanvas || !vizCtx) return;
+  function drawVizBars(bars) {
+    if (!vizCtx || !vizCanvas) return;
     const w = vizCanvas.width;
     const h = vizCanvas.height;
     vizCtx.clearRect(0, 0, w, h);
-    if (!Array.isArray(bars) || !bars.length || !state?.isPlaying) return;
-    const n = bars.length;
-    const gap = 2;
-    const bw = Math.max(2, (w - gap * (n - 1)) / n);
+    if (!Array.isArray(bars) || !bars.length) return;
+    const gap = 3;
+    const bw = (w - gap * (bars.length - 1)) / bars.length;
     vizCtx.fillStyle = accentHex;
-    for (let i = 0; i < n; i++) {
-      const bh = Math.max(2, ((Number(bars[i]) || 0) / 255) * h);
+    for (let i = 0; i < bars.length; i++) {
+      const val = Math.max(0, Math.min(20, Number(bars[i]) || 0));
+      const bh = Math.max(2, (val / 20) * h);
       vizCtx.fillRect(i * (bw + gap), h - bh, bw, bh);
     }
   }
@@ -90,7 +92,9 @@
           if (state.scUser) refreshLikedSet();
           else likedIds.clear();
         }
-        if (!state.isPlaying) drawWidgetViz([]);
+        if (msg.event?.kind === 'theme_changed' && msg.event.accentColor) {
+          applyAccentColor(msg.event.accentColor);
+        }
         render();
       } else if (msg.type === 'meta' && state) {
         state.volume = msg.volume;
@@ -99,9 +103,10 @@
       } else if (msg.type === 'progress' && state) {
         state.position = msg.position;
         state.duration = msg.duration;
+        state.isPlaying = msg.isPlaying;
         renderProgress();
       } else if (msg.type === 'viz') {
-        drawWidgetViz(msg.bars);
+        drawVizBars(state?.isPlaying ? msg.bars : []);
       }
     };
     ws.onclose = () => setTimeout(connectWs, 1200);
@@ -125,8 +130,8 @@
     const pos = Math.max(0, Number(state.position) || 0);
     $('wCur').textContent = fmtTime(pos);
     $('wDur').textContent = fmtTime(dur);
-    $('wSeek').max = dur || 100;
-    $('wSeek').value = Math.min(dur || 100, pos);
+    $('wSeek').max = dur > 0 ? dur : 100;
+    $('wSeek').value = dur > 0 ? Math.min(dur, pos) : 0;
   }
 
   function render() {
@@ -149,6 +154,7 @@
       $('wLikeBtn').style.visibility = 'hidden';
     }
     $('wPlay').textContent = state.isPlaying ? '⏸' : '▶';
+    if (!state.isPlaying) drawVizBars([]);
     renderVolume();
     renderProgress();
   }

@@ -155,7 +155,7 @@ impl Default for SavedSettings {
             widget_pos: None,
             auth_profile_gen: 0,
             last_release_tag_ts: String::new(),
-            accent_color: "#ff5500".to_string(),
+            accent_color: default_accent_color(),
         }
     }
 }
