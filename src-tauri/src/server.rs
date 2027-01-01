@@ -497,22 +497,25 @@ impl AppContext {
             if orig.is_empty() {
                 *orig = st.queue.clone();
             }
-            let prefix = st.queue[..=cur_idx].to_vec();
-            let mut upcoming = st.queue[(cur_idx + 1)..].to_vec();
+            // Shuffle ALL other tracks across the entire playlist (both before and after current!),
+            // so tracks earlier than the current song are never trapped behind it.
+            let mut others: Vec<Track> = st
+                .queue
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| *idx != cur_idx)
+                .map(|(_, t)| t.clone())
+                .collect();
             if st.vibe_shuffle {
-                let recent_artists: Vec<String> = prefix
-                    .iter()
-                    .rev()
-                    .take(4)
-                    .map(|t| t.artist.clone())
-                    .collect();
-                upcoming = self.shuffle.build_vibe_chain(&cur, &upcoming, &recent_artists, None, None);
+                others = self.shuffle.build_vibe_chain(&cur, &others, &[], None, None);
             } else {
-                upcoming = SmartShuffleManager::fisher_yates(&upcoming);
+                others = SmartShuffleManager::fisher_yates(&others);
             }
-            let mut new_q = prefix;
-            new_q.extend(upcoming);
+            let mut new_q = Vec::with_capacity(st.queue.len());
+            new_q.push(cur);
+            new_q.extend(others);
             st.queue = new_q;
+            st.current_index = 0;
         } else if !orig.is_empty() {
             let current_uids: HashSet<String> = st.queue.iter().map(|t| t.uid.clone()).collect();
             let mut restored: Vec<Track> = orig
@@ -1028,37 +1031,61 @@ impl AppContext {
                     let valid = {
                         let mut st = self.state.lock().unwrap();
                         if i < st.queue.len() {
-                            st.current_index = i as i32;
+                            let cur = st.queue[i].clone();
+                            let mut sp = self.session_played.lock().unwrap();
+                            sp.insert(cur.canonical_key());
                             st.position = 0.0;
                             st.duration = 0.0;
                             st.is_playing = true;
                             st.play_nonce += 1;
                             *self.marked_current_played.lock().unwrap() = false;
-                            // In Vibe Shuffle mode, dynamically re-align upcoming tail to the newly picked track!
-                            if st.shuffle
-                                && st.vibe_shuffle
-                                && st.queue_context_title != "🌊 Моя волна"
-                                && !st.queue_context_title.starts_with("🌊 Волна: ")
-                                && i + 2 < st.queue.len()
-                            {
-                                let cur = st.queue[i].clone();
-                                let recent_artists: Vec<String> = st.queue[..=i]
+
+                            let is_wave = st.queue_context_title == "🌊 Моя волна"
+                                || st.queue_context_title.starts_with("🌊 Волна: ");
+
+                            if st.shuffle && !is_wave && st.queue.len() > 2 {
+                                // Keep only tracks actually played in this session before `cur` (so Back still works),
+                                // and put ALL unplayed tracks from both before AND after `i` into the shuffled pool!
+                                let mut played_before: Vec<Track> = Vec::new();
+                                let mut unplayed_pool: Vec<Track> = Vec::new();
+                                for (pos, t) in st.queue.iter().enumerate() {
+                                    if pos == i {
+                                        continue;
+                                    }
+                                    if pos < i && sp.contains(&t.canonical_key()) {
+                                        played_before.push(t.clone());
+                                    } else {
+                                        unplayed_pool.push(t.clone());
+                                    }
+                                }
+                                let recent_artists: Vec<String> = played_before
                                     .iter()
                                     .rev()
                                     .take(4)
                                     .map(|t| t.artist.clone())
                                     .collect();
-                                let upcoming = st.queue[(i + 1)..].to_vec();
-                                let reordered = self.shuffle.build_vibe_chain(
-                                    &cur,
-                                    &upcoming,
-                                    &recent_artists,
-                                    None,
-                                    None,
-                                );
-                                let mut new_q = st.queue[..=i].to_vec();
-                                new_q.extend(reordered);
+                                let ordered_rest = if st.vibe_shuffle {
+                                    self.shuffle.build_vibe_chain(
+                                        &cur,
+                                        &unplayed_pool,
+                                        &recent_artists,
+                                        None,
+                                        None,
+                                    )
+                                } else if unplayed_pool.len() > st.queue.len().saturating_sub(i + 1) {
+                                    // Earlier unplayed tracks were pulled in — shuffle the full unplayed pool
+                                    SmartShuffleManager::fisher_yates(&unplayed_pool)
+                                } else {
+                                    unplayed_pool
+                                };
+                                let new_idx = played_before.len();
+                                let mut new_q = played_before;
+                                new_q.push(cur);
+                                new_q.extend(ordered_rest);
                                 st.queue = new_q;
+                                st.current_index = new_idx as i32;
+                            } else {
+                                st.current_index = i as i32;
                             }
                             true
                         } else {
