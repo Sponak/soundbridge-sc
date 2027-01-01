@@ -100,6 +100,13 @@
   $('wPlay').addEventListener('click', () => control('toggle'));
   $('wNext').addEventListener('click', () => control('next'));
   $('wMute').addEventListener('click', () => control('mute'));
+
+  // Native window dragging support in Tauri v2 (mousedown on card background)
+  document.querySelector('.widget-card')?.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    if (e.target.closest('button, input, a')) return;
+    fetch('/api/widget/drag', { method: 'POST' }).catch(() => {});
+  });
   $('wVol').addEventListener('input', () => {
     const v = Number($('wVol').value);
     $('wVolVal').textContent = `${v}%`;

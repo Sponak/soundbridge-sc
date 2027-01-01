@@ -1,5 +1,5 @@
 @echo off
 chcp 65001 >nul
-powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut([Environment]::GetFolderPath('Desktop') + '\SoundBridge 2027.lnk'); $s.TargetPath = '%~dp0node_modules\electron\dist\electron.exe'; $s.Arguments = '\"%~dp0\"'; $s.WorkingDirectory = '%~dp0'; $s.IconLocation = '%~dp0assets\icon.ico'; $s.Description = 'SoundBridge 2027 — SoundCloud и Телефон в наушники ПК'; $s.Save()"
-echo Ярлык SoundBridge 2027 создан на рабочем столе!
+powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut([Environment]::GetFolderPath('Desktop') + '\SoundBridge.lnk'); $s.TargetPath = '%~dp0src-tauri\target\release\soundbridge.exe'; $s.WorkingDirectory = '%~dp0'; $s.IconLocation = '%~dp0assets\icon.ico'; $s.Description = 'SoundBridge (Rust + Tauri) — SoundCloud Desktop by Krigan'; $s.Save()"
+echo Ярлык SoundBridge создан на рабочем столе!
 timeout /t 2 >nul

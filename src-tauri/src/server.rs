@@ -1,0 +1,1605 @@
+use crate::bluetooth::BluetoothManager;
+use crate::models::{EqState, PlayerState, SavedSettings, Track, UpdateInfo, WidgetPos};
+use crate::offline::OfflineManager;
+use crate::shuffle::SmartShuffleManager;
+use crate::soundcloud::{SoundCloudClient, UA};
+use axum::body::Body;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use base64::Engine;
+use futures_util::{SinkExt, StreamExt};
+use qrcode::render::svg;
+use qrcode::QrCode;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::broadcast;
+use tower_http::cors::CorsLayer;
+
+// Embedded frontend assets so the compiled Rust binary is 100% self-contained!
+const ASSET_INDEX: &str = include_str!("../../public/index.html");
+const ASSET_STYLES: &str = include_str!("../../public/styles.css");
+const ASSET_PLAYER: &str = include_str!("../../public/player.js");
+const ASSET_WIDGET_HTML: &str = include_str!("../../public/widget.html");
+const ASSET_WIDGET_JS: &str = include_str!("../../public/widget.js");
+const ASSET_REMOTE_HTML: &str = include_str!("../../public/remote.html");
+const ASSET_REMOTE_JS: &str = include_str!("../../public/remote.js");
+const ASSET_HLS_JS: &str = include_str!("../../public/vendor/hls.min.js");
+
+pub const PORT: u16 = 3456;
+
+#[derive(Debug, Clone)]
+pub enum TauriAction {
+    OpenLogin,
+    Logout,
+    ToggleWidget(bool),
+    DragWidget,
+    OpenExternal(String),
+    RestartApp,
+}
+
+pub struct AppContext {
+    pub data_dir: PathBuf,
+    pub uploads_dir: PathBuf,
+    pub settings_file: PathBuf,
+    pub eq_file: PathBuf,
+    pub sc: Arc<SoundCloudClient>,
+    pub shuffle: Arc<SmartShuffleManager>,
+    pub offline: Arc<OfflineManager>,
+    pub bt: Arc<BluetoothManager>,
+    pub state: Mutex<PlayerState>,
+    pub saved_settings: Mutex<SavedSettings>,
+    pub original_queue_order: Mutex<Vec<Track>>,
+    pub session_played: Mutex<HashSet<String>>,
+    pub marked_current_played: Mutex<bool>,
+    pub ws_tx: broadcast::Sender<String>,
+    pub clients: Mutex<HashMap<u64, String>>, // client_id -> role
+    pub client_seq: AtomicU64,
+    pub tauri_tx: tokio::sync::mpsc::UnboundedSender<TauriAction>,
+    pub login_waiter: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
+}
+
+fn load_saved_settings(path: &PathBuf) -> SavedSettings {
+    if let Ok(text) = fs::read_to_string(path) {
+        if let Ok(s) = serde_json::from_str::<SavedSettings>(&text) {
+            return s;
+        }
+    }
+    SavedSettings::default()
+}
+
+fn load_saved_eq(path: &PathBuf) -> EqState {
+    if let Ok(text) = fs::read_to_string(path) {
+        if let Ok(mut eq) = serde_json::from_str::<EqState>(&text) {
+            if eq.bands.len() == 10 {
+                if !eq.enabled {
+                    eq.ai_summary =
+                        "Эквалайзер выключен. Включи его, чтобы активировать пресеты или Авто ИИ."
+                            .to_string();
+                }
+                return eq;
+            }
+        }
+    }
+    EqState::default()
+}
+
+impl AppContext {
+    pub fn new(
+        data_dir: PathBuf,
+        uploads_dir: PathBuf,
+        bt_script: PathBuf,
+        tauri_tx: tokio::sync::mpsc::UnboundedSender<TauriAction>,
+    ) -> Arc<Self> {
+        let _ = fs::create_dir_all(&data_dir);
+        let _ = fs::create_dir_all(&uploads_dir);
+        let settings_file = data_dir.join("settings.json");
+        let eq_file = data_dir.join("eq.json");
+
+        let saved = load_saved_settings(&settings_file);
+        let eq = load_saved_eq(&eq_file);
+
+        let sc = Arc::new(SoundCloudClient::new(&data_dir));
+        let shuffle = Arc::new(SmartShuffleManager::new(&data_dir));
+        let offline = Arc::new(OfflineManager::new(&data_dir));
+        let bt = Arc::new(BluetoothManager::new(bt_script));
+
+        let initial_state = PlayerState {
+            queue: Vec::new(),
+            queue_context_title: String::new(),
+            current_index: -1,
+            is_playing: false,
+            position: 0.0,
+            duration: 0.0,
+            volume: saved.volume.min(100),
+            muted: saved.muted,
+            shuffle: saved.shuffle,
+            shuffle_mode: saved.shuffle_mode.clone(),
+            repeat: if ["off", "one", "all"].contains(&saved.repeat.as_str()) {
+                saved.repeat.clone()
+            } else {
+                "off".to_string()
+            },
+            sink_id: saved.sink_id.clone(),
+            widget_enabled: saved.widget_enabled,
+            bass_boost: 0,
+            eq,
+            pc_connected: false,
+            pc_audio_unlocked: false,
+            remotes_count: 0,
+            bluetooth: Default::default(),
+            sc_user: sc.get_cached_user(),
+            played_count: shuffle.played_count(),
+            offline_count: offline.count(),
+            update_available: UpdateInfo::default(),
+            play_nonce: 0,
+        };
+
+        let (ws_tx, _) = broadcast::channel(128);
+        Arc::new(Self {
+            data_dir,
+            uploads_dir,
+            settings_file,
+            eq_file,
+            sc,
+            shuffle,
+            offline,
+            bt,
+            state: Mutex::new(initial_state),
+            saved_settings: Mutex::new(saved),
+            original_queue_order: Mutex::new(Vec::new()),
+            session_played: Mutex::new(HashSet::new()),
+            marked_current_played: Mutex::new(false),
+            ws_tx,
+            clients: Mutex::new(HashMap::new()),
+            client_seq: AtomicU64::new(1),
+            tauri_tx,
+            login_waiter: tokio::sync::Mutex::new(None),
+        })
+    }
+
+    pub fn persist_settings(&self) {
+        let st = self.state.lock().unwrap();
+        let mut sv = self.saved_settings.lock().unwrap();
+        sv.volume = st.volume;
+        sv.muted = st.muted;
+        sv.shuffle = st.shuffle;
+        sv.shuffle_mode = st.shuffle_mode.clone();
+        sv.repeat = st.repeat.clone();
+        sv.sink_id = st.sink_id.clone();
+        sv.widget_enabled = st.widget_enabled;
+        if let Ok(json) = serde_json::to_string_pretty(&*sv) {
+            let _ = fs::write(&self.settings_file, json);
+        }
+    }
+
+    pub fn set_widget_pos(&self, x: i32, y: i32) {
+        {
+            let mut sv = self.saved_settings.lock().unwrap();
+            sv.widget_pos = Some(WidgetPos { x, y });
+        }
+        self.persist_settings();
+    }
+
+    pub fn get_widget_pos(&self) -> Option<WidgetPos> {
+        self.saved_settings.lock().unwrap().widget_pos.clone()
+    }
+
+    pub fn get_initial_widget_enabled(&self) -> bool {
+        self.saved_settings.lock().unwrap().widget_enabled
+    }
+
+    pub fn persist_eq(&self) {
+        let eq = self.state.lock().unwrap().eq.clone();
+        let snap = json!({
+            "enabled": eq.enabled,
+            "preset": eq.preset,
+            "bands": eq.bands,
+        });
+        if let Ok(s) = serde_json::to_string_pretty(&snap) {
+            let _ = fs::write(&self.eq_file, s);
+        }
+    }
+
+    pub fn broadcast_json(&self, val: &Value) {
+        if let Ok(txt) = serde_json::to_string(val) {
+            let _ = self.ws_tx.send(txt);
+        }
+    }
+
+    pub fn broadcast_state(&self, event: Option<Value>) {
+        let snap = {
+            let mut st = self.state.lock().unwrap();
+            st.played_count = self.shuffle.played_count();
+            st.offline_count = self.offline.count();
+            st.clone()
+        };
+        let mut msg = json!({ "type": "state", "state": snap });
+        if let Some(ev) = event {
+            msg["event"] = ev;
+        }
+        self.broadcast_json(&msg);
+    }
+
+    pub fn broadcast_command(&self, cmd: &str, extra: Value) {
+        let mut msg = json!({ "type": "command", "cmd": cmd });
+        if let Some(obj) = extra.as_object() {
+            for (k, v) in obj {
+                msg[k] = v.clone();
+            }
+        }
+        self.broadcast_json(&msg);
+    }
+
+    fn apply_shuffle_to_current_queue(&self, enable: bool) {
+        let mut st = self.state.lock().unwrap();
+        let mut orig = self.original_queue_order.lock().unwrap();
+        if st.queue.len() <= 1 {
+            return;
+        }
+        let cur_idx = st.current_index.max(0) as usize;
+        if cur_idx >= st.queue.len() {
+            return;
+        }
+        let cur = st.queue[cur_idx].clone();
+
+        if enable {
+            if orig.is_empty() {
+                *orig = st.queue.clone();
+            }
+            let prefix = st.queue[..=cur_idx].to_vec();
+            let mut upcoming = st.queue[(cur_idx + 1)..].to_vec();
+            upcoming = SmartShuffleManager::fisher_yates(&upcoming);
+            let mut new_q = prefix;
+            new_q.extend(upcoming);
+            st.queue = new_q;
+        } else if !orig.is_empty() {
+            let current_uids: HashSet<String> = st.queue.iter().map(|t| t.uid.clone()).collect();
+            let mut restored: Vec<Track> = orig
+                .iter()
+                .filter(|t| current_uids.contains(&t.uid))
+                .cloned()
+                .collect();
+            let restored_uids: HashSet<String> = restored.iter().map(|t| t.uid.clone()).collect();
+            for t in &st.queue {
+                if !restored_uids.contains(&t.uid) {
+                    restored.push(t.clone());
+                }
+            }
+            if let Some(pos) = restored.iter().position(|t| t.uid == cur.uid) {
+                st.current_index = pos as i32;
+            }
+            st.queue = restored;
+            orig.clear();
+        }
+    }
+
+    pub fn replace_queue_and_play(
+        &self,
+        tracks: Vec<Track>,
+        start_index: usize,
+        context_title: String,
+        shuffle_mode_opt: Option<bool>,
+        shuffle_strategy: &str,
+    ) {
+        if tracks.is_empty() {
+            return;
+        }
+        {
+            let mut st = self.state.lock().unwrap();
+            let mut orig = self.original_queue_order.lock().unwrap();
+            let mut sp = self.session_played.lock().unwrap();
+            let mut mcp = self.marked_current_played.lock().unwrap();
+
+            sp.clear();
+            *mcp = false;
+            st.queue_context_title = context_title;
+            st.shuffle_mode = shuffle_strategy.to_string();
+
+            let use_shuffle = match shuffle_mode_opt {
+                Some(b) => {
+                    st.shuffle = b;
+                    b
+                }
+                None => st.shuffle,
+            };
+
+            let safe_idx = start_index.min(tracks.len().saturating_sub(1));
+            if use_shuffle && shuffle_mode_opt.is_none() {
+                // Respect user's shuffle toggle: put clicked track first, shuffle remaining!
+                *orig = tracks.clone();
+                let picked = tracks[safe_idx].clone();
+                let rest: Vec<Track> = tracks
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != safe_idx)
+                    .map(|(_, t)| t.clone())
+                    .collect();
+                let mut new_q = vec![picked];
+                new_q.extend(SmartShuffleManager::fisher_yates(&rest));
+                st.queue = new_q;
+                st.current_index = 0;
+            } else {
+                *orig = if use_shuffle { tracks.clone() } else { Vec::new() };
+                st.queue = tracks;
+                st.current_index = safe_idx as i32;
+            }
+
+            if let Some(cur) = st.queue.get(st.current_index as usize) {
+                sp.insert(cur.canonical_key());
+            }
+            st.position = 0.0;
+            st.duration = 0.0;
+            st.is_playing = true;
+            st.play_nonce += 1;
+        }
+        self.persist_settings();
+        self.broadcast_state(None);
+        self.broadcast_command("load_current", json!({ "autoplay": true }));
+    }
+
+    pub fn enqueue_tracks(&self, tracks: Vec<Track>, play_now: bool) {
+        if tracks.is_empty() {
+            return;
+        }
+        let mut should_load = false;
+        {
+            let mut st = self.state.lock().unwrap();
+            let first_new_idx = st.queue.len();
+            st.queue.extend(tracks);
+            if play_now || st.current_index < 0 {
+                st.current_index = first_new_idx as i32;
+                st.position = 0.0;
+                st.duration = 0.0;
+                st.is_playing = true;
+                st.play_nonce += 1;
+                *self.marked_current_played.lock().unwrap() = false;
+                should_load = true;
+            }
+        }
+        self.broadcast_state(None);
+        if should_load {
+            self.broadcast_command("load_current", json!({ "autoplay": true }));
+        }
+    }
+
+    pub fn handle_control(&self, msg: &Value) {
+        let action = msg.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        match action {
+            "play" => {
+                let mut need_load = false;
+                {
+                    let mut st = self.state.lock().unwrap();
+                    if st.queue.is_empty() {
+                        return;
+                    }
+                    if st.current_index < 0 {
+                        st.current_index = 0;
+                        st.play_nonce += 1;
+                        need_load = true;
+                    }
+                    st.is_playing = true;
+                }
+                self.broadcast_state(None);
+                if need_load {
+                    self.broadcast_command("load_current", json!({ "autoplay": true }));
+                } else {
+                    self.broadcast_command("play", json!({}));
+                }
+            }
+            "pause" => {
+                self.state.lock().unwrap().is_playing = false;
+                self.broadcast_state(None);
+                self.broadcast_command("pause", json!({}));
+            }
+            "toggle" => {
+                let is_playing = self.state.lock().unwrap().is_playing;
+                self.handle_control(&json!({ "action": if is_playing { "pause" } else { "play" } }));
+            }
+            "next" => {
+                let mut stopped = false;
+                let mut cycle_done = false;
+                {
+                    let mut st = self.state.lock().unwrap();
+                    if st.queue.is_empty() {
+                        return;
+                    }
+                    let next_i = st.current_index + 1;
+                    if (next_i as usize) < st.queue.len() {
+                        st.current_index = next_i;
+                        st.position = 0.0;
+                        st.duration = 0.0;
+                        st.is_playing = true;
+                        st.play_nonce += 1;
+                        *self.marked_current_played.lock().unwrap() = false;
+                        if let Some(cur) = st.queue.get(next_i as usize) {
+                            self.session_played.lock().unwrap().insert(cur.canonical_key());
+                        }
+                    } else if st.repeat == "all" {
+                        if st.shuffle {
+                            st.queue = SmartShuffleManager::fisher_yates(&st.queue);
+                        }
+                        st.current_index = 0;
+                        st.position = 0.0;
+                        st.duration = 0.0;
+                        st.is_playing = true;
+                        st.play_nonce += 1;
+                        *self.marked_current_played.lock().unwrap() = false;
+                    } else {
+                        st.is_playing = false;
+                        stopped = true;
+                        cycle_done = st.shuffle;
+                    }
+                }
+                self.broadcast_state(if cycle_done {
+                    Some(json!({ "kind": "queue_cycle_complete" }))
+                } else {
+                    None
+                });
+                if stopped {
+                    self.broadcast_command("pause", json!({}));
+                } else {
+                    self.broadcast_command("load_current", json!({ "autoplay": true }));
+                }
+            }
+            "prev" => {
+                let mut seek_zero = false;
+                {
+                    let mut st = self.state.lock().unwrap();
+                    if st.queue.is_empty() {
+                        return;
+                    }
+                    let from_media = msg.get("fromMediaKey").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if !from_media && st.position > 4.0 {
+                        st.position = 0.0;
+                        seek_zero = true;
+                    } else if st.current_index > 0 {
+                        st.current_index -= 1;
+                        st.position = 0.0;
+                        st.duration = 0.0;
+                        st.is_playing = true;
+                        st.play_nonce += 1;
+                        *self.marked_current_played.lock().unwrap() = false;
+                    } else {
+                        st.position = 0.0;
+                        seek_zero = true;
+                    }
+                }
+                if seek_zero {
+                    self.broadcast_command("seek", json!({ "position": 0.0 }));
+                } else {
+                    self.broadcast_state(None);
+                    self.broadcast_command("load_current", json!({ "autoplay": true }));
+                }
+            }
+            "seek" => {
+                if let Some(pos) = msg.get("position").and_then(|v| v.as_f64()) {
+                    let safe = pos.max(0.0);
+                    self.state.lock().unwrap().position = safe;
+                    self.broadcast_command("seek", json!({ "position": safe }));
+                }
+            }
+            "volume" => {
+                if let Some(vol) = msg.get("volume").and_then(|v| v.as_f64()) {
+                    let v = vol.round().clamp(0.0, 100.0) as u8;
+                    let (muted, eq) = {
+                        let mut st = self.state.lock().unwrap();
+                        st.volume = v;
+                        if v > 0 {
+                            st.muted = false;
+                        }
+                        (st.muted, st.eq.clone())
+                    };
+                    self.persist_settings();
+                    self.broadcast_json(&json!({ "type": "meta", "volume": v, "muted": muted, "eq": eq }));
+                    self.broadcast_command("volume", json!({ "volume": v, "muted": muted }));
+                }
+            }
+            "mute" => {
+                let (v, muted, eq) = {
+                    let mut st = self.state.lock().unwrap();
+                    st.muted = !st.muted;
+                    (st.volume, st.muted, st.eq.clone())
+                };
+                self.persist_settings();
+                self.broadcast_json(&json!({ "type": "meta", "volume": v, "muted": muted, "eq": eq }));
+                self.broadcast_command("volume", json!({ "volume": v, "muted": muted }));
+            }
+            "shuffle" => {
+                let new_val = {
+                    let mut st = self.state.lock().unwrap();
+                    st.shuffle = !st.shuffle;
+                    st.shuffle
+                };
+                self.apply_shuffle_to_current_queue(new_val);
+                self.persist_settings();
+                self.broadcast_state(None);
+            }
+            "repeat" => {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.repeat = match st.repeat.as_str() {
+                        "off" => "all".to_string(),
+                        "all" => "one".to_string(),
+                        _ => "off".to_string(),
+                    };
+                }
+                self.persist_settings();
+                self.broadcast_state(None);
+            }
+            "eq" => {
+                let (v, muted, eq) = {
+                    let mut st = self.state.lock().unwrap();
+                    if let Some(en) = msg.get("enabled").and_then(|x| x.as_bool()) {
+                        st.eq.enabled = en;
+                    }
+                    if let Some(pr) = msg.get("preset").and_then(|x| x.as_str()) {
+                        st.eq.preset = pr.to_string();
+                    }
+                    if let Some(arr) = msg.get("bands").and_then(|x| x.as_array()) {
+                        if arr.len() == 10 {
+                            st.eq.bands = arr
+                                .iter()
+                                .map(|x| x.as_f64().unwrap_or(0.0).clamp(-12.0, 12.0))
+                                .collect();
+                        }
+                    }
+                    (st.volume, st.muted, st.eq.clone())
+                };
+                self.persist_eq();
+                self.broadcast_json(&json!({ "type": "meta", "volume": v, "muted": muted, "eq": eq }));
+                self.broadcast_command("eq", json!({ "eq": eq }));
+            }
+            "playIndex" => {
+                if let Some(idx) = msg.get("index").and_then(|v| v.as_u64()) {
+                    let i = idx as usize;
+                    let valid = {
+                        let mut st = self.state.lock().unwrap();
+                        if i < st.queue.len() {
+                            st.current_index = i as i32;
+                            st.position = 0.0;
+                            st.duration = 0.0;
+                            st.is_playing = true;
+                            st.play_nonce += 1;
+                            *self.marked_current_played.lock().unwrap() = false;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if valid {
+                        self.broadcast_state(None);
+                        self.broadcast_command("load_current", json!({ "autoplay": true }));
+                    }
+                }
+            }
+            "addTrack" => {
+                if let Some(tv) = msg.get("track") {
+                    if let Ok(track) = serde_json::from_value::<Track>(tv.clone()) {
+                        let play_now = msg.get("playNow").and_then(|v| v.as_bool()).unwrap_or(false);
+                        self.enqueue_tracks(vec![track], play_now);
+                    }
+                }
+            }
+            "removeTrack" => {
+                if let Some(idx) = msg.get("index").and_then(|v| v.as_u64()) {
+                    let i = idx as usize;
+                    let mut cmd_to_send: Option<&str> = None;
+                    let mut autoplay = false;
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        if i < st.queue.len() {
+                            let rem_cur = (i as i32) == st.current_index;
+                            st.queue.remove(i);
+                            if st.queue.is_empty() {
+                                st.current_index = -1;
+                                st.is_playing = false;
+                                st.position = 0.0;
+                                st.duration = 0.0;
+                                cmd_to_send = Some("stop");
+                            } else if (i as i32) < st.current_index {
+                                st.current_index -= 1;
+                            } else if rem_cur {
+                                if (st.current_index as usize) >= st.queue.len() {
+                                    st.current_index = 0;
+                                }
+                                st.position = 0.0;
+                                st.play_nonce += 1;
+                                *self.marked_current_played.lock().unwrap() = false;
+                                autoplay = st.is_playing;
+                                cmd_to_send = Some("load_current");
+                            }
+                        }
+                    }
+                    self.broadcast_state(None);
+                    if let Some(c) = cmd_to_send {
+                        self.broadcast_command(c, json!({ "autoplay": autoplay }));
+                    }
+                }
+            }
+            "clearQueue" => {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.queue.clear();
+                    self.original_queue_order.lock().unwrap().clear();
+                    st.queue_context_title.clear();
+                    st.current_index = -1;
+                    st.is_playing = false;
+                    st.position = 0.0;
+                    st.duration = 0.0;
+                }
+                self.broadcast_command("stop", json!({}));
+                self.broadcast_state(None);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn handle_track_ended(&self) {
+        let repeat = self.state.lock().unwrap().repeat.clone();
+        if repeat == "one" {
+            {
+                let mut st = self.state.lock().unwrap();
+                st.position = 0.0;
+                st.play_nonce += 1;
+            }
+            self.broadcast_command("load_current", json!({ "autoplay": true }));
+            return;
+        }
+        // Mark current played if not already
+        let cur_track = {
+            let st = self.state.lock().unwrap();
+            if st.current_index >= 0 {
+                st.queue.get(st.current_index as usize).cloned()
+            } else {
+                None
+            }
+        };
+        if let Some(t) = cur_track {
+            let _ = self.shuffle.mark_played(&t);
+        }
+        self.handle_control(&json!({ "action": "next" }));
+    }
+
+    pub fn get_uploaded_library(&self) -> Vec<Track> {
+        let mut tracks = Vec::new();
+        let meta_path = self.uploads_dir.join("library.json");
+        let meta: HashMap<String, Value> = fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+
+        if let Ok(rd) = fs::read_dir(&self.uploads_dir) {
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().to_string();
+                let lower = name.to_lowercase();
+                if ![".mp3", ".m4a", ".wav", ".flac", ".ogg", ".aac", ".opus", ".webm"]
+                    .iter()
+                    .any(|ext| lower.ends_with(ext))
+                {
+                    continue;
+                }
+                let m = meta.get(&name);
+                let title = m
+                    .and_then(|v| v.get("title"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| {
+                        name.rsplit_once('.')
+                            .map(|(a, _)| a)
+                            .unwrap_or(&name)
+                            .replace('_', " ")
+                    });
+                let artist = m
+                    .and_then(|v| v.get("artist"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("С телефона / ПК")
+                    .to_string();
+                tracks.push(Track {
+                    uid: format!("local-{}", name),
+                    source: "local".to_string(),
+                    sc_id: None,
+                    filename: Some(name.clone()),
+                    stream_url: Some(format!("/uploads/{}", urlencoding::encode(&name))),
+                    title,
+                    artist,
+                    duration_ms: 0,
+                    artwork: None,
+                    permalink_url: String::new(),
+                    genre: String::new(),
+                    playback_count: 0,
+                    likes_count: 0,
+                    liked: false,
+                    reposted_by: None,
+                    offline: true,
+                    size_bytes: ent.metadata().ok().map(|md| md.len()),
+                    downloaded_at: None,
+                });
+            }
+        }
+        tracks
+    }
+}
+
+fn qr_svg_data_url(text: &str) -> String {
+    if let Ok(code) = QrCode::new(text.as_bytes()) {
+        let svg_str = code
+            .render::<svg::Color>()
+            .min_dimensions(220, 220)
+            .dark_color(svg::Color("#0f172a"))
+            .light_color(svg::Color("#ffffff"))
+            .build();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(svg_str.as_bytes());
+        return format!("data:image/svg+xml;base64,{}", b64);
+    }
+    String::new()
+}
+
+fn build_network_urls() -> Vec<Value> {
+    let mut out = Vec::new();
+    if let Ok(ifaces) = local_ip_address::list_afinet_netifas() {
+        let mut seen = HashSet::new();
+        for (name, ip) in ifaces {
+            if !ip.is_ipv4() || ip.is_loopback() {
+                continue;
+            }
+            let ip_str = ip.to_string();
+            if ip_str.starts_with("169.254.") || !seen.insert(ip_str.clone()) {
+                continue;
+            }
+            let lower = name.to_lowercase();
+            if lower.contains("xray") || lower.contains("vethernet") || lower.contains("wsl") || lower.contains("docker") {
+                continue;
+            }
+            let (label, prio) = if ip_str.starts_with("192.168.") || ip_str.starts_with("10.") {
+                (format!("Wi-Fi / LAN ({})", name), 1)
+            } else if lower.contains("tailscale") || ip_str.starts_with("100.") {
+                ("Tailscale (удалённо)".to_string(), 2)
+            } else {
+                (name.clone(), 5)
+            };
+            let remote_url = format!("http://{}:{}/remote", ip_str, PORT);
+            let player_url = format!("http://{}:{}", ip_str, PORT);
+            let qr = qr_svg_data_url(&remote_url);
+            out.push((
+                prio,
+                json!({
+                    "name": name,
+                    "label": label,
+                    "ip": ip_str,
+                    "remoteUrl": remote_url,
+                    "playerUrl": player_url,
+                    "qrDataUrl": qr
+                }),
+            ));
+        }
+    }
+    out.sort_by_key(|(p, _)| *p);
+    out.into_iter().map(|(_, v)| v).collect()
+}
+
+async fn serve_file_with_range(path: PathBuf, headers: HeaderMap) -> Response {
+    let Ok(bytes) = tokio::fs::read(&path).await else {
+        return (StatusCode::NOT_FOUND, "Not found").into_response();
+    };
+    let total = bytes.len();
+    let mime = mime_guess::from_path(&path)
+        .first_or_octet_stream()
+        .to_string();
+
+    if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        if let Some(spec) = range_val.strip_prefix("bytes=") {
+            let parts: Vec<&str> = spec.split('-').collect();
+            let start = parts.first().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+            let end = parts
+                .get(1)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(total.saturating_sub(1))
+                .min(total.saturating_sub(1));
+            if start <= end && start < total {
+                let slice = bytes[start..=end].to_vec();
+                return Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_TYPE, mime)
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::CONTENT_LENGTH, slice.len())
+                    .header(
+                        header::CONTENT_RANGE,
+                        format!("bytes {}-{}/{}", start, end, total),
+                    )
+                    .body(Body::from(slice))
+                    .unwrap();
+            }
+        }
+    }
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, total)
+        .body(Body::from(bytes))
+        .unwrap()
+}
+
+// ---------- WebSocket Handler ----------
+
+async fn ws_handler(ws: WebSocketUpgrade, State(ctx): State<Arc<AppContext>>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws_socket(socket, ctx))
+}
+
+async fn handle_ws_socket(socket: WebSocket, ctx: Arc<AppContext>) {
+    let client_id = ctx.client_seq.fetch_add(1, Ordering::SeqCst);
+    let (mut sender, mut receiver) = socket.split();
+    let mut rx = ctx.ws_tx.subscribe();
+
+    // Send initial state
+    let init_snap = ctx.state.lock().unwrap().clone();
+    if let Ok(s) = serde_json::to_string(&json!({ "type": "state", "state": init_snap })) {
+        let _ = sender.send(Message::Text(s)).await;
+    }
+
+    let send_task = tokio::spawn(async move {
+        while let Ok(msg) = rx.recv().await {
+            if sender.send(Message::Text(msg)).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Some(Ok(msg)) = receiver.next().await {
+        let Message::Text(txt) = msg else { continue };
+        let Ok(val) = serde_json::from_str::<Value>(&txt) else { continue };
+        let mtype = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+
+        match mtype {
+            "register" => {
+                let role = val.get("role").and_then(|v| v.as_str()).unwrap_or("remote").to_string();
+                {
+                    let mut cls = ctx.clients.lock().unwrap();
+                    cls.insert(client_id, role.clone());
+                    let mut st = ctx.state.lock().unwrap();
+                    st.pc_connected = cls.values().any(|r| r == "pc");
+                    st.remotes_count = cls.values().filter(|r| r.as_str() == "remote").count();
+                    if role == "pc" {
+                        if let Some(u) = val.get("audioUnlocked").and_then(|v| v.as_bool()) {
+                            st.pc_audio_unlocked = u;
+                        }
+                    }
+                }
+                ctx.broadcast_state(None);
+            }
+            "pc_unlocked" => {
+                let u = val.get("unlocked").and_then(|v| v.as_bool()).unwrap_or(true);
+                ctx.state.lock().unwrap().pc_audio_unlocked = u;
+                ctx.broadcast_state(None);
+            }
+            "pc_progress" => {
+                let pos = val.get("position").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let dur = val.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let mut marked_key: Option<String> = None;
+                let is_playing = {
+                    let mut st = ctx.state.lock().unwrap();
+                    st.position = pos;
+                    st.duration = dur;
+                    let mut mcp = ctx.marked_current_played.lock().unwrap();
+                    if !*mcp && pos >= 12.0 && st.current_index >= 0 {
+                        if let Some(cur) = st.queue.get(st.current_index as usize) {
+                            *mcp = true;
+                            marked_key = ctx.shuffle.mark_played(cur);
+                        }
+                    }
+                    st.is_playing
+                };
+                ctx.broadcast_json(&json!({
+                    "type": "progress",
+                    "position": pos,
+                    "duration": dur,
+                    "isPlaying": is_playing
+                }));
+                if let Some(tk) = marked_key {
+                    ctx.broadcast_state(Some(json!({ "kind": "played_marked", "trackKey": tk })));
+                }
+            }
+            "pc_ended" => {
+                ctx.handle_track_ended();
+            }
+            "control" => {
+                ctx.handle_control(&val);
+            }
+            _ => {}
+        }
+    }
+
+    send_task.abort();
+    {
+        let mut cls = ctx.clients.lock().unwrap();
+        cls.remove(&client_id);
+        let mut st = ctx.state.lock().unwrap();
+        st.pc_connected = cls.values().any(|r| r == "pc");
+        st.remotes_count = cls.values().filter(|r| r.as_str() == "remote").count();
+    }
+    ctx.broadcast_state(None);
+}
+
+// ---------- REST Route Handlers ----------
+
+async fn api_info(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
+    let bt_state = ctx.bt.get_state().await;
+    let sc_user = ctx.state.lock().unwrap().sc_user.clone();
+    let host = hostname::get()
+        .ok()
+        .and_then(|h| h.into_string().ok())
+        .unwrap_or_else(|| "Windows-PC".to_string());
+    Json(json!({
+        "port": PORT,
+        "hostname": host,
+        "networks": build_network_urls(),
+        "bluetooth": bt_state,
+        "scUser": sc_user,
+    }))
+}
+
+async fn api_state(State(ctx): State<Arc<AppContext>>) -> Json<PlayerState> {
+    Json(ctx.state.lock().unwrap().clone())
+}
+
+#[derive(Deserialize)]
+struct RefreshQuery {
+    refresh: Option<String>,
+}
+
+async fn api_sc_me(
+    State(ctx): State<Arc<AppContext>>,
+    Query(q): Query<RefreshQuery>,
+) -> Json<Value> {
+    let force = q.refresh.as_deref() == Some("1");
+    match ctx.sc.get_me(force).await {
+        Ok(user) => {
+            let changed = {
+                let mut st = ctx.state.lock().unwrap();
+                let prev = st.sc_user.as_ref().map(|u| u.id);
+                let next = user.as_ref().map(|u| u.id);
+                st.sc_user = user.clone();
+                prev != next
+            };
+            if changed {
+                ctx.broadcast_state(Some(json!({ "kind": "auth" })));
+            }
+            Json(json!({ "loggedIn": user.is_some(), "user": user }))
+        }
+        Err(e) => {
+            let u = ctx.state.lock().unwrap().sc_user.clone();
+            Json(json!({ "loggedIn": u.is_some(), "user": u, "error": e }))
+        }
+    }
+}
+
+async fn api_sc_login(
+    State(ctx): State<Arc<AppContext>>,
+    body: Option<Json<Value>>,
+) -> Response {
+    if let Some(Json(val)) = body {
+        if let Some(tok) = val.get("oauthToken").and_then(|v| v.as_str()) {
+            ctx.sc.save_auth(Some(tok.trim().to_string()), None);
+            if let Ok(Some(user)) = ctx.sc.get_me(true).await {
+                ctx.state.lock().unwrap().sc_user = Some(user.clone());
+                ctx.broadcast_state(Some(json!({ "kind": "auth" })));
+                return Json(json!({ "ok": true, "user": user })).into_response();
+            }
+            ctx.sc.save_auth(None, None);
+            return (StatusCode::UNAUTHORIZED, Json(json!({ "ok": false, "error": "Токен недействителен" }))).into_response();
+        }
+    }
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    *ctx.login_waiter.lock().await = Some(tx);
+    let _ = ctx.tauri_tx.send(TauriAction::OpenLogin);
+
+    let logged_in = rx.await.unwrap_or(false);
+    if logged_in {
+        let user = ctx.sc.get_me(true).await.ok().flatten();
+        ctx.state.lock().unwrap().sc_user = user.clone();
+        ctx.broadcast_state(Some(json!({ "kind": "auth" })));
+        Json(json!({ "ok": user.is_some(), "user": user, "loggedIn": true })).into_response()
+    } else {
+        Json(json!({ "ok": false, "canceled": true })).into_response()
+    }
+}
+
+async fn api_sc_logout(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
+    ctx.sc.save_auth(None, None);
+    ctx.state.lock().unwrap().sc_user = None;
+    let _ = ctx.tauri_tx.send(TauriAction::Logout);
+    ctx.broadcast_state(Some(json!({ "kind": "auth" })));
+    Json(json!({ "ok": true }))
+}
+
+async fn api_sc_likes(
+    State(ctx): State<Arc<AppContext>>,
+    Query(q): Query<RefreshQuery>,
+) -> Response {
+    let force = q.refresh.as_deref() == Some("1");
+    match ctx.sc.get_my_likes(force).await {
+        Ok(tracks) => {
+            let stats = ctx.shuffle.get_stats(&tracks);
+            let played = ctx.shuffle.get_played_keys();
+            Json(json!({ "tracks": tracks, "stats": stats, "playedKeys": played })).into_response()
+        }
+        Err(e) => {
+            let code = if e.contains("Войди") { StatusCode::UNAUTHORIZED } else { StatusCode::INTERNAL_SERVER_ERROR };
+            (code, Json(json!({ "error": e }))).into_response()
+        }
+    }
+}
+
+async fn api_sc_playlists(State(ctx): State<Arc<AppContext>>) -> Response {
+    match ctx.sc.get_my_playlists().await {
+        Ok(playlists) => Json(json!({ "playlists": playlists })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_sc_playlist_tracks(
+    State(ctx): State<Arc<AppContext>>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Some(arr) = body.get("rawTrackIds").and_then(|v| v.as_array()) {
+        let ids: Vec<String> = arr
+            .iter()
+            .filter_map(|v| Some(v.to_string().trim_matches('"').to_string()))
+            .take(100)
+            .collect();
+        if !ids.is_empty() {
+            let tracks = ctx.sc.fetch_tracks_by_ids(&ids).await;
+            return Json(json!({ "tracks": tracks })).into_response();
+        }
+    }
+    let id = body.get("id").and_then(|v| v.as_str());
+    let perm = body.get("permalinkUrl").and_then(|v| v.as_str());
+    match ctx.sc.get_playlist_tracks(id, perm).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_sc_stream_feed(State(ctx): State<Arc<AppContext>>) -> Response {
+    match ctx.sc.get_my_stream().await {
+        Ok(tracks) => Json(json!({ "tracks": tracks, "playedKeys": ctx.shuffle.get_played_keys() })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_sc_recs(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
+    let mut data = ctx.sc.get_recommendations().await;
+    data["playedKeys"] = json!(ctx.shuffle.get_played_keys());
+    Json(data)
+}
+
+async fn api_sc_like(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>) -> Response {
+    let Some(track_id) = body.get("trackId").map(|v| v.to_string().trim_matches('"').to_string()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "trackId required" }))).into_response();
+    };
+    let liked = body.get("liked").and_then(|v| v.as_bool()).unwrap_or(true);
+    match ctx.sc.toggle_like(&track_id, liked).await {
+        Ok(r) => {
+            {
+                let mut st = ctx.state.lock().unwrap();
+                for t in &mut st.queue {
+                    if t.sc_id.as_deref() == Some(track_id.as_str()) {
+                        t.liked = liked;
+                    }
+                }
+            }
+            ctx.broadcast_state(Some(json!({ "kind": "like_changed", "trackId": track_id, "liked": liked })));
+            Json(r).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: Option<String>,
+}
+
+async fn api_sc_search(State(ctx): State<Arc<AppContext>>, Query(q): Query<SearchQuery>) -> Response {
+    let query = q.q.unwrap_or_default().trim().to_string();
+    if query.is_empty() {
+        return Json(json!({ "tracks": [] })).into_response();
+    }
+    match ctx.sc.search_tracks(&query, 24).await {
+        Ok(tracks) => Json(json!({ "tracks": tracks, "playedKeys": ctx.shuffle.get_played_keys() })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_sc_resolve(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>) -> Response {
+    let Some(url) = body.get("url").and_then(|v| v.as_str()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Вставьте ссылку SoundCloud" }))).into_response();
+    };
+    let play_now = body.get("playNow").and_then(|v| v.as_bool()).unwrap_or(true);
+    match ctx.sc.resolve_url(url).await {
+        Ok(resolved) => {
+            let tracks: Vec<Track> = resolved
+                .get("tracks")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            if tracks.is_empty() {
+                return (StatusCode::NOT_FOUND, Json(json!({ "error": "Треки по этой ссылке не найдены" }))).into_response();
+            }
+            let cnt = tracks.len();
+            ctx.enqueue_tracks(tracks.clone(), play_now);
+            Json(json!({
+                "ok": true,
+                "kind": resolved.get("kind"),
+                "title": resolved.get("title"),
+                "count": cnt,
+                "tracks": tracks
+            }))
+            .into_response()
+        }
+        Err(e) => {
+            let is_bad = e.starts_with("INVALID_SC_URL:");
+            let msg = e.trim_start_matches("INVALID_SC_URL:").trim();
+            (if is_bad { StatusCode::BAD_REQUEST } else { StatusCode::INTERNAL_SERVER_ERROR }, Json(json!({ "error": msg }))).into_response()
+        }
+    }
+}
+
+async fn api_sc_stream(State(ctx): State<Arc<AppContext>>, Path(id): Path<String>) -> Response {
+    if let Some(off) = ctx.offline.get_entry(&id) {
+        return Json(json!({
+            "offline": true,
+            "drmOnly": false,
+            "blocked": false,
+            "protocol": "progressive",
+            "mimeType": off.mime_type,
+            "durationMs": off.duration_ms,
+            "permalinkUrl": off.permalink_url,
+            "proxiedUrl": format!("/api/offline/audio/{}", urlencoding::encode(&id))
+        }))
+        .into_response();
+    }
+    match ctx.sc.get_track_stream(&id).await {
+        Ok(info) => {
+            let proxied = info
+                .url
+                .as_ref()
+                .map(|u| format!("/api/sc/proxy?url={}", urlencoding::encode(u)));
+            let mut val = serde_json::to_value(&info).unwrap_or(json!({}));
+            val["proxiedUrl"] = json!(proxied);
+            Json(val).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProxyQuery {
+    url: String,
+}
+
+async fn api_sc_proxy(
+    State(ctx): State<Arc<AppContext>>,
+    Query(q): Query<ProxyQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if !SoundCloudClient::is_allowed_proxy_url(&q.url) {
+        return (StatusCode::FORBIDDEN, "Forbidden proxy URL").into_response();
+    }
+    let mut req = ctx.sc.http().get(&q.url).header(header::USER_AGENT, UA);
+    if let Some(r) = headers.get(header::RANGE) {
+        req = req.header(header::RANGE, r);
+    }
+    let Ok(upstream) = req.send().await else {
+        return (StatusCode::BAD_GATEWAY, "Proxy upstream error").into_response();
+    };
+    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let ct = upstream
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    let is_m3u8 = ct.contains("mpegurl") || ct.contains("m3u8") || q.url.contains(".m3u8") || q.url.contains("/playlist");
+    if is_m3u8 {
+        let Ok(text) = upstream.text().await else {
+            return (StatusCode::BAD_GATEWAY, "Proxy m3u8 read error").into_response();
+        };
+        if text.trim_start().starts_with("#EXTM3U") {
+            let rewritten = SoundCloudClient::rewrite_m3u8(&text, &q.url);
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+                .header(header::CACHE_CONTROL, "no-cache")
+                .body(Body::from(rewritten))
+                .unwrap();
+        }
+        return Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, if ct.is_empty() { "application/octet-stream" } else { &ct })
+            .body(Body::from(text))
+            .unwrap();
+    }
+
+    let mut builder = Response::builder().status(status);
+    if !ct.is_empty() {
+        builder = builder.header(header::CONTENT_TYPE, ct);
+    }
+    for hname in [header::CONTENT_LENGTH, header::CONTENT_RANGE, header::ACCEPT_RANGES] {
+        if let Some(v) = upstream.headers().get(&hname) {
+            builder = builder.header(hname, v);
+        }
+    }
+    let stream = upstream.bytes_stream();
+    builder.body(Body::from_stream(stream)).unwrap()
+}
+
+// ---------- Shuffle APIs ----------
+
+async fn api_shuffle_play_likes(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>) -> Response {
+    let include_played = body.get("includePlayed").and_then(|v| v.as_bool()).unwrap_or(false);
+    let likes = match ctx.sc.get_my_likes(false).await {
+        Ok(l) => l,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+    };
+    if likes.is_empty() {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "В твоих любимых пока нет треков" }))).into_response();
+    }
+    if include_played {
+        let shuffled = SmartShuffleManager::fisher_yates(&likes);
+        let q = shuffled.len();
+        ctx.replace_queue_and_play(shuffled, 0, "Все любимые (Умная перемешка)".to_string(), Some(true), "all_no_repeat");
+        return Json(json!({ "ok": true, "mode": "all", "queued": q, "total": likes.len(), "cycleReset": false })).into_response();
+    }
+    let (tracks, total, cycle_reset) = ctx.shuffle.build_smart_shuffle_queue(&likes);
+    let q = tracks.len();
+    ctx.replace_queue_and_play(tracks, 0, "Новые любимые (Умная перемешка)".to_string(), Some(true), "unplayed_only");
+    Json(json!({ "ok": true, "mode": "unplayed", "queued": q, "total": total, "cycleReset": cycle_reset })).into_response()
+}
+
+async fn api_shuffle_play_collection(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>) -> Response {
+    let tracks: Vec<Track> = body
+        .get("tracks")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    if tracks.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Список треков пуст" }))).into_response();
+    }
+    let start_index = body.get("startIndex").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let title = body.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let smart_shuffle = body.get("smartShuffle").and_then(|v| v.as_bool()).unwrap_or(false);
+    let include_played = body.get("includePlayed").and_then(|v| v.as_bool()).unwrap_or(true);
+    let force_order = body.get("forceOrder").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    if smart_shuffle {
+        if include_played {
+            let shuffled = SmartShuffleManager::fisher_yates(&tracks);
+            let q = shuffled.len();
+            ctx.replace_queue_and_play(shuffled, 0, if title.is_empty() { "Умная перемешка всех".to_string() } else { title }, Some(true), "all_no_repeat");
+            return Json(json!({ "ok": true, "queued": q, "total": tracks.len() })).into_response();
+        }
+        let (built, total, cycle_reset) = ctx.shuffle.build_smart_shuffle_queue(&tracks);
+        let q = built.len();
+        ctx.replace_queue_and_play(built, 0, if title.is_empty() { "Умная перемешка новых".to_string() } else { title }, Some(true), "unplayed_only");
+        return Json(json!({ "ok": true, "queued": q, "total": total, "cycleReset": cycle_reset })).into_response();
+    }
+
+    let mode = if force_order { Some(false) } else { None };
+    let q = tracks.len();
+    ctx.replace_queue_and_play(tracks, start_index, title, mode, "all_no_repeat");
+    Json(json!({ "ok": true, "queued": q })).into_response()
+}
+
+async fn api_shuffle_history(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
+    Json(json!({ "playedKeys": ctx.shuffle.get_played_keys() }))
+}
+
+async fn api_shuffle_reset(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
+    ctx.shuffle.reset_all();
+    ctx.broadcast_state(Some(json!({ "kind": "history_reset" })));
+    Json(json!({ "ok": true }))
+}
+
+// ---------- Offline APIs ----------
+
+async fn api_offline_list(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
+    let (tracks, total_bytes, ids) = ctx.offline.list_tracks();
+    ctx.state.lock().unwrap().offline_count = ids.len();
+    Json(json!({ "tracks": tracks, "totalBytes": total_bytes, "ids": ids }))
+}
+
+async fn api_offline_download(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>) -> Response {
+    let Ok(track) = serde_json::from_value::<Track>(body.get("track").cloned().unwrap_or(Value::Null)) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "Не передан трек" }))).into_response();
+    };
+    match ctx.offline.download_track(&ctx.sc, &track).await {
+        Ok(entry) => {
+            let (_, total_bytes, ids) = ctx.offline.list_tracks();
+            ctx.state.lock().unwrap().offline_count = ids.len();
+            ctx.broadcast_state(Some(json!({ "kind": "offline_changed", "scId": entry.sc_id })));
+            Json(json!({ "ok": true, "entry": entry, "totalCount": ids.len(), "totalBytes": total_bytes })).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn api_offline_delete(State(ctx): State<Arc<AppContext>>, Path(id): Path<String>) -> Json<Value> {
+    let ok = ctx.offline.remove_track(&id);
+    let (_, total_bytes, ids) = ctx.offline.list_tracks();
+    ctx.state.lock().unwrap().offline_count = ids.len();
+    ctx.broadcast_state(Some(json!({ "kind": "offline_changed", "scId": id })));
+    Json(json!({ "ok": ok, "totalCount": ids.len(), "totalBytes": total_bytes }))
+}
+
+async fn api_offline_audio(
+    State(ctx): State<Arc<AppContext>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(p) = ctx.offline.get_audio_path(&id) else {
+        return (StatusCode::NOT_FOUND, "Not found").into_response();
+    };
+    serve_file_with_range(p, headers).await
+}
+
+async fn api_offline_artwork(
+    State(ctx): State<Arc<AppContext>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(p) = ctx.offline.get_artwork_path(&id) else {
+        return (StatusCode::NOT_FOUND, "Not found").into_response();
+    };
+    serve_file_with_range(p, headers).await
+}
+
+// ---------- Settings, Widget, External Links ----------
+
+async fn api_settings_sink(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>) -> Json<Value> {
+    let sink_id = body.get("sinkId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    ctx.state.lock().unwrap().sink_id = sink_id.clone();
+    ctx.persist_settings();
+    Json(json!({ "ok": true, "sinkId": sink_id }))
+}
+
+async fn api_widget_toggle(State(ctx): State<Arc<AppContext>>, body: Option<Json<Value>>) -> Json<Value> {
+    let enabled = {
+        let mut st = ctx.state.lock().unwrap();
+        let next = body
+            .and_then(|Json(v)| v.get("enabled").and_then(|b| b.as_bool()))
+            .unwrap_or(!st.widget_enabled);
+        st.widget_enabled = next;
+        next
+    };
+    ctx.persist_settings();
+    let _ = ctx.tauri_tx.send(TauriAction::ToggleWidget(enabled));
+    ctx.broadcast_state(Some(json!({ "kind": "widget_changed", "enabled": enabled })));
+    Json(json!({ "ok": true, "enabled": enabled }))
+}
+
+async fn api_widget_drag(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
+    let _ = ctx.tauri_tx.send(TauriAction::DragWidget);
+    Json(json!({ "ok": true }))
+}
+
+async fn api_open_external(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>) -> Json<Value> {
+    if let Some(url) = body.get("url").and_then(|v| v.as_str()) {
+        if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") {
+            let _ = ctx.tauri_tx.send(TauriAction::OpenExternal(url.to_string()));
+            return Json(json!({ "ok": true }));
+        }
+    }
+    Json(json!({ "ok": false }))
+}
+
+async fn api_app_update(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
+    let _ = ctx.tauri_tx.send(TauriAction::RestartApp);
+    Json(json!({ "ok": true, "mode": "restart" }))
+}
+
+// ---------- Local / Phone Uploads ----------
+
+async fn api_library(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
+    Json(json!({ "tracks": ctx.get_uploaded_library() }))
+}
+
+async fn api_upload(State(ctx): State<Arc<AppContext>>, mut mp: Multipart) -> Response {
+    let mut play_now = true;
+    let mut saved_tracks = Vec::new();
+    let meta_path = ctx.uploads_dir.join("library.json");
+    let mut meta: HashMap<String, Value> = fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    while let Ok(Some(field)) = mp.next_field().await {
+        let fname = field.name().unwrap_or("").to_string();
+        if fname == "playNow" {
+            if let Ok(txt) = field.text().await {
+                play_now = txt != "false";
+            }
+            continue;
+        }
+        let orig_name = field.file_name().unwrap_or("audio.mp3").to_string();
+        let ext = orig_name
+            .rsplit_once('.')
+            .map(|(_, e)| format!(".{}", e.to_lowercase()))
+            .unwrap_or_else(|| ".mp3".to_string());
+        if ![".mp3", ".m4a", ".wav", ".flac", ".ogg", ".aac", ".opus", ".webm"].contains(&ext.as_str()) {
+            continue;
+        }
+        if let Ok(data) = field.bytes().await {
+            let safe_name = format!(
+                "{}-{:06x}{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0),
+                rand::random::<u32>() & 0xffffff,
+                ext
+            );
+            if fs::write(ctx.uploads_dir.join(&safe_name), &data).is_ok() {
+                let title = orig_name
+                    .rsplit_once('.')
+                    .map(|(a, _)| a)
+                    .unwrap_or(&orig_name)
+                    .replace('_', " ");
+                meta.insert(safe_name.clone(), json!({ "title": title, "artist": "С телефона / ПК" }));
+                saved_tracks.push(Track {
+                    uid: format!("local-{}", safe_name),
+                    source: "local".to_string(),
+                    sc_id: None,
+                    filename: Some(safe_name.clone()),
+                    stream_url: Some(format!("/uploads/{}", urlencoding::encode(&safe_name))),
+                    title,
+                    artist: "С телефона / ПК".to_string(),
+                    duration_ms: 0,
+                    artwork: None,
+                    permalink_url: String::new(),
+                    genre: String::new(),
+                    playback_count: 0,
+                    likes_count: 0,
+                    liked: false,
+                    reposted_by: None,
+                    offline: true,
+                    size_bytes: Some(data.len() as u64),
+                    downloaded_at: None,
+                });
+            }
+        }
+    }
+
+    if let Ok(s) = serde_json::to_string_pretty(&meta) {
+        let _ = fs::write(&meta_path, s);
+    }
+    if saved_tracks.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Нет аудиофайлов для загрузки" }))).into_response();
+    }
+    let cnt = saved_tracks.len();
+    ctx.enqueue_tracks(saved_tracks, play_now);
+    Json(json!({ "ok": true, "count": cnt })).into_response()
+}
+
+async fn api_library_delete(State(ctx): State<Arc<AppContext>>, Path(filename): Path<String>) -> Response {
+    if filename.contains("..") || filename.contains('/') || filename.contains('\\') {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid filename" }))).into_response();
+    }
+    let full = ctx.uploads_dir.join(&filename);
+    if full.exists() {
+        let _ = fs::remove_file(full);
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn serve_upload(
+    State(ctx): State<Arc<AppContext>>,
+    Path(filename): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if filename.contains("..") || filename.contains('/') || filename.contains('\\') {
+        return (StatusCode::BAD_REQUEST, "Invalid").into_response();
+    }
+    serve_file_with_range(ctx.uploads_dir.join(filename), headers).await
+}
+
+// ---------- Bluetooth APIs ----------
+
+async fn api_bt_devices(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
+    let devices = ctx.bt.list_devices().await;
+    let st = ctx.bt.get_state().await;
+    Json(json!({ "devices": devices, "state": st }))
+}
+
+async fn api_bt_connect(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>) -> Response {
+    let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("Телефон");
+    if id.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "id required" }))).into_response();
+    }
+    match ctx.bt.connect(id, name).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn api_bt_disconnect(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
+    ctx.bt.disconnect().await;
+    Json(json!({ "ok": true }))
+}
+
+// ---------- Static Asset Handlers ----------
+
+async fn static_html(body: &'static str) -> Response {
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], body).into_response()
+}
+async fn static_css(body: &'static str) -> Response {
+    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], body).into_response()
+}
+async fn static_js(body: &'static str) -> Response {
+    ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], body).into_response()
+}
+
+pub fn build_router(ctx: Arc<AppContext>) -> Router {
+    Router::new()
+        .route("/", get(|| static_html(ASSET_INDEX)))
+        .route("/index.html", get(|| static_html(ASSET_INDEX)))
+        .route("/styles.css", get(|| static_css(ASSET_STYLES)))
+        .route("/player.js", get(|| static_js(ASSET_PLAYER)))
+        .route("/widget", get(|| static_html(ASSET_WIDGET_HTML)))
+        .route("/widget.html", get(|| static_html(ASSET_WIDGET_HTML)))
+        .route("/widget.js", get(|| static_js(ASSET_WIDGET_JS)))
+        .route("/remote", get(|| static_html(ASSET_REMOTE_HTML)))
+        .route("/remote.html", get(|| static_html(ASSET_REMOTE_HTML)))
+        .route("/remote.js", get(|| static_js(ASSET_REMOTE_JS)))
+        .route("/vendor/hls.min.js", get(|| static_js(ASSET_HLS_JS)))
+        .route("/ws", get(ws_handler))
+        .route("/api/info", get(api_info))
+        .route("/api/state", get(api_state))
+        .route("/api/sc/me", get(api_sc_me))
+        .route("/api/sc/login", post(api_sc_login))
+        .route("/api/sc/logout", post(api_sc_logout))
+        .route("/api/sc/likes", get(api_sc_likes))
+        .route("/api/sc/playlists", get(api_sc_playlists))
+        .route("/api/sc/playlist/tracks", post(api_sc_playlist_tracks))
+        .route("/api/sc/stream-feed", get(api_sc_stream_feed))
+        .route("/api/sc/recs", get(api_sc_recs))
+        .route("/api/sc/like", post(api_sc_like))
+        .route("/api/sc/search", get(api_sc_search))
+        .route("/api/sc/resolve", post(api_sc_resolve))
+        .route("/api/sc/stream/:id", get(api_sc_stream))
+        .route("/api/sc/proxy", get(api_sc_proxy))
+        .route("/api/shuffle/play-likes", post(api_shuffle_play_likes))
+        .route("/api/shuffle/play-collection", post(api_shuffle_play_collection))
+        .route("/api/shuffle/history", get(api_shuffle_history))
+        .route("/api/shuffle/reset", post(api_shuffle_reset))
+        .route("/api/offline/list", get(api_offline_list))
+        .route("/api/offline/download", post(api_offline_download))
+        .route("/api/offline/:id", delete(api_offline_delete))
+        .route("/api/offline/audio/:id", get(api_offline_audio))
+        .route("/api/offline/artwork/:id", get(api_offline_artwork))
+        .route("/api/settings/sink", post(api_settings_sink))
+        .route("/api/widget/toggle", post(api_widget_toggle))
+        .route("/api/widget/drag", post(api_widget_drag))
+        .route("/api/open-external", post(api_open_external))
+        .route("/api/app/update", post(api_app_update))
+        .route("/api/library", get(api_library))
+        .route("/api/upload", post(api_upload).layer(DefaultBodyLimit::max(150 * 1024 * 1024)))
+        .route("/api/library/:filename", delete(api_library_delete))
+        .route("/uploads/:filename", get(serve_upload))
+        .route("/api/bt/devices", get(api_bt_devices))
+        .route("/api/bt/connect", post(api_bt_connect))
+        .route("/api/bt/disconnect", post(api_bt_disconnect))
+        .layer(CorsLayer::permissive())
+        .with_state(ctx)
+}

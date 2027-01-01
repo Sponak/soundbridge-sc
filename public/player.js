@@ -1,5 +1,7 @@
 (() => {
-  const isDesktopApp = new URLSearchParams(location.search).get('desktop') === '1';
+  const qp = new URLSearchParams(location.search);
+  const isDesktopApp = qp.get('desktop') === '1';
+  const isTauriApp = qp.get('tauri') === '1';
   if (isDesktopApp) document.body.classList.add('desktop-app');
 
   const $ = (id) => document.getElementById(id);
@@ -13,7 +15,7 @@
   let lastLoadKey = null;
   let loadSeq = 0;
   let isLoadingTrack = false;
-  let audioUnlocked = isDesktopApp;
+  let audioUnlocked = isDesktopApp || isTauriApp;
   let isSeeking = false;
   let usingWidget = false;
   let scWidget = null;
@@ -370,6 +372,22 @@
   window.addEventListener('pointerdown', () => {
     if (!audioUnlocked) markUnlocked();
   }, { passive: true });
+
+  // Open external links cleanly in default browser when running inside Tauri
+  document.addEventListener('click', (e) => {
+    if (!isTauriApp) return;
+    const link = e.target.closest('a[target="_blank"][href]');
+    if (!link) return;
+    const href = link.getAttribute('href') || '';
+    if (/^https?:\/\//i.test(href)) {
+      e.preventDefault();
+      fetch('/api/open-external', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: href }),
+      }).catch(() => {});
+    }
+  });
 
   // Headphone Output Selector (persisted across restarts!)
   async function applySavedSink(sinkId) {
@@ -1340,7 +1358,7 @@
     }
     closeDrawers();
     activeDrawerId = id;
-    const needsBackdrop = (id === 'drawer-bt' || id === 'drawer-remote');
+    const needsBackdrop = (id === 'drawer-bt' || id === 'drawer-remote' || id === 'drawer-dev');
     $('drawerBackdrop').classList.toggle('hidden', !needsBackdrop);
     $(id).classList.remove('hidden');
     if (id === 'drawer-bt') loadBtDevices();
@@ -1357,6 +1375,11 @@
   $('openBtBtn').addEventListener('click', () => openDrawer('drawer-bt'));
   $('heroBtBtn').addEventListener('click', () => openDrawer('drawer-bt'));
   $('openRemoteBtn').addEventListener('click', () => openDrawer('drawer-remote'));
+  $('openDevBtn')?.addEventListener('click', () => openDrawer('drawer-dev'));
+  $('copyDevEmailBtn')?.addEventListener('click', () => {
+    const mail = $('devEmailText')?.textContent?.trim();
+    if (mail) navigator.clipboard?.writeText(mail).then(() => toast('Почта скопирована!', 'ok')).catch(() => {});
+  });
   $('openQueueBtn').addEventListener('click', () => openDrawer('drawer-queue'));
   $('openEqBtn').addEventListener('click', () => {
     renderEqUi();

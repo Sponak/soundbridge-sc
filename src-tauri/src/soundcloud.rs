@@ -1,0 +1,913 @@
+use crate::models::{ScUser, Track};
+use regex::Regex;
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, USER_AGENT};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use url::Url;
+
+pub const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthFile {
+    oauth_token: String,
+    user: Option<ScUser>,
+    saved_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamInfo {
+    pub blocked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub drm_only: bool,
+    pub url: Option<String>,
+    pub protocol: String,
+    pub mime_type: String,
+    pub duration_ms: u64,
+    pub permalink_url: String,
+}
+
+struct CachedLikes {
+    fetched_at: Option<Instant>,
+    tracks: Vec<Track>,
+}
+
+pub struct SoundCloudClient {
+    http: reqwest::Client,
+    auth_file: PathBuf,
+    client_id: Mutex<(Option<String>, Option<Instant>)>,
+    auth_token: Mutex<Option<String>>,
+    cached_user: Mutex<Option<ScUser>>,
+    cached_likes: Mutex<CachedLikes>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn upgrade_artwork(url: Option<&str>) -> Option<String> {
+    url.map(|u| u.replace("-large.", "-t500x500."))
+}
+
+pub fn normalize_track(t: &Value, extra_liked: bool, reposted_by: Option<String>) -> Option<Track> {
+    let id_val = t.get("id")?;
+    let id_str = if let Some(n) = id_val.as_u64() {
+        n.to_string()
+    } else if let Some(s) = id_val.as_str() {
+        s.to_string()
+    } else {
+        return None;
+    };
+    let title = t.get("title").and_then(|v| v.as_str())?;
+    let artist = t
+        .get("user")
+        .and_then(|u| u.get("username"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("SoundCloud")
+        .to_string();
+    let art = t
+        .get("artwork_url")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            t.get("user")
+                .and_then(|u| u.get("avatar_url"))
+                .and_then(|v| v.as_str())
+        });
+    let duration_ms = t
+        .get("duration")
+        .or_else(|| t.get("full_duration"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+
+    Some(Track {
+        uid: format!("sc-{}", id_str),
+        source: "soundcloud".to_string(),
+        sc_id: Some(id_str),
+        filename: None,
+        stream_url: None,
+        title: title.to_string(),
+        artist,
+        duration_ms,
+        artwork: upgrade_artwork(art),
+        permalink_url: t
+            .get("permalink_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        genre: t
+            .get("genre")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        playback_count: t
+            .get("playback_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        likes_count: t
+            .get("likes_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        liked: extra_liked,
+        reposted_by,
+        offline: false,
+        size_bytes: None,
+        downloaded_at: None,
+    })
+}
+
+impl SoundCloudClient {
+    pub fn new(data_dir: &PathBuf) -> Self {
+        let _ = fs::create_dir_all(data_dir);
+        let auth_file = data_dir.join("auth.json");
+        let mut auth_token = None;
+        let mut cached_user = None;
+
+        if let Ok(text) = fs::read_to_string(&auth_file) {
+            if let Ok(parsed) = serde_json::from_str::<AuthFile>(&text) {
+                if !parsed.oauth_token.is_empty() {
+                    auth_token = Some(parsed.oauth_token);
+                    cached_user = parsed.user;
+                }
+            }
+        }
+
+        let http = reqwest::Client::builder()
+            .user_agent(UA)
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        Self {
+            http,
+            auth_file,
+            client_id: Mutex::new((None, None)),
+            auth_token: Mutex::new(auth_token),
+            cached_user: Mutex::new(cached_user),
+            cached_likes: Mutex::new(CachedLikes {
+                fetched_at: None,
+                tracks: Vec::new(),
+            }),
+        }
+    }
+
+    pub fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    pub fn get_cached_user(&self) -> Option<ScUser> {
+        self.cached_user.lock().unwrap().clone()
+    }
+
+    pub fn has_auth(&self) -> bool {
+        self.auth_token.lock().unwrap().is_some()
+    }
+
+    fn persist_auth_file(&self) {
+        let tok = self.auth_token.lock().unwrap().clone();
+        let usr = self.cached_user.lock().unwrap().clone();
+        if let Some(oauth_token) = tok {
+            let af = AuthFile {
+                oauth_token,
+                user: usr,
+                saved_at: now_ms(),
+            };
+            if let Ok(s) = serde_json::to_string_pretty(&af) {
+                let _ = fs::write(&self.auth_file, s);
+            }
+        } else if self.auth_file.exists() {
+            let _ = fs::remove_file(&self.auth_file);
+        }
+    }
+
+    pub fn save_auth(&self, token: Option<String>, user: Option<ScUser>) {
+        *self.auth_token.lock().unwrap() = token.filter(|s| !s.trim().is_empty());
+        if user.is_some() {
+            *self.cached_user.lock().unwrap() = user;
+        } else if self.auth_token.lock().unwrap().is_none() {
+            *self.cached_user.lock().unwrap() = None;
+        }
+        *self.cached_likes.lock().unwrap() = CachedLikes {
+            fetched_at: None,
+            tracks: Vec::new(),
+        };
+        self.persist_auth_file();
+    }
+
+    pub async fn get_client_id(&self, force: bool) -> Result<String, String> {
+        if !force {
+            let guard = self.client_id.lock().unwrap();
+            if let (Some(ref id), Some(ts)) = &*guard {
+                if ts.elapsed() < Duration::from_secs(60 * 60 * 4) {
+                    return Ok(id.clone());
+                }
+            }
+        }
+
+        let html = self
+            .http
+            .get("https://soundcloud.com")
+            .header(USER_AGENT, UA)
+            .send()
+            .await
+            .map_err(|e| format!("SoundCloud недоступен: {}", e))?
+            .text()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let re_script = Regex::new(r#"https://a-v2\.sndcdn\.com/assets/[^"']+\.js"#).unwrap();
+        let re_cid = Regex::new(r#"client_id\s*[:=]\s*["']([a-zA-Z0-9]{24,40})["']"#).unwrap();
+        let scripts: Vec<String> = re_script
+            .find_iter(&html)
+            .map(|m| m.as_str().to_string())
+            .collect();
+
+        for script_url in scripts.iter().rev().take(14) {
+            if let Ok(resp) = self.http.get(script_url).send().await {
+                if let Ok(js) = resp.text().await {
+                    if let Some(caps) = re_cid.captures(&js) {
+                        let cid = caps[1].to_string();
+                        *self.client_id.lock().unwrap() = (Some(cid.clone()), Some(Instant::now()));
+                        return Ok(cid);
+                    }
+                }
+            }
+        }
+
+        Err("Не удалось получить client_id SoundCloud".to_string())
+    }
+
+    fn auth_headers(&self) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(USER_AGENT, HeaderValue::from_static(UA));
+        if let Some(ref tok) = *self.auth_token.lock().unwrap() {
+            if let Ok(val) = HeaderValue::from_str(&format!("OAuth {}", tok)) {
+                h.insert(AUTHORIZATION, val);
+            }
+        }
+        h
+    }
+
+    async fn api_get(&self, path_or_url: &str, params: &[(&str, String)]) -> Result<Value, String> {
+        let mut cid = self.get_client_id(false).await?;
+        for attempt in 0..2 {
+            let mut u = if path_or_url.starts_with("http") {
+                Url::parse(path_or_url).map_err(|e| e.to_string())?
+            } else {
+                Url::parse(&format!("https://api-v2.soundcloud.com{}", path_or_url))
+                    .map_err(|e| e.to_string())?
+            };
+            let has_cid = u.query().unwrap_or("").contains("client_id=");
+            {
+                let mut pairs = u.query_pairs_mut();
+                if !has_cid {
+                    pairs.append_pair("client_id", &cid);
+                }
+                for (k, v) in params {
+                    pairs.append_pair(k, v);
+                }
+            }
+
+            let resp = self
+                .http
+                .get(u)
+                .headers(self.auth_headers())
+                .send()
+                .await
+                .map_err(|e| format!("Ошибка сети SoundCloud: {}", e))?;
+
+            if resp.status().as_u16() == 401 && attempt == 0 && !self.has_auth() {
+                cid = self.get_client_id(true).await?;
+                continue;
+            }
+            if !resp.status().is_success() {
+                return Err(format!("SoundCloud API error {}", resp.status().as_u16()));
+            }
+            return resp.json::<Value>().await.map_err(|e| e.to_string());
+        }
+        Err("SoundCloud API failed".to_string())
+    }
+
+    pub async fn get_me(&self, force: bool) -> Result<Option<ScUser>, String> {
+        if !self.has_auth() {
+            return Ok(None);
+        }
+        if !force {
+            if let Some(u) = self.get_cached_user() {
+                return Ok(Some(u));
+            }
+        }
+        match self.api_get("/me", &[]).await {
+            Ok(v) => {
+                let user = ScUser {
+                    id: v.get("id").and_then(|x| x.as_u64()).unwrap_or(0),
+                    username: v
+                        .get("username")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("User")
+                        .to_string(),
+                    permalink: v
+                        .get("permalink")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    avatar: upgrade_artwork(v.get("avatar_url").and_then(|x| x.as_str())),
+                    likes_count: v.get("likes_count").and_then(|x| x.as_u64()).unwrap_or(0),
+                    followers_count: v
+                        .get("followers_count")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0),
+                };
+                *self.cached_user.lock().unwrap() = Some(user.clone());
+                self.persist_auth_file();
+                Ok(Some(user))
+            }
+            Err(e) => {
+                if e.contains("401") {
+                    self.save_auth(None, None);
+                    Ok(None)
+                } else {
+                    Ok(self.get_cached_user())
+                }
+            }
+        }
+    }
+
+    pub async fn get_my_likes(&self, force: bool) -> Result<Vec<Track>, String> {
+        let user = self
+            .get_me(false)
+            .await?
+            .ok_or_else(|| "Войди в аккаунт SoundCloud".to_string())?;
+
+        if !force {
+            let guard = self.cached_likes.lock().unwrap();
+            if let Some(ts) = guard.fetched_at {
+                if !guard.tracks.is_empty() && ts.elapsed() < Duration::from_secs(180) {
+                    return Ok(guard.tracks.clone());
+                }
+            }
+        }
+
+        let mut all = Vec::new();
+        let mut seen = HashSet::new();
+        let mut next_url: Option<String> = Some(format!(
+            "https://api-v2.soundcloud.com/users/{}/track_likes?limit=200&linked_partitioning=1",
+            user.id
+        ));
+
+        for _ in 0..30 {
+            let Some(url) = next_url.take() else { break };
+            if all.len() >= 5000 {
+                break;
+            }
+            let data = match self.api_get(&url, &[]).await {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            if let Some(coll) = data.get("collection").and_then(|c| c.as_array()) {
+                for item in coll {
+                    let raw = item.get("track").unwrap_or(item);
+                    if let Some(t) = normalize_track(raw, true, None) {
+                        if let Some(ref sid) = t.sc_id {
+                            if seen.insert(sid.clone()) {
+                                all.push(t);
+                            }
+                        }
+                    }
+                }
+            }
+            next_url = data
+                .get("next_href")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+        }
+
+        *self.cached_likes.lock().unwrap() = CachedLikes {
+            fetched_at: Some(Instant::now()),
+            tracks: all.clone(),
+        };
+        Ok(all)
+    }
+
+    pub async fn fetch_tracks_by_ids(&self, ids: &[String]) -> Vec<Track> {
+        let mut out = Vec::new();
+        for chunk in ids.chunks(50) {
+            let joined = chunk.join(",");
+            if let Ok(val) = self.api_get("/tracks", &[("ids", joined)]).await {
+                if let Some(arr) = val.as_array() {
+                    for item in arr {
+                        if let Some(t) = normalize_track(item, false, None) {
+                            out.push(t);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub async fn get_my_playlists(&self) -> Result<Vec<Value>, String> {
+        let user = self
+            .get_me(false)
+            .await?
+            .ok_or_else(|| "Войди в аккаунт SoundCloud".to_string())?;
+        let mut playlists = Vec::new();
+        let mut seen = HashSet::new();
+
+        for path in [
+            format!("/users/{}/playlists_without_albums", user.id),
+            format!("/users/{}/playlist_likes", user.id),
+        ] {
+            if let Ok(data) = self
+                .api_get(&path, &[("limit", "50".to_string()), ("linked_partitioning", "1".to_string())])
+                .await
+            {
+                if let Some(coll) = data.get("collection").and_then(|c| c.as_array()) {
+                    for item in coll {
+                        let pl = item.get("playlist").unwrap_or(item);
+                        let Some(id_val) = pl.get("id") else { continue };
+                        let id_str = id_val.to_string().trim_matches('"').to_string();
+                        if !seen.insert(id_str.clone()) {
+                            continue;
+                        }
+                        let art = pl
+                            .get("artwork_url")
+                            .and_then(|v| v.as_str())
+                            .or_else(|| {
+                                pl.get("tracks")
+                                    .and_then(|t| t.as_array())
+                                    .and_then(|a| a.first())
+                                    .and_then(|t| t.get("artwork_url"))
+                                    .and_then(|v| v.as_str())
+                            });
+                        let raw_ids: Vec<String> = pl
+                            .get("tracks")
+                            .and_then(|t| t.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.get("id").map(|v| v.to_string().trim_matches('"').to_string()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let loaded_tracks: Vec<Track> = pl
+                            .get("tracks")
+                            .and_then(|t| t.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| normalize_track(x, false, None))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        playlists.push(json!({
+                            "id": id_str,
+                            "title": pl.get("title").and_then(|v| v.as_str()).unwrap_or("Плейлист"),
+                            "artist": pl.get("user").and_then(|u| u.get("username")).and_then(|v| v.as_str()).unwrap_or("SoundCloud"),
+                            "artwork": upgrade_artwork(art),
+                            "trackCount": pl.get("track_count").and_then(|v| v.as_u64()).unwrap_or(raw_ids.len() as u64),
+                            "permalinkUrl": pl.get("permalink_url").and_then(|v| v.as_str()).unwrap_or(""),
+                            "rawTrackIds": raw_ids,
+                            "tracks": loaded_tracks,
+                        }));
+                    }
+                }
+            }
+        }
+        Ok(playlists)
+    }
+
+    pub async fn get_playlist_tracks(&self, id: Option<&str>, permalink_url: Option<&str>) -> Result<Value, String> {
+        let data = if let Some(u) = permalink_url.filter(|s| !s.is_empty()) {
+            self.api_get("/resolve", &[("url", u.to_string())]).await?
+        } else if let Some(pid) = id.filter(|s| !s.is_empty()) {
+            self.api_get(&format!("/playlists/{}", pid), &[]).await?
+        } else {
+            return Err("Не указан плейлист".to_string());
+        };
+
+        let mut loaded = Vec::new();
+        let mut missing_ids = Vec::new();
+        if let Some(arr) = data.get("tracks").and_then(|t| t.as_array()) {
+            for item in arr {
+                if let Some(t) = normalize_track(item, false, None) {
+                    loaded.push(t);
+                } else if let Some(idv) = item.get("id") {
+                    missing_ids.push(idv.to_string().trim_matches('"').to_string());
+                }
+            }
+        }
+        if !missing_ids.is_empty() {
+            let fetched = self.fetch_tracks_by_ids(&missing_ids[..missing_ids.len().min(100)]).await;
+            loaded.extend(fetched);
+        }
+        Ok(json!({
+            "title": data.get("title").and_then(|v| v.as_str()).unwrap_or("Плейлист"),
+            "tracks": loaded
+        }))
+    }
+
+    pub async fn get_my_stream(&self) -> Result<Vec<Track>, String> {
+        if !self.has_auth() {
+            return Err("Войди в аккаунт SoundCloud".to_string());
+        }
+        let data = self
+            .api_get("/stream", &[("limit", "40".to_string()), ("linked_partitioning", "1".to_string())])
+            .await?;
+        let mut tracks = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(coll) = data.get("collection").and_then(|c| c.as_array()) {
+            for item in coll {
+                let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                let reposter = if kind.contains("repost") {
+                    item.get("user")
+                        .and_then(|u| u.get("username"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                } else {
+                    None
+                };
+                if let Some(raw) = item.get("track") {
+                    if let Some(t) = normalize_track(raw, false, reposter) {
+                        if let Some(ref sid) = t.sc_id {
+                            if seen.insert(sid.clone()) {
+                                tracks.push(t);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(tracks)
+    }
+
+    pub async fn get_recommendations(&self) -> Value {
+        let mut shelves = Vec::new();
+        let mut wave_tracks = Vec::new();
+        let mut trending = Vec::new();
+
+        if self.has_auth() {
+            if let Ok(data) = self
+                .api_get("/mixed-selections", &[("variant_ids", String::new()), ("limit", "10".to_string())])
+                .await
+            {
+                if let Some(coll) = data.get("collection").and_then(|c| c.as_array()) {
+                    for shelf in coll {
+                        let title = shelf.get("title").and_then(|v| v.as_str()).unwrap_or("Для тебя");
+                        let desc = shelf.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                        let mut items = Vec::new();
+                        let mut seen_item = HashSet::new();
+                        if let Some(arr) = shelf.get("items").and_then(|i| i.get("collection")).and_then(|a| a.as_array()) {
+                            for it in arr {
+                                let it_id = it.get("id").or_else(|| it.get("urn")).map(|v| v.to_string()).unwrap_or_default();
+                                let it_title = it.get("title").and_then(|v| v.as_str()).unwrap_or("Микс");
+                                if !seen_item.insert(format!("{}:{}", it_id, it_title)) {
+                                    continue;
+                                }
+                                let art = it.get("calculated_artwork_url").and_then(|v| v.as_str())
+                                    .or_else(|| it.get("artwork_url").and_then(|v| v.as_str()))
+                                    .or_else(|| {
+                                        it.get("tracks").and_then(|t| t.as_array()).and_then(|a| a.first())
+                                            .and_then(|t| t.get("artwork_url")).and_then(|v| v.as_str())
+                                    });
+                                let raw_ids: Vec<String> = it.get("tracks").and_then(|t| t.as_array())
+                                    .map(|a| a.iter().filter_map(|x| x.get("id").map(|v| v.to_string().trim_matches('"').to_string())).collect())
+                                    .unwrap_or_default();
+                                let loaded: Vec<Track> = it.get("tracks").and_then(|t| t.as_array())
+                                    .map(|a| a.iter().filter_map(|x| normalize_track(x, false, None)).collect())
+                                    .unwrap_or_default();
+                                items.push(json!({
+                                    "id": it.get("id").map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or_default(),
+                                    "title": it_title,
+                                    "subtitle": it.get("short_description").or_else(|| it.get("description")).and_then(|v| v.as_str()).unwrap_or(""),
+                                    "artwork": upgrade_artwork(art),
+                                    "permalinkUrl": it.get("permalink_url").and_then(|v| v.as_str()).unwrap_or(""),
+                                    "trackCount": it.get("track_count").and_then(|v| v.as_u64()).unwrap_or(raw_ids.len() as u64),
+                                    "rawTrackIds": raw_ids,
+                                    "tracks": loaded,
+                                }));
+                            }
+                        }
+                        if !items.is_empty() {
+                            shelves.push(json!({
+                                "title": title,
+                                "description": desc,
+                                "items": items
+                            }));
+                        }
+                    }
+                }
+            }
+
+            // Build personalized Wave from recent likes
+            if let Ok(likes) = self.get_my_likes(false).await {
+                let liked_ids: HashSet<String> = likes.iter().filter_map(|t| t.sc_id.clone()).collect();
+                let mut seen = HashSet::new();
+                for seed in likes.iter().take(3) {
+                    let Some(ref sid) = seed.sc_id else { continue };
+                    if let Ok(rel) = self
+                        .api_get(&format!("/tracks/{}/related", sid), &[("limit", "10".to_string())])
+                        .await
+                    {
+                        if let Some(arr) = rel.get("collection").and_then(|c| c.as_array()) {
+                            for item in arr {
+                                if let Some(t) = normalize_track(item, false, None) {
+                                    if let Some(ref tid) = t.sc_id {
+                                        if !liked_ids.contains(tid) && seen.insert(tid.clone()) {
+                                            wave_tracks.push(t);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if shelves.is_empty() && wave_tracks.is_empty() {
+            if let Ok(t) = self.search_tracks("phonk hip hop 2026", 18).await {
+                trending = t;
+            }
+        }
+
+        json!({
+            "shelves": shelves,
+            "waveTracks": wave_tracks,
+            "trending": trending
+        })
+    }
+
+    pub async fn toggle_like(&self, track_id: &str, liked: bool) -> Result<Value, String> {
+        let user = self
+            .get_me(false)
+            .await?
+            .ok_or_else(|| "Войди в аккаунт SoundCloud".to_string())?;
+        let cid = self.get_client_id(false).await?;
+        let url = format!(
+            "https://api-v2.soundcloud.com/users/{}/track_likes/{}?client_id={}",
+            user.id,
+            urlencoding::encode(track_id),
+            urlencoding::encode(&cid)
+        );
+        let req = if liked {
+            self.http.put(&url)
+        } else {
+            self.http.delete(&url)
+        };
+        let resp = req
+            .headers(self.auth_headers())
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("Ошибка лайка ({})", resp.status().as_u16()));
+        }
+        // Invalidate likes cache
+        self.cached_likes.lock().unwrap().fetched_at = None;
+        Ok(json!({ "ok": true, "liked": liked }))
+    }
+
+    pub async fn search_tracks(&self, query: &str, limit: usize) -> Result<Vec<Track>, String> {
+        let data = self
+            .api_get(
+                "/search/tracks",
+                &[("q", query.to_string()), ("limit", limit.to_string())],
+            )
+            .await?;
+        let mut tracks = Vec::new();
+        if let Some(arr) = data.get("collection").and_then(|c| c.as_array()) {
+            for item in arr {
+                if let Some(t) = normalize_track(item, false, None) {
+                    tracks.push(t);
+                }
+            }
+        }
+        Ok(tracks)
+    }
+
+    pub async fn resolve_url(&self, raw_url: &str) -> Result<Value, String> {
+        let trimmed = raw_url.trim();
+        let parsed = Url::parse(trimmed)
+            .map_err(|_| "INVALID_SC_URL: Вставьте корректную ссылку SoundCloud".to_string())?;
+        let host = parsed.host_str().unwrap_or("").to_lowercase();
+        let allowed = host == "soundcloud.com"
+            || host.ends_with(".soundcloud.com")
+            || host == "soundcloud.app.goo.gl";
+        if !allowed {
+            return Err("INVALID_SC_URL: Поддерживаются только ссылки soundcloud.com и on.soundcloud.com".to_string());
+        }
+
+        // Follow short links (on.soundcloud.com)
+        let mut final_url = trimmed.to_string();
+        if host == "on.soundcloud.com" || host == "soundcloud.app.goo.gl" {
+            if let Ok(r) = self.http.get(trimmed).send().await {
+                final_url = r.url().to_string();
+            }
+        }
+
+        let data = self.api_get("/resolve", &[("url", final_url)]).await?;
+        let kind = data.get("kind").and_then(|v| v.as_str()).unwrap_or("track");
+        let mut tracks = Vec::new();
+
+        if kind == "track" {
+            if let Some(t) = normalize_track(&data, false, None) {
+                tracks.push(t);
+            }
+        } else if kind == "playlist" {
+            let mut missing = Vec::new();
+            if let Some(arr) = data.get("tracks").and_then(|t| t.as_array()) {
+                for item in arr {
+                    if let Some(t) = normalize_track(item, false, None) {
+                        tracks.push(t);
+                    } else if let Some(idv) = item.get("id") {
+                        missing.push(idv.to_string().trim_matches('"').to_string());
+                    }
+                }
+            }
+            if !missing.is_empty() {
+                tracks.extend(self.fetch_tracks_by_ids(&missing[..missing.len().min(60)]).await);
+            }
+        }
+
+        Ok(json!({
+            "kind": kind,
+            "title": data.get("title").and_then(|v| v.as_str()).unwrap_or("SoundCloud"),
+            "tracks": tracks
+        }))
+    }
+
+    pub async fn get_track_stream(&self, sc_id: &str) -> Result<StreamInfo, String> {
+        let data = self.api_get(&format!("/tracks/{}", sc_id), &[]).await?;
+        let policy = data.get("policy").and_then(|v| v.as_str()).unwrap_or("");
+        let duration_ms = data
+            .get("duration")
+            .or_else(|| data.get("full_duration"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let permalink_url = data
+            .get("permalink_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        if policy == "BLOCK" {
+            return Ok(StreamInfo {
+                blocked: true,
+                reason: Some("Трек недоступен в регионе или заблокирован автором".to_string()),
+                drm_only: false,
+                url: None,
+                protocol: String::new(),
+                mime_type: String::new(),
+                duration_ms,
+                permalink_url,
+            });
+        }
+
+        let transcodings = data
+            .get("media")
+            .and_then(|m| m.get("transcodings"))
+            .and_then(|t| t.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        // Filter out DRM-encrypted streams (cbc-encrypted-hls / ctr-encrypted-hls)
+        let playable: Vec<&Value> = transcodings
+            .iter()
+            .filter(|tr| {
+                let proto = tr
+                    .get("format")
+                    .and_then(|f| f.get("protocol"))
+                    .and_then(|p| p.as_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                !proto.contains("encrypted")
+            })
+            .collect();
+
+        if playable.is_empty() {
+            return Ok(StreamInfo {
+                blocked: false,
+                reason: None,
+                drm_only: true,
+                url: None,
+                protocol: "drm".to_string(),
+                mime_type: String::new(),
+                duration_ms,
+                permalink_url,
+            });
+        }
+
+        // Priority: progressive mp3 -> hls mp4 (AAC) -> hls mpeg -> any other unencrypted
+        let chosen = playable
+            .iter()
+            .find(|tr| {
+                let p = tr.pointer("/format/protocol").and_then(|v| v.as_str()).unwrap_or("");
+                p == "progressive"
+            })
+            .or_else(|| {
+                playable.iter().find(|tr| {
+                    let p = tr.pointer("/format/protocol").and_then(|v| v.as_str()).unwrap_or("");
+                    let m = tr.pointer("/format/mime_type").and_then(|v| v.as_str()).unwrap_or("");
+                    p == "hls" && m.contains("mp4")
+                })
+            })
+            .or_else(|| {
+                playable.iter().find(|tr| {
+                    let p = tr.pointer("/format/protocol").and_then(|v| v.as_str()).unwrap_or("");
+                    let m = tr.pointer("/format/mime_type").and_then(|v| v.as_str()).unwrap_or("");
+                    p == "hls" && m.contains("mpeg")
+                })
+            })
+            .or_else(|| playable.first())
+            .copied()
+            .unwrap();
+
+        let tr_url = chosen
+            .get("url")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Не найден URL потока".to_string())?;
+        let protocol = chosen
+            .pointer("/format/protocol")
+            .and_then(|v| v.as_str())
+            .unwrap_or("hls")
+            .to_string();
+        let mime_type = chosen
+            .pointer("/format/mime_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("audio/mp4")
+            .to_string();
+
+        let resolved = self.api_get(tr_url, &[]).await?;
+        let media_url = resolved
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        Ok(StreamInfo {
+            blocked: false,
+            reason: None,
+            drm_only: media_url.is_none(),
+            url: media_url,
+            protocol,
+            mime_type,
+            duration_ms,
+            permalink_url,
+        })
+    }
+
+    pub fn is_allowed_proxy_url(target: &str) -> bool {
+        let Ok(u) = Url::parse(target) else { return false };
+        if u.scheme() != "https" && u.scheme() != "http" {
+            return false;
+        }
+        let host = u.host_str().unwrap_or("").to_lowercase();
+        host.ends_with(".sndcdn.com")
+            || host == "sndcdn.com"
+            || host.ends_with(".soundcloud.com")
+            || host == "soundcloud.com"
+            || host.ends_with(".akamaized.net")
+            || host.ends_with(".cloudfront.net")
+    }
+
+    pub fn rewrite_m3u8(m3u8: &str, base_url: &str) -> String {
+        let base = Url::parse(base_url).ok();
+        let re_uri = Regex::new(r#"URI="([^"]+)""#).unwrap();
+        let mut out = Vec::new();
+        for raw_line in m3u8.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                out.push(String::new());
+                continue;
+            }
+            if line.starts_with("#EXT-X-MAP:") {
+                let replaced = re_uri.replace(line, |caps: &regex::Captures| {
+                    let abs = base
+                        .as_ref()
+                        .and_then(|b| b.join(&caps[1]).ok())
+                        .map(|u| u.to_string())
+                        .unwrap_or_else(|| caps[1].to_string());
+                    format!(r#"URI="/api/sc/proxy?url={}""#, urlencoding::encode(&abs))
+                });
+                out.push(replaced.to_string());
+            } else if line.starts_with('#') {
+                out.push(line.to_string());
+            } else {
+                let abs = base
+                    .as_ref()
+                    .and_then(|b| b.join(line).ok())
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|| line.to_string());
+                out.push(format!("/api/sc/proxy?url={}", urlencoding::encode(&abs)));
+            }
+        }
+        out.join("\n")
+    }
+}

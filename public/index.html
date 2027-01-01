@@ -58,6 +58,10 @@
           <option value="">🎧 Наушники ПК</option>
         </select>
 
+        <button class="nav-pill" id="openDevBtn" title="О разработчике">
+          👤
+        </button>
+
         <!-- Account Login / Profile -->
         <button class="nav-pill sc-primary" id="scLoginBtn">Войти в SoundCloud</button>
         <div class="user-pill hidden" id="scUserPill">
@@ -403,6 +407,47 @@
 
       <div style="font-size:11.5px;color:var(--text-dim);margin-top:10px;text-align:center;">
         Встроен мягкий лимитер против хрипов и перегруза в наушниках.
+      </div>
+    </div>
+  </aside>
+
+  <!-- Drawer: Developer / About -->
+  <aside class="drawer hidden" id="drawer-dev">
+    <div class="drawer-head">
+      <h3>👤 О разработчике</h3>
+      <button class="btn btn-sm" data-close-drawer>✕</button>
+    </div>
+    <div class="drawer-body">
+      <div class="dev-card">
+        <div class="dev-badge">☁ SoundBridge · Rust Edition</div>
+        <div class="dev-name">Krigan</div>
+        <div class="dev-handle">@kirillagut666 · Создатель проекта</div>
+
+        <div class="dev-links">
+          <a class="dev-link-row" href="https://github.com/kirillagut666" target="_blank" rel="noopener">
+            <span>🐙 GitHub</span>
+            <span class="dev-link-val">github.com/kirillagut666 ↗</span>
+          </a>
+          <a class="dev-link-row" href="https://github.com/kirillagut666/soundbridge-sc" target="_blank" rel="noopener">
+            <span>📦 Репозиторий</span>
+            <span class="dev-link-val">soundbridge-sc ↗</span>
+          </a>
+          <div class="dev-link-row dev-copy-email" id="copyDevEmailBtn" title="Нажми, чтобы скопировать почту">
+            <span>✉️ Почта</span>
+            <span class="dev-link-val" id="devEmailText">kirillagut666@users.noreply.github.com</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="dev-projects-box">
+        <div class="dev-projects-title">Другие мои проекты</div>
+        <a class="dev-project-card" href="https://hobsec.top" target="_blank" rel="noopener">
+          <div>
+            <div class="dev-project-name">НОВ</div>
+            <div class="dev-project-url">hobsec.top</div>
+          </div>
+          <span class="dev-project-go">Открыть ↗</span>
+        </a>
       </div>
     </div>
   </aside>

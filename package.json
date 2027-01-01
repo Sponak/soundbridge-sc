@@ -1,9 +1,11 @@
 {
   "name": "soundbridge",
-  "version": "1.2.0",
-  "description": "SoundBridge — SoundCloud Desktop Mod (Offline, Smart Shuffle, 10-Band EQ + Auto AI, Floating Widget & Phone Receiver)",
+  "version": "2.0.0",
+  "description": "SoundBridge — Lightweight Rust + Tauri v2 SoundCloud Desktop Mod by Krigan (Zero Electron / Zero Bundled Chromium)",
+  "license": "MIT",
   "author": {
     "name": "Krigan (kirillagut666)",
+    "email": "kirillagut666@users.noreply.github.com",
     "url": "https://github.com/kirillagut666"
   },
   "homepage": "https://github.com/kirillagut666/soundbridge-sc",
@@ -11,81 +13,13 @@
     "type": "git",
     "url": "https://github.com/kirillagut666/soundbridge-sc.git"
   },
-  "main": "electron-main.js",
   "scripts": {
-    "start": "electron .",
-    "server": "node server.js",
-    "build:win": "electron-builder --win --x64 --publish never"
-  },
-  "dependencies": {
-    "express": "^4.21.2",
-    "hls.js": "^1.5.18",
-    "multer": "^1.4.5-lts.1",
-    "qrcode": "^1.5.4",
-    "ws": "^8.18.0"
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "build:win": "tauri build --bundles nsis"
   },
   "devDependencies": {
-    "electron": "^45.8.3",
-    "electron-builder": "^26.18.0"
-  },
-  "build": {
-    "appId": "com.krigan.soundbridge",
-    "productName": "SoundBridge",
-    "copyright": "Copyright © 2027 Krigan (kirillagut666)",
-    "directories": {
-      "output": "dist"
-    },
-    "asar": true,
-    "asarUnpack": [
-      "lib/bt-worker.ps1"
-    ],
-    "files": [
-      "electron-main.js",
-      "server.js",
-      "lib/**/*",
-      "public/**/*",
-      "assets/**/*",
-      "package.json",
-      "node_modules/**/*",
-      "!node_modules/*/{CHANGELOG.md,README.md,README,readme.md,readme}",
-      "!data/**",
-      "!uploads/**",
-      "!ios/**",
-      "!dist/**",
-      "!.github/**"
-    ],
-    "win": {
-      "target": [
-        {
-          "target": "nsis",
-          "arch": [
-            "x64"
-          ]
-        },
-        {
-          "target": "portable",
-          "arch": [
-            "x64"
-          ]
-        }
-      ],
-      "icon": "assets/icon.ico",
-      "legalTrademarks": "Created by Krigan (kirillagut666)",
-      "signAndEditExecutable": true
-    },
-    "nsis": {
-      "oneClick": false,
-      "perMachine": false,
-      "allowToChangeInstallationDirectory": true,
-      "createDesktopShortcut": true,
-      "createStartMenuShortcut": true,
-      "shortcutName": "SoundBridge",
-      "installerIcon": "assets/icon.ico",
-      "uninstallerIcon": "assets/icon.ico",
-      "artifactName": "SoundBridge-Setup.exe"
-    },
-    "portable": {
-      "artifactName": "SoundBridge-Portable.exe"
-    }
+    "@tauri-apps/cli": "^2.5.0"
   }
 }

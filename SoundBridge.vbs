@@ -1,6 +1,6 @@
 Set fso = CreateObject("Scripting.FileSystemObject")
 Set sh = CreateObject("WScript.Shell")
 dir = fso.GetParentFolderName(WScript.ScriptFullName)
-electronExe = dir & "\node_modules\electron\dist\electron.exe"
+appExe = dir & "\src-tauri\target\release\soundbridge.exe"
 sh.CurrentDirectory = dir
-sh.Run """" & electronExe & """ """ & dir & """", 0, False
+sh.Run """" & appExe & """", 0, False
