@@ -389,6 +389,44 @@
           <button class="btn btn-sm" id="settingsOpenEqBtn">Открыть EQ</button>
         </div>
       </div>
+
+      <div class="settings-section" id="oauthSettingsSection">
+        <div class="settings-section-title">
+          <span>♥ Официальный API SoundCloud (лайки)</span>
+          <span class="oauth-status" id="oauthStatusBadge">Не настроен</span>
+        </div>
+
+        <p style="font-size:12px;color:var(--text-muted);line-height:1.45;margin-bottom:10px;">
+          SoundCloud защищает лайки на веб-API антиботом. Чтобы ставить и убирать лайки напрямую на оригинальном SoundCloud без капчи, подключи официальное приложение OAuth 2.1:
+        </p>
+
+        <ol class="oauth-steps">
+          <li>Открой <button type="button" class="oauth-inline-link" id="openScAppsBtn">soundcloud.com/you/apps ↗</button> и создай приложение.</li>
+          <li>Укажи в нём <strong>Redirect URI</strong> (скопируй точно):</li>
+        </ol>
+
+        <div class="oauth-redirect-box">
+          <code id="oauthRedirectUriText">http://127.0.0.1:3456/api/sc/oauth/callback</code>
+          <button type="button" class="btn btn-sm" id="copyOauthRedirectBtn" title="Скопировать Redirect URI">📋</button>
+        </div>
+
+        <div class="oauth-fields">
+          <label class="oauth-label">
+            <span>Client ID</span>
+            <input type="text" id="oauthClientIdInput" class="oauth-input" placeholder="Вставь Client ID приложения..." autocomplete="off" />
+          </label>
+          <label class="oauth-label">
+            <span>Client Secret</span>
+            <input type="password" id="oauthClientSecretInput" class="oauth-input" placeholder="Вставь Client Secret..." autocomplete="off" />
+          </label>
+        </div>
+
+        <div class="oauth-btn-row">
+          <button type="button" class="btn btn-sm" id="oauthSaveBtn">💾 Сохранить ключи</button>
+          <button type="button" class="btn btn-sc btn-sm" id="oauthConnectBtn">🔗 Подключить SoundCloud</button>
+          <button type="button" class="btn btn-danger btn-sm hidden" id="oauthDisconnectBtn">Отключить</button>
+        </div>
+      </div>
     </div>
   </aside>
 

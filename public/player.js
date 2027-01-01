@@ -599,6 +599,12 @@
         if (msg.event?.kind === 'like_changed' && msg.event.trackId) {
           syncLikedHeartsInDom(msg.event.trackId, Boolean(msg.event.liked));
         }
+        if (msg.event?.kind === 'oauth_changed') {
+          loadOAuthStatus();
+          if (msg.event.connected) {
+            toast(`♥ Официальный API SoundCloud подключён (${msg.event.username || 'OK'})! Лайки теперь работают!`, 'ok');
+          }
+        }
         if (msg.event?.kind === 'offline_changed') {
           if (!batchOfflineRunning) scheduleOfflineListReload();
         }
@@ -1427,10 +1433,6 @@
         const idx = Number(likeBtn.dataset.likeRow);
         const t = tracks[idx];
         if (!t || !t.scId) return;
-        if (!state?.scUser) {
-          toast('Сначала войди в аккаунт SoundCloud', 'err');
-          return;
-        }
         const currentlyLiked = Boolean(t.liked || likedIds.has(String(t.scId)));
         const nextLiked = !currentlyLiked;
         try {
@@ -1439,7 +1441,15 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ trackId: t.scId, liked: nextLiked }),
           });
-          if (!res.ok) throw new Error('Не удалось изменить лайк');
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            if (data.needsOAuth) {
+              openOAuthSettings();
+              toast(data.error || 'Подключи Официальный API SoundCloud в Настройках ♥', 'err');
+              return;
+            }
+            throw new Error(data.error || 'Не удалось изменить лайк');
+          }
           t.liked = nextLiked;
           syncLikedHeartsInDom(t.scId, nextLiked);
           toast(nextLiked ? `♥ Добавлено в любимые: ${t.title}` : `Убрано из любимых`, 'ok');
@@ -1582,8 +1592,101 @@
     $(id).classList.remove('hidden');
     if (id === 'drawer-bt') loadBtDevices();
     if (id === 'drawer-remote') loadServerInfo();
+    if (id === 'drawer-settings') loadOAuthStatus();
     if (id === 'drawer-queue') setTimeout(() => $('activeQueueRow')?.scrollIntoView({ block: 'center' }), 30);
   }
+
+  function openOAuthSettings() {
+    if (activeDrawerId !== 'drawer-settings') openDrawer('drawer-settings');
+    else loadOAuthStatus();
+    setTimeout(() => $('oauthSettingsSection')?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 50);
+  }
+
+  async function loadOAuthStatus() {
+    try {
+      const res = await fetch('/api/sc/oauth/status');
+      const st = await res.json();
+      const badge = $('oauthStatusBadge');
+      if (badge) {
+        if (st.connected) {
+          badge.textContent = `✓ Подключён${st.username ? ' · ' + st.username : ''}`;
+          badge.className = 'oauth-status connected';
+        } else if (st.configured) {
+          badge.textContent = 'Нужен вход';
+          badge.className = 'oauth-status ready';
+        } else {
+          badge.textContent = 'Не настроен';
+          badge.className = 'oauth-status';
+        }
+      }
+      if ($('oauthRedirectUriText') && st.redirectUri) {
+        $('oauthRedirectUriText').textContent = st.redirectUri;
+      }
+      const cidEl = $('oauthClientIdInput');
+      if (cidEl && document.activeElement !== cidEl) {
+        cidEl.value = st.clientId || '';
+      }
+      const secEl = $('oauthClientSecretInput');
+      if (secEl && document.activeElement !== secEl) {
+        secEl.value = '';
+        secEl.placeholder = st.hasSecret ? '•••••••• (секрет сохранён)' : 'Вставь Client Secret...';
+      }
+      $('oauthDisconnectBtn')?.classList.toggle('hidden', !st.connected);
+      if ($('oauthConnectBtn')) {
+        $('oauthConnectBtn').textContent = st.connected ? '↻ Переподключить SoundCloud' : '🔗 Подключить SoundCloud';
+      }
+    } catch {}
+  }
+
+  $('openScAppsBtn')?.addEventListener('click', () => openExternalSafe('https://soundcloud.com/you/apps'));
+  $('copyOauthRedirectBtn')?.addEventListener('click', () => {
+    const uri = $('oauthRedirectUriText')?.textContent?.trim();
+    if (uri) navigator.clipboard?.writeText(uri).then(() => toast('Redirect URI скопирован!', 'ok')).catch(() => {});
+  });
+
+  async function saveOAuthKeysIfEntered(silent = false) {
+    const clientId = ($('oauthClientIdInput')?.value || '').trim();
+    const clientSecret = ($('oauthClientSecretInput')?.value || '').trim();
+    if (!clientId) {
+      if (!silent) toast('Вставь Client ID своего приложения SoundCloud', 'err');
+      return false;
+    }
+    const payload = { clientId };
+    if (clientSecret) payload.clientSecret = clientSecret;
+    const res = await fetch('/api/sc/oauth/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      toast(data.error || 'Не удалось сохранить ключи', 'err');
+      return false;
+    }
+    if (!silent) toast('Ключи Официального API сохранены!', 'ok');
+    loadOAuthStatus();
+    return true;
+  }
+
+  $('oauthSaveBtn')?.addEventListener('click', () => saveOAuthKeysIfEntered(false));
+  $('oauthConnectBtn')?.addEventListener('click', async () => {
+    const ok = await saveOAuthKeysIfEntered(true);
+    if (!ok) return;
+    try {
+      const res = await fetch('/api/sc/oauth/start', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось запустить авторизацию');
+      toast('Открыл браузер — подтверди доступ SoundCloud, и всё подключится само!', 'ok');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+  $('oauthDisconnectBtn')?.addEventListener('click', async () => {
+    if (!confirm('Отключить Официальный API SoundCloud?')) return;
+    await fetch('/api/sc/oauth/disconnect', { method: 'POST' });
+    toast('Официальный API отключён');
+    loadOAuthStatus();
+  });
   function closeDrawers() {
     activeDrawerId = null;
     $('drawerBackdrop').classList.add('hidden');
@@ -2589,7 +2692,6 @@
   $('nowLikeBtn').addEventListener('click', async () => {
     const cur = state?.currentIndex >= 0 ? state.queue[state.currentIndex] : null;
     if (!cur || cur.source !== 'soundcloud') return;
-    if (!state?.scUser) return toast('Сначала войди в аккаунт SoundCloud', 'err');
     const currentlyLiked = Boolean(cur.liked || likedIds.has(String(cur.scId)));
     const nextLiked = !currentlyLiked;
     try {
@@ -2598,7 +2700,15 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ trackId: cur.scId, liked: nextLiked }),
       });
-      if (!res.ok) throw new Error('Ошибка лайка');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (data.needsOAuth) {
+          openOAuthSettings();
+          toast(data.error || 'Подключи Официальный API SoundCloud в Настройках ♥', 'err');
+          return;
+        }
+        throw new Error(data.error || 'Ошибка лайка');
+      }
       syncLikedHeartsInDom(cur.scId, nextLiked);
       toast(nextLiked ? '♥ Добавлено в любимые!' : 'Убрано из любимых', 'ok');
     } catch (err) {

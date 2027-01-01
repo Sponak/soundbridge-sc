@@ -198,7 +198,13 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ trackId: cur.scId, liked: nextLiked }),
       });
-      if (!res.ok) return;
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (data.needsOAuth) {
+          fetch('/api/app/focus', { method: 'POST' }).catch(() => {});
+        }
+        return;
+      }
       cur.liked = nextLiked;
       if (nextLiked) likedIds.add(String(cur.scId));
       else likedIds.delete(String(cur.scId));

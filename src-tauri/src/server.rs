@@ -1228,7 +1228,137 @@ async fn api_sc_like(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>
             ctx.broadcast_state(Some(json!({ "kind": "like_changed", "trackId": track_id, "liked": liked })));
             Json(r).into_response()
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+        Err(e) => {
+            let needs_oauth = e.starts_with("OAUTH_NOT_CONNECTED:") || e.starts_with("OAUTH_REAUTH_REQUIRED:");
+            let clean = e
+                .trim_start_matches("OAUTH_NOT_CONNECTED:")
+                .trim_start_matches("OAUTH_REAUTH_REQUIRED:")
+                .trim()
+                .to_string();
+            let status = if needs_oauth {
+                StatusCode::PRECONDITION_FAILED
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (status, Json(json!({ "error": clean, "needsOAuth": needs_oauth }))).into_response()
+        }
+    }
+}
+
+// ---------- Official SoundCloud OAuth 2.1 + PKCE APIs ----------
+
+async fn api_sc_oauth_status(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
+    Json(ctx.sc.get_oauth_status())
+}
+
+async fn api_sc_oauth_config(
+    State(ctx): State<Arc<AppContext>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let client_id = body
+        .get("clientId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let client_secret = body
+        .get("clientSecret")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    match ctx.sc.save_oauth_app_config(client_id, client_secret) {
+        Ok(st) => {
+            ctx.broadcast_state(Some(json!({ "kind": "oauth_changed" })));
+            Json(json!({ "ok": true, "status": st })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn api_sc_oauth_start(State(ctx): State<Arc<AppContext>>) -> Response {
+    match ctx.sc.start_oauth_authorize() {
+        Ok(url) => {
+            let _ = ctx.tauri_tx.send(TauriAction::OpenExternal(url.clone()));
+            Json(json!({ "ok": true, "authorizeUrl": url })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn api_sc_oauth_disconnect(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
+    let st = ctx.sc.disconnect_oauth();
+    ctx.broadcast_state(Some(json!({ "kind": "oauth_changed" })));
+    Json(json!({ "ok": true, "status": st }))
+}
+
+#[derive(Deserialize)]
+struct OAuthCallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+fn esc_html_basic(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn oauth_callback_html(ok: bool, title: &str, message: &str) -> Response {
+    let color = if ok { "#4ade80" } else { "#f87171" };
+    let icon = if ok { "✓" } else { "✕" };
+    let html = format!(
+        r#"<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><title>SoundBridge — SoundCloud API</title>
+<style>
+body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#0e0e11;color:#f3f4f6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;}}
+.card{{max-width:440px;padding:28px 30px;border-radius:16px;background:#17171c;border:1px solid #2b2b34;text-align:center;box-shadow:0 20px 60px rgba(0,0,0,0.55);}}
+.badge{{width:56px;height:56px;border-radius:50%;margin:0 auto 14px;display:grid;place-items:center;font-size:26px;font-weight:900;background:rgba(255,255,255,0.06);color:{color};border:2px solid {color};}}
+h1{{margin:0 0 8px;font-size:20px;}}
+p{{margin:0;font-size:14px;color:#a1a1aa;line-height:1.5;}}
+.hint{{margin-top:16px;font-size:12px;color:#71717a;}}
+</style></head><body><div class="card"><div class="badge">{icon}</div><h1>{title}</h1><p>{msg}</p><div class="hint">Эту вкладку можно закрыть и вернуться в SoundBridge.</div></div></body></html>"#,
+        color = color,
+        icon = icon,
+        title = esc_html_basic(title),
+        msg = esc_html_basic(message)
+    );
+    (
+        if ok { StatusCode::OK } else { StatusCode::BAD_REQUEST },
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        html,
+    )
+        .into_response()
+}
+
+async fn api_sc_oauth_callback(
+    State(ctx): State<Arc<AppContext>>,
+    Query(q): Query<OAuthCallbackQuery>,
+) -> Response {
+    if let Some(err) = q.error {
+        let desc = q.error_description.unwrap_or(err);
+        return oauth_callback_html(false, "Авторизация отменена", &desc);
+    }
+    let (Some(code), Some(state)) = (q.code, q.state) else {
+        return oauth_callback_html(
+            false,
+            "Некорректный ответ SoundCloud",
+            "Отсутствуют параметры code или state.",
+        );
+    };
+    match ctx.sc.complete_oauth_callback(&code, &state).await {
+        Ok(username) => {
+            ctx.broadcast_state(Some(json!({ "kind": "oauth_changed", "connected": true, "username": username })));
+            let _ = ctx.tauri_tx.send(TauriAction::FocusMain);
+            oauth_callback_html(
+                true,
+                "Официальный API подключён!",
+                &format!(
+                    "Аккаунт {} подключён. Теперь лайки и снятие лайков в SoundBridge работают напрямую с оригинальным SoundCloud ♥",
+                    username
+                ),
+            )
+        }
+        Err(e) => oauth_callback_html(false, "Ошибка подключения API", &e),
     }
 }
 
@@ -2053,6 +2183,11 @@ pub fn build_router(ctx: Arc<AppContext>) -> Router {
         .route("/api/sc/stream-feed", get(api_sc_stream_feed))
         .route("/api/sc/recs", get(api_sc_recs))
         .route("/api/sc/like", post(api_sc_like))
+        .route("/api/sc/oauth/status", get(api_sc_oauth_status))
+        .route("/api/sc/oauth/config", post(api_sc_oauth_config))
+        .route("/api/sc/oauth/start", post(api_sc_oauth_start))
+        .route("/api/sc/oauth/callback", get(api_sc_oauth_callback))
+        .route("/api/sc/oauth/disconnect", post(api_sc_oauth_disconnect))
         .route("/api/sc/search", get(api_sc_search))
         .route("/api/sc/resolve", post(api_sc_resolve))
         .route("/api/sc/stream/:id", get(api_sc_stream))

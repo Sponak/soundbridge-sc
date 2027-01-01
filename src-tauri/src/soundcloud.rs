@@ -1,8 +1,11 @@
 use crate::models::{ScUser, Track};
+use base64::Engine;
+use rand::RngCore;
 use regex::Regex;
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, USER_AGENT};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
@@ -11,6 +14,30 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
 pub const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+pub const OAUTH_REDIRECT_URI: &str = "http://127.0.0.1:3456/api/sc/oauth/callback";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OfficialOAuthFile {
+    #[serde(default)]
+    client_id: String,
+    #[serde(default)]
+    client_secret: String,
+    #[serde(default)]
+    access_token: Option<String>,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_at_ms: u64,
+    #[serde(default)]
+    connected_username: Option<String>,
+}
+
+struct PendingOAuth {
+    state: String,
+    code_verifier: String,
+    created_at: Instant,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,10 +69,14 @@ struct CachedLikes {
 pub struct SoundCloudClient {
     http: reqwest::Client,
     auth_file: PathBuf,
+    oauth_file: PathBuf,
     client_id: Mutex<(Option<String>, Option<Instant>)>,
     auth_token: Mutex<Option<String>>,
     cached_user: Mutex<Option<ScUser>>,
     cached_likes: Mutex<CachedLikes>,
+    official_oauth: Mutex<OfficialOAuthFile>,
+    pending_oauth: Mutex<Option<PendingOAuth>>,
+    oauth_refresh_lock: tokio::sync::Mutex<()>,
 }
 
 fn now_ms() -> u64 {
@@ -129,6 +160,7 @@ impl SoundCloudClient {
     pub fn new(data_dir: &PathBuf) -> Self {
         let _ = fs::create_dir_all(data_dir);
         let auth_file = data_dir.join("auth.json");
+        let oauth_file = data_dir.join("sc-oauth.json");
         let mut auth_token = None;
         let mut cached_user = None;
 
@@ -141,6 +173,11 @@ impl SoundCloudClient {
             }
         }
 
+        let official_oauth = fs::read_to_string(&oauth_file)
+            .ok()
+            .and_then(|t| serde_json::from_str::<OfficialOAuthFile>(&t).ok())
+            .unwrap_or_default();
+
         let http = reqwest::Client::builder()
             .user_agent(UA)
             .timeout(Duration::from_secs(20))
@@ -150,6 +187,7 @@ impl SoundCloudClient {
         Self {
             http,
             auth_file,
+            oauth_file,
             client_id: Mutex::new((None, None)),
             auth_token: Mutex::new(auth_token),
             cached_user: Mutex::new(cached_user),
@@ -157,7 +195,300 @@ impl SoundCloudClient {
                 fetched_at: None,
                 tracks: Vec::new(),
             }),
+            official_oauth: Mutex::new(official_oauth),
+            pending_oauth: Mutex::new(None),
+            oauth_refresh_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    fn persist_oauth_file(&self) {
+        let data = self.official_oauth.lock().unwrap().clone();
+        if let Ok(s) = serde_json::to_string_pretty(&data) {
+            let _ = fs::write(&self.oauth_file, s);
+        }
+    }
+
+    pub fn get_oauth_status(&self) -> Value {
+        let o = self.official_oauth.lock().unwrap();
+        let configured = !o.client_id.trim().is_empty();
+        let connected = o.access_token.is_some() || o.refresh_token.is_some();
+        json!({
+            "configured": configured,
+            "hasSecret": !o.client_secret.trim().is_empty(),
+            "clientId": o.client_id,
+            "connected": connected,
+            "username": o.connected_username,
+            "redirectUri": OAUTH_REDIRECT_URI,
+        })
+    }
+
+    pub fn save_oauth_app_config(
+        &self,
+        client_id: String,
+        client_secret: Option<String>,
+    ) -> Result<Value, String> {
+        let cid = client_id.trim().to_string();
+        if cid.is_empty() {
+            return Err("Укажи Client ID приложения SoundCloud".to_string());
+        }
+        {
+            let mut o = self.official_oauth.lock().unwrap();
+            let changed_id = o.client_id != cid;
+            o.client_id = cid;
+            if let Some(sec) = client_secret {
+                let trimmed = sec.trim().to_string();
+                if !trimmed.is_empty() {
+                    o.client_secret = trimmed;
+                }
+            }
+            if changed_id {
+                o.access_token = None;
+                o.refresh_token = None;
+                o.expires_at_ms = 0;
+                o.connected_username = None;
+            }
+        }
+        self.persist_oauth_file();
+        Ok(self.get_oauth_status())
+    }
+
+    pub fn disconnect_oauth(&self) -> Value {
+        {
+            let mut o = self.official_oauth.lock().unwrap();
+            o.access_token = None;
+            o.refresh_token = None;
+            o.expires_at_ms = 0;
+            o.connected_username = None;
+        }
+        *self.pending_oauth.lock().unwrap() = None;
+        self.persist_oauth_file();
+        self.get_oauth_status()
+    }
+
+    pub fn start_oauth_authorize(&self) -> Result<String, String> {
+        let client_id = self.official_oauth.lock().unwrap().client_id.trim().to_string();
+        if client_id.is_empty() {
+            return Err("Сначала сохрани Client ID и Client Secret своего приложения SoundCloud".to_string());
+        }
+
+        let mut verifier_bytes = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut verifier_bytes);
+        let code_verifier = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(verifier_bytes);
+
+        let challenge_hash = Sha256::digest(code_verifier.as_bytes());
+        let code_challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(challenge_hash);
+
+        let mut state_bytes = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut state_bytes);
+        let state: String = state_bytes.iter().map(|b| format!("{:02x}", b)).collect();
+
+        *self.pending_oauth.lock().unwrap() = Some(PendingOAuth {
+            state: state.clone(),
+            code_verifier,
+            created_at: Instant::now(),
+        });
+
+        let url = format!(
+            "https://secure.soundcloud.com/authorize?client_id={}&redirect_uri={}&response_type=code&code_challenge={}&code_challenge_method=S256&state={}",
+            urlencoding::encode(&client_id),
+            urlencoding::encode(OAUTH_REDIRECT_URI),
+            urlencoding::encode(&code_challenge),
+            urlencoding::encode(&state)
+        );
+        Ok(url)
+    }
+
+    pub async fn complete_oauth_callback(&self, code: &str, state: &str) -> Result<String, String> {
+        let code_verifier = {
+            let mut guard = self.pending_oauth.lock().unwrap();
+            let pending = guard
+                .take()
+                .ok_or_else(|| "Сессия авторизации не найдена — нажми «Подключить через SoundCloud» заново".to_string())?;
+            if pending.created_at.elapsed() > Duration::from_secs(15 * 60) {
+                return Err("Время авторизации истекло — попробуй ещё раз".to_string());
+            }
+            if pending.state != state {
+                return Err("Несовпадение параметра state (защита CSRF) — попробуй ещё раз".to_string());
+            }
+            pending.code_verifier
+        };
+
+        let (client_id, client_secret) = {
+            let o = self.official_oauth.lock().unwrap();
+            (o.client_id.trim().to_string(), o.client_secret.trim().to_string())
+        };
+        if client_id.is_empty() {
+            return Err("Не указан Client ID".to_string());
+        }
+
+        let mut form: Vec<(&str, String)> = vec![
+            ("grant_type", "authorization_code".to_string()),
+            ("client_id", client_id),
+            ("redirect_uri", OAUTH_REDIRECT_URI.to_string()),
+            ("code_verifier", code_verifier),
+            ("code", code.to_string()),
+        ];
+        if !client_secret.is_empty() {
+            form.push(("client_secret", client_secret));
+        }
+
+        let resp = self
+            .http
+            .post("https://secure.soundcloud.com/oauth/token")
+            .header(ACCEPT, "application/json; charset=utf-8")
+            .form(&form)
+            .send()
+            .await
+            .map_err(|e| format!("Ошибка сети при обмене токена: {}", e))?;
+
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let short = text.chars().take(220).collect::<String>();
+            return Err(format!("SoundCloud отклонил авторизацию ({}): {}", status.as_u16(), short));
+        }
+
+        let data: Value = serde_json::from_str(&text)
+            .map_err(|_| "Некорректный JSON от SoundCloud OAuth".to_string())?;
+        let access_token = data
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "SoundCloud не вернул access_token".to_string())?
+            .to_string();
+        let refresh_token = data
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let expires_in = data
+            .get("expires_in")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(3600);
+        let expires_at_ms = now_ms() + expires_in.saturating_mul(1000);
+
+        // Fetch connected username from official /me endpoint
+        let mut username = None;
+        if let Ok(me_resp) = self
+            .http
+            .get("https://api.soundcloud.com/me")
+            .header(AUTHORIZATION, format!("OAuth {}", access_token))
+            .header(ACCEPT, "application/json; charset=utf-8")
+            .send()
+            .await
+        {
+            if me_resp.status().is_success() {
+                if let Ok(me_val) = me_resp.json::<Value>().await {
+                    username = me_val
+                        .get("username")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                }
+            }
+        }
+
+        {
+            let mut o = self.official_oauth.lock().unwrap();
+            o.access_token = Some(access_token);
+            if refresh_token.is_some() {
+                o.refresh_token = refresh_token;
+            }
+            o.expires_at_ms = expires_at_ms;
+            o.connected_username = username.clone();
+        }
+        self.persist_oauth_file();
+        Ok(username.unwrap_or_else(|| "SoundCloud".to_string()))
+    }
+
+    async fn get_valid_official_token(&self, force_refresh: bool) -> Result<String, String> {
+        let _guard = self.oauth_refresh_lock.lock().await;
+
+        let (client_id, client_secret, access_token, refresh_token, expires_at_ms) = {
+            let o = self.official_oauth.lock().unwrap();
+            (
+                o.client_id.trim().to_string(),
+                o.client_secret.trim().to_string(),
+                o.access_token.clone(),
+                o.refresh_token.clone(),
+                o.expires_at_ms,
+            )
+        };
+
+        if !force_refresh {
+            if let Some(tok) = access_token {
+                if expires_at_ms == 0 || expires_at_ms > now_ms() + 60_000 {
+                    return Ok(tok);
+                }
+            }
+        }
+
+        let Some(rtok) = refresh_token else {
+            return Err("OAUTH_NOT_CONNECTED: Для лайков подключи Официальный API SoundCloud в Настройках".to_string());
+        };
+        if client_id.is_empty() {
+            return Err("OAUTH_NOT_CONNECTED: Укажи Client ID в Настройках → Официальный API SoundCloud".to_string());
+        }
+
+        let mut form: Vec<(&str, String)> = vec![
+            ("grant_type", "refresh_token".to_string()),
+            ("client_id", client_id),
+            ("refresh_token", rtok),
+        ];
+        if !client_secret.is_empty() {
+            form.push(("client_secret", client_secret));
+        }
+
+        let resp = self
+            .http
+            .post("https://secure.soundcloud.com/oauth/token")
+            .header(ACCEPT, "application/json; charset=utf-8")
+            .form(&form)
+            .send()
+            .await
+            .map_err(|e| format!("Ошибка обновления OAuth-токена: {}", e))?;
+
+        if !resp.status().is_success() {
+            // Single-use refresh token is no longer valid — require reconnect
+            {
+                let mut o = self.official_oauth.lock().unwrap();
+                o.access_token = None;
+                o.refresh_token = None;
+                o.expires_at_ms = 0;
+            }
+            self.persist_oauth_file();
+            return Err("OAUTH_REAUTH_REQUIRED: Сессия Официального API истекла — нажми «Подключить через SoundCloud» в Настройках".to_string());
+        }
+
+        let data: Value = resp
+            .json()
+            .await
+            .map_err(|_| "Некорректный ответ при обновлении OAuth-токена".to_string())?;
+        let new_access = data
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "OAUTH_REAUTH_REQUIRED: Не удалось обновить токен SoundCloud".to_string())?
+            .to_string();
+        let new_refresh = data
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let expires_in = data
+            .get("expires_in")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(3600);
+
+        {
+            let mut o = self.official_oauth.lock().unwrap();
+            o.access_token = Some(new_access.clone());
+            if new_refresh.is_some() {
+                o.refresh_token = new_refresh;
+            }
+            o.expires_at_ms = now_ms() + expires_in.saturating_mul(1000);
+        }
+        self.persist_oauth_file();
+        Ok(new_access)
     }
 
     pub fn http(&self) -> &reqwest::Client {
@@ -650,32 +981,77 @@ impl SoundCloudClient {
         })
     }
 
-    pub async fn toggle_like(&self, track_id: &str, liked: bool) -> Result<Value, String> {
-        let user = self
-            .get_me(false)
-            .await?
-            .ok_or_else(|| "Войди в аккаунт SoundCloud".to_string())?;
-        let cid = self.get_client_id(false).await?;
+    async fn send_official_like_request(
+        &self,
+        token: &str,
+        track_ref: &str,
+        liked: bool,
+    ) -> Result<reqwest::Response, String> {
         let url = format!(
-            "https://api-v2.soundcloud.com/users/{}/track_likes/{}?client_id={}",
-            user.id,
-            urlencoding::encode(track_id),
-            urlencoding::encode(&cid)
+            "https://api.soundcloud.com/likes/tracks/{}",
+            urlencoding::encode(track_ref)
         );
         let req = if liked {
-            self.http.put(&url)
+            self.http.post(&url).body("")
         } else {
             self.http.delete(&url)
         };
-        let resp = req
-            .headers(self.auth_headers())
+        req.header(AUTHORIZATION, format!("OAuth {}", token))
+            .header(ACCEPT, "application/json; charset=utf-8")
             .send()
             .await
-            .map_err(|e| e.to_string())?;
-        if !resp.status().is_success() {
-            return Err(format!("Ошибка лайка ({})", resp.status().as_u16()));
+            .map_err(|e| format!("Ошибка сети при лайке: {}", e))
+    }
+
+    pub async fn toggle_like(&self, track_id: &str, liked: bool) -> Result<Value, String> {
+        let clean_id = track_id.trim();
+        if clean_id.is_empty() {
+            return Err("Некорректный ID трека".to_string());
         }
-        // Invalidate likes cache
+        let urn_ref = if clean_id.starts_with("soundcloud:tracks:") {
+            clean_id.to_string()
+        } else {
+            format!("soundcloud:tracks:{}", clean_id)
+        };
+        let num_ref = clean_id.trim_start_matches("soundcloud:tracks:").to_string();
+
+        let mut token = self.get_valid_official_token(false).await?;
+        let mut resp = self
+            .send_official_like_request(&token, &urn_ref, liked)
+            .await?;
+
+        // Retry once with refreshed token on 401 Unauthorized
+        if resp.status().as_u16() == 401 {
+            token = self.get_valid_official_token(true).await?;
+            resp = self
+                .send_official_like_request(&token, &urn_ref, liked)
+                .await?;
+        }
+
+        // Fallback to numeric ID if URN returned 400 or 404
+        let code = resp.status().as_u16();
+        if (code == 400 || code == 404) && num_ref != urn_ref {
+            resp = self
+                .send_official_like_request(&token, &num_ref, liked)
+                .await?;
+        }
+
+        let final_code = resp.status().as_u16();
+        // Treat 2xx as success; also treat 409 (already liked) on POST or 404 on DELETE as idempotent success
+        let ok = resp.status().is_success()
+            || (liked && final_code == 409)
+            || (!liked && final_code == 404);
+        if !ok {
+            if final_code == 429 {
+                return Err("Лимит SoundCloud API: максимум 500 лайков в сутки — попробуй позже".to_string());
+            }
+            if final_code == 401 {
+                return Err("OAUTH_REAUTH_REQUIRED: Токен Официального API устарел — переподключи в Настройках".to_string());
+            }
+            return Err(format!("Ошибка SoundCloud API ({})", final_code));
+        }
+
+        // Invalidate likes cache so next open reflects the change on SoundCloud
         self.cached_likes.lock().unwrap().fetched_at = None;
         Ok(json!({ "ok": true, "liked": liked }))
     }
