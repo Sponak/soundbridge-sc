@@ -1,7 +1,17 @@
-const { app, BrowserWindow, Tray, Menu, nativeImage, shell, session, globalShortcut } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, shell, session, globalShortcut, screen } = require('electron');
 const path = require('path');
 const fs = require('fs');
-const { startServer, stopServer, registerLoginHandlers, notifyAuthChanged, dispatchMediaControl, PORT } = require('./server');
+const {
+  startServer,
+  stopServer,
+  registerLoginHandlers,
+  notifyAuthChanged,
+  dispatchMediaControl,
+  setWidgetPosition,
+  getSavedWidgetPosition,
+  getInitialWidgetEnabled,
+  PORT,
+} = require('./server');
 const sc = require('./lib/soundcloud');
 
 // Allow instant audio playback from Phone Remote without requiring a manual click on PC
@@ -15,6 +25,9 @@ if (!gotLock) {
 
 let mainWindow = null;
 let loginWindow = null;
+let widgetWindow = null;
+let widgetTopTimer = null;
+let allowWidgetClose = false;
 let tray = null;
 let isQuitting = false;
 
@@ -245,8 +258,120 @@ function registerGlobalMediaKeys() {
   }
 }
 
+function createWidgetWindow() {
+  if (widgetWindow && !widgetWindow.isDestroyed()) {
+    widgetWindow.showInactive();
+    widgetWindow.setAlwaysOnTop(true, 'screen-saver', 1);
+    return;
+  }
+
+  const W = 348;
+  const H = 122;
+  const primary = screen.getPrimaryDisplay().workArea;
+  const saved = getSavedWidgetPosition();
+  let x = primary.x + primary.width - W - 20;
+  let y = primary.y + 20;
+  if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
+    const sx = Math.round(saved.x);
+    const sy = Math.round(saved.y);
+    const onScreen = screen.getAllDisplays().some(d => {
+      const wa = d.workArea;
+      return sx + W > wa.x + 40 && sx < wa.x + wa.width - 40 && sy + H > wa.y + 20 && sy < wa.y + wa.height - 20;
+    });
+    if (onScreen) {
+      x = sx;
+      y = sy;
+    }
+  }
+
+  allowWidgetClose = false;
+  widgetWindow = new BrowserWindow({
+    width: W,
+    height: H,
+    x,
+    y,
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    resizable: false,
+    movable: true,
+    minimizable: false,
+    maximizable: false,
+    closable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    hasShadow: false,
+    show: false,
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  });
+
+  // Maximum always-on-top priority over all windows & borderless fullscreen apps
+  widgetWindow.setAlwaysOnTop(true, 'screen-saver', 1);
+  widgetWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+
+  widgetWindow.loadURL(`http://127.0.0.1:${PORT}/widget`);
+
+  widgetWindow.once('ready-to-show', () => {
+    if (!widgetWindow || widgetWindow.isDestroyed()) return;
+    widgetWindow.showInactive();
+    widgetWindow.setAlwaysOnTop(true, 'screen-saver', 1);
+  });
+
+  // Block closing via Alt+F4 or OS close — ONLY turning off in main app or full quit closes it!
+  widgetWindow.on('close', (e) => {
+    if (!isQuitting && !allowWidgetClose) {
+      e.preventDefault();
+    }
+  });
+
+  widgetWindow.on('blur', () => {
+    if (widgetWindow && !widgetWindow.isDestroyed()) {
+      widgetWindow.setAlwaysOnTop(true, 'screen-saver', 1);
+    }
+  });
+
+  widgetWindow.on('moved', () => {
+    if (widgetWindow && !widgetWindow.isDestroyed()) {
+      const [nx, ny] = widgetWindow.getPosition();
+      setWidgetPosition({ x: nx, y: ny });
+    }
+  });
+
+  widgetWindow.on('closed', () => {
+    widgetWindow = null;
+    if (widgetTopTimer) { clearInterval(widgetTopTimer); widgetTopTimer = null; }
+  });
+
+  // Gently re-assert screen-saver top priority so other overlays never push it underneath
+  if (widgetTopTimer) clearInterval(widgetTopTimer);
+  widgetTopTimer = setInterval(() => {
+    if (widgetWindow && !widgetWindow.isDestroyed() && widgetWindow.isVisible()) {
+      widgetWindow.setAlwaysOnTop(true, 'screen-saver', 1);
+    }
+  }, 2500);
+}
+
+function setWidgetVisible(enabled) {
+  if (enabled) {
+    createWidgetWindow();
+  } else {
+    if (widgetTopTimer) { clearInterval(widgetTopTimer); widgetTopTimer = null; }
+    if (widgetWindow && !widgetWindow.isDestroyed()) {
+      allowWidgetClose = true;
+      widgetWindow.destroy();
+      widgetWindow = null;
+    }
+  }
+}
+
 async function relaunchApp() {
   isQuitting = true;
+  allowWidgetClose = true;
+  setWidgetVisible(false);
   try { globalShortcut.unregisterAll(); } catch {}
   await stopServer();
   app.relaunch({ args: process.argv.slice(1) });
@@ -254,7 +379,7 @@ async function relaunchApp() {
 }
 
 app.whenReady().then(async () => {
-  registerLoginHandlers(openSoundCloudLogin, clearSoundCloudSession, relaunchApp);
+  registerLoginHandlers(openSoundCloudLogin, clearSoundCloudSession, relaunchApp, setWidgetVisible);
   await restoreTokenFromElectronCookies();
   try {
     await startServer(PORT);
@@ -265,6 +390,9 @@ app.whenReady().then(async () => {
   }
   createWindow();
   registerGlobalMediaKeys();
+  if (getInitialWidgetEnabled()) {
+    createWidgetWindow();
+  }
 });
 
 app.on('will-quit', () => {
@@ -280,5 +408,7 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  allowWidgetClose = true;
+  setWidgetVisible(false);
   stopServer();
 });

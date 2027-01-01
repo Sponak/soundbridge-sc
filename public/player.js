@@ -23,6 +23,13 @@
   // Data caches
   let playedSet = new Set();
   let likedIds = new Set();
+  let offlineIds = new Set();
+  let offlineTracks = [];
+  let offlineTotalBytes = 0;
+  let downloadingIds = new Set();
+  let batchOfflineRunning = false;
+  let batchOfflineCancel = false;
+  let appliedSinkId = '';
   let consecutiveSkipCount = 0;
   let pendingSeekFrac = null; // { trackKey, frac } when clicking waveform of non-playing track
   let hasDoneInitialSync = false;
@@ -364,7 +371,20 @@
     if (!audioUnlocked) markUnlocked();
   }, { passive: true });
 
-  // Headphone Output Selector
+  // Headphone Output Selector (persisted across restarts!)
+  async function applySavedSink(sinkId) {
+    if (!sinkId || typeof audioEl.setSinkId !== 'function') return;
+    if (appliedSinkId === sinkId) return;
+    const sel = $('sinkSelect');
+    const exists = Array.from(sel.options).some(o => o.value === sinkId);
+    if (!exists) return;
+    try {
+      await audioEl.setSinkId(sinkId);
+      sel.value = sinkId;
+      appliedSinkId = sinkId;
+    } catch {}
+  }
+
   async function loadAudioOutputs() {
     if (!navigator.mediaDevices?.enumerateDevices || typeof audioEl.setSinkId !== 'function') return;
     try {
@@ -378,14 +398,22 @@
         opt.textContent = `🎧 ${d.label}`;
         $('sinkSelect').appendChild(opt);
       });
+      if (state?.sinkId) await applySavedSink(state.sinkId);
     } catch {}
   }
   loadAudioOutputs();
   $('sinkSelect').addEventListener('change', async () => {
     if (typeof audioEl.setSinkId !== 'function') return;
+    const sinkId = $('sinkSelect').value;
     try {
-      await audioEl.setSinkId($('sinkSelect').value);
-      toast('Наушники переключены!', 'ok');
+      await audioEl.setSinkId(sinkId);
+      appliedSinkId = sinkId;
+      fetch('/api/settings/sink', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sinkId }),
+      }).catch(() => {});
+      toast('Наушники переключены и сохранены!', 'ok');
     } catch (e) {
       toast('Ошибка выбора вывода: ' + e.message, 'err');
     }
@@ -451,6 +479,15 @@
         }
         if (msg.event?.kind === 'update_available') {
           toast('✨ Доступно обновление SoundBridge — нажми «🔄 Обновить» вверху!', 'ok');
+        }
+        if (msg.event?.kind === 'like_changed' && msg.event.trackId) {
+          syncLikedHeartsInDom(msg.event.trackId, Boolean(msg.event.liked));
+        }
+        if (msg.event?.kind === 'offline_changed') {
+          loadOfflineList();
+        }
+        if (state.sinkId && state.sinkId !== appliedSinkId) {
+          applySavedSink(state.sinkId);
         }
         renderState();
         syncTrackIfNeeded();
@@ -889,6 +926,12 @@
     // Account UI
     const u = state.scUser;
     $('appUpdateBtn')?.classList.toggle('hidden', !state.updateAvailable?.available);
+    const wBtn = $('toggleWidgetBtn');
+    if (wBtn) {
+      const wOn = Boolean(state.widgetEnabled);
+      wBtn.classList.toggle('widget-on', wOn);
+      wBtn.textContent = wOn ? '📌 Виджет ВКЛ' : '📌 Виджет';
+    }
     $('scLoginBtn').classList.toggle('hidden', Boolean(u));
     $('scUserPill').classList.toggle('hidden', !u);
     $('loginPromoBanner').classList.toggle('hidden', Boolean(u));
@@ -1082,7 +1125,14 @@
           </div>
           <div class="sc-row-actions">
             ${t.source === 'soundcloud' ? `<button class="icon-act ${(t.liked || likedIds.has(String(t.scId))) ? 'liked' : ''}" data-like-row="${i}" data-like-scid="${escHtml(t.scId)}" title="Лайк в SoundCloud">♥</button>` : ''}
+            ${t.source === 'soundcloud' && listType !== 'offline' ? (() => {
+              const sid = String(t.scId);
+              const isSaved = offlineIds.has(sid);
+              const isBusy = downloadingIds.has(sid);
+              return `<button class="icon-act ${isSaved ? 'offline-saved' : isBusy ? 'offline-busy' : ''}" data-dl-row="${i}" data-dl-scid="${escHtml(sid)}" title="${isSaved ? 'Сохранено офлайн (нажми чтобы удалить)' : 'Скачать офлайн (без интернета)'}">${isBusy ? '⏳' : isSaved ? '✓' : '⬇'}</button>`;
+            })() : ''}
             <button class="icon-act" data-add-row="${i}" title="В очередь">+</button>
+            ${listType === 'offline' && t.scId ? `<button class="icon-act" data-del-offline="${i}" title="Удалить из офлайн-памяти">🗑</button>` : ''}
             ${listType === 'local' && t.filename ? `<button class="icon-act" data-del-local="${i}" title="Удалить файл с ПК">🗑</button>` : ''}
             <span class="sc-dur">${t.durationMs ? fmtTime(t.durationMs / 1000) : ''}</span>
           </div>
@@ -1123,6 +1173,30 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ tracks: queueSrc.tracks, startIndex: queueSrc.startIndex, title: contextTitle, smartShuffle: false }),
         });
+        return;
+      }
+
+      const delOfflineBtn = e.target.closest('[data-del-offline]');
+      if (delOfflineBtn) {
+        const t = tracks[Number(delOfflineBtn.dataset.delOffline)];
+        if (!t?.scId) return;
+        await removeOfflineTrack(t.scId, t.title);
+        return;
+      }
+
+      const dlBtn = e.target.closest('[data-dl-row]');
+      if (dlBtn) {
+        const t = tracks[Number(dlBtn.dataset.dlRow)];
+        if (!t?.scId) return;
+        const sid = String(t.scId);
+        if (downloadingIds.has(sid)) return;
+        if (offlineIds.has(sid)) {
+          if (confirm(`Удалить «${t.title}» из офлайн-памяти?`)) {
+            await removeOfflineTrack(sid, t.title);
+          }
+          return;
+        }
+        await downloadSingleOffline(t);
         return;
       }
 
@@ -1228,11 +1302,33 @@
       btn.classList.add('active');
       const t = btn.dataset.libtab;
       $('libtab-likes').classList.toggle('hidden', t !== 'likes');
+      $('libtab-offline').classList.toggle('hidden', t !== 'offline');
       $('libtab-playlists').classList.toggle('hidden', t !== 'playlists');
       $('libtab-files').classList.toggle('hidden', t !== 'files');
+      if (t === 'offline') loadOfflineList();
       if (t === 'playlists' && state?.scUser) loadPlaylists();
       if (t === 'files') loadLocalFiles();
     });
+  });
+
+  // Floating Always-On-Top Widget Toggle
+  $('toggleWidgetBtn')?.addEventListener('click', async () => {
+    const next = !Boolean(state?.widgetEnabled);
+    try {
+      const res = await fetch('/api/widget/toggle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: next }),
+      });
+      const data = await res.json();
+      if (state) state.widgetEnabled = Boolean(data.enabled);
+      renderState();
+      toast(data.enabled
+        ? '📌 Виджет включён поверх всех окон (закрыть можно только здесь)'
+        : 'Виджет выключен', 'ok');
+    } catch (err) {
+      toast('Ошибка виджета: ' + err.message, 'err');
+    }
   });
 
   // Drawers (toggleable; Queue & EQ stay non-blocking with zero blur!)
@@ -1840,6 +1936,139 @@
   wireTrackListClicks($('searchResultsList'), () => searchTracks, 'Поиск SoundCloud');
   $('searchShuffleBtn').addEventListener('click', () => playCollectionSmart(searchTracks, 'Поиск SoundCloud'));
 
+  // ---------- Offline Mode (Download & Play Without Internet) ----------
+  function syncOfflineButtonsInDom() {
+    document.querySelectorAll('[data-dl-scid]').forEach(btn => {
+      const sid = btn.dataset.dlScid;
+      const isSaved = offlineIds.has(sid);
+      const isBusy = downloadingIds.has(sid);
+      btn.classList.toggle('offline-saved', isSaved);
+      btn.classList.toggle('offline-busy', isBusy && !isSaved);
+      btn.textContent = isBusy ? '⏳' : isSaved ? '✓' : '⬇';
+      btn.title = isSaved
+        ? 'Сохранено офлайн (нажми чтобы удалить)'
+        : 'Скачать офлайн (без интернета)';
+    });
+    const tabCnt = $('offlineTabCount');
+    if (tabCnt) tabCnt.textContent = offlineIds.size ? `(${offlineIds.size})` : '';
+    const statsEl = $('offlineStatsText');
+    if (statsEl) {
+      const mb = (offlineTotalBytes / (1024 * 1024)).toFixed(1);
+      statsEl.textContent = offlineTracks.length
+        ? `Скачано треков: ${offlineTracks.length} · ${mb} МБ · работают полностью без интернета и VPN`
+        : 'Скачано треков: 0 · 0 МБ — нажми «⬇» на любом треке или скачай все любимые сразу.';
+    }
+  }
+
+  async function loadOfflineList() {
+    try {
+      const res = await fetch('/api/offline/list');
+      const data = await res.json();
+      offlineTracks = data.tracks || [];
+      offlineIds = new Set((data.ids || []).map(String));
+      offlineTotalBytes = Number(data.totalBytes) || 0;
+      syncOfflineButtonsInDom();
+      const el = $('offlineList');
+      if (el) {
+        if (!offlineTracks.length) {
+          el.innerHTML = '<div class="empty-state">Пока нет скачанных офлайн-треков. Нажми «⬇» рядом с любым треком или кнопку «⬇ Скачать любимые» выше!</div>';
+        } else {
+          renderTrackRows(el, offlineTracks, 'offline');
+        }
+      }
+    } catch {}
+  }
+
+  async function downloadSingleOffline(track, silent = false) {
+    const sid = String(track.scId);
+    downloadingIds.add(sid);
+    syncOfflineButtonsInDom();
+    if (!silent) toast(`⬇ Скачиваю офлайн: ${track.title}...`);
+    try {
+      const res = await fetch('/api/offline/download', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ track }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Ошибка скачивания');
+      offlineIds.add(sid);
+      downloadingIds.delete(sid);
+      await loadOfflineList();
+      if (!silent) toast(`✓ Сохранено офлайн: ${track.title}`, 'ok');
+      return { ok: true };
+    } catch (err) {
+      downloadingIds.delete(sid);
+      syncOfflineButtonsInDom();
+      if (!silent) toast(`Не удалось скачать «${track.title}»: ${err.message}`, 'err');
+      return { ok: false, error: err.message };
+    }
+  }
+
+  async function removeOfflineTrack(scId, title = '') {
+    try {
+      const res = await fetch(`/api/offline/${encodeURIComponent(scId)}`, { method: 'DELETE' });
+      if (!res.ok) throw new Error('Не удалось удалить');
+      offlineIds.delete(String(scId));
+      await loadOfflineList();
+      toast(`Удалено из офлайн: ${title || scId}`, 'ok');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  }
+
+  wireTrackListClicks($('offlineList'), () => offlineTracks, 'Офлайн-треки');
+
+  $('offlinePlayAllBtn')?.addEventListener('click', async () => {
+    if (!offlineTracks.length) return toast('Сначала скачай хотя бы 1 трек', 'err');
+    await fetch('/api/shuffle/play-collection', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tracks: offlineTracks, startIndex: 0, title: 'Офлайн-треки', smartShuffle: false, forceOrder: true }),
+    });
+  });
+
+  $('offlineShuffleBtn')?.addEventListener('click', () => {
+    if (!offlineTracks.length) return toast('Сначала скачай хотя бы 1 трек', 'err');
+    playCollectionSmart(offlineTracks, 'Офлайн-треки');
+  });
+
+  $('cancelBatchOfflineBtn')?.addEventListener('click', () => {
+    batchOfflineCancel = true;
+    $('offlineBatchStatus').textContent = 'Останавливаю после текущего трека...';
+  });
+
+  $('downloadAllLikesBtn')?.addEventListener('click', async () => {
+    if (batchOfflineRunning) return;
+    if (!state?.scUser) return toast('Сначала войди в аккаунт SoundCloud', 'err');
+    if (!likesTracks.length) await loadLikes(false);
+    const pending = likesTracks.filter(t => t.scId && !offlineIds.has(String(t.scId)));
+    if (!pending.length) return toast('Все доступные любимые треки уже скачаны офлайн! ✓', 'ok');
+
+    batchOfflineRunning = true;
+    batchOfflineCancel = false;
+    $('downloadAllLikesBtn').disabled = true;
+    $('offlineBatchBar').classList.remove('hidden');
+
+    let okCnt = 0;
+    let skipCnt = 0;
+    for (let i = 0; i < pending.length; i++) {
+      if (batchOfflineCancel) break;
+      const t = pending[i];
+      $('offlineBatchStatus').textContent = `Скачиваю ${i + 1} / ${pending.length}: ${t.title} (готово: ${okCnt}, пропущено DRM: ${skipCnt})`;
+      const r = await downloadSingleOffline(t, true);
+      if (r.ok) okCnt++;
+      else skipCnt++;
+    }
+
+    batchOfflineRunning = false;
+    $('downloadAllLikesBtn').disabled = false;
+    $('offlineBatchBar').classList.add('hidden');
+    toast(batchOfflineCancel
+      ? `Скачивание остановлено: сохранено ${okCnt} трек.`
+      : `Офлайн-загрузка завершена! Сохранено: ${okCnt}${skipCnt ? `, пропущено DRM/недоступных: ${skipCnt}` : ''}`, 'ok');
+  });
+
   // ---------- Local / Phone Files ----------
   async function loadLocalFiles() {
     try {
@@ -2117,6 +2346,7 @@
       const hist = await (await fetch('/api/shuffle/history')).json();
       playedSet = new Set(hist.playedKeys || []);
     } catch {}
+    await loadOfflineList();
     await loadBtDevices();
     await loadServerInfo();
     const meRes = await (await fetch('/api/sc/me')).json().catch(() => ({}));

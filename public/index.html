@@ -40,6 +40,10 @@
           🔄 Обновить
         </button>
 
+        <button class="nav-pill" id="toggleWidgetBtn" title="Включить или выключить мини-виджет поверх всех окон">
+          📌 Виджет
+        </button>
+
         <button class="nav-pill" id="openBtBtn" title="Bluetooth-приёмник звука с телефона">
           <span class="dot" id="btTopDot"></span>
           <span id="btTopText">Bluetooth</span>
@@ -114,6 +118,7 @@
         <section class="view-section" id="view-library">
           <div class="subtabs">
             <button class="subtab active" data-libtab="likes">♥ Мои любимые</button>
+            <button class="subtab" data-libtab="offline">📥 Офлайн <span id="offlineTabCount"></span></button>
             <button class="subtab" data-libtab="playlists">📀 Плейлисты</button>
             <button class="subtab" data-libtab="files">📂 Файлы с телефона / ПК</button>
           </div>
@@ -148,6 +153,32 @@
 
             <div id="likesList" class="sc-track-list">
               <div class="empty-state">Войди в SoundCloud, чтобы загрузить все твои любимые треки.</div>
+            </div>
+          </div>
+
+          <!-- Subtab: OFFLINE TRACKS -->
+          <div id="libtab-offline" class="hidden">
+            <div class="offline-bar">
+              <div>
+                <div style="font-size:16px;font-weight:800;">📥 Офлайн-треки (играют без интернета и VPN)</div>
+                <div id="offlineStatsText" style="font-size:12.5px;color:var(--text-muted);margin-top:2px;">
+                  Скачано треков: 0 · 0 МБ — нажми «⬇» на любом треке или скачай все любимые сразу.
+                </div>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                <button class="btn btn-sc" id="offlineShuffleBtn">🔀 Перемешать офлайн</button>
+                <button class="btn" id="offlinePlayAllBtn">▶ Играть всё</button>
+                <button class="btn" id="downloadAllLikesBtn" title="Сохранить все доступные любимые треки на ПК для офлайн-прослушивания">⬇ Скачать любимые</button>
+              </div>
+            </div>
+
+            <div id="offlineBatchBar" class="offline-progress-row hidden">
+              <span id="offlineBatchStatus">Подготовка скачивания...</span>
+              <button class="btn btn-sm btn-danger" id="cancelBatchOfflineBtn">Остановить</button>
+            </div>
+
+            <div id="offlineList" class="sc-track-list">
+              <div class="empty-state">Пока нет скачанных офлайн-треков. Нажми «⬇» рядом с любым треком!</div>
             </div>
           </div>
 

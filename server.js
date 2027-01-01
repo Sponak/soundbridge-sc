@@ -9,14 +9,66 @@ const QRCode = require('qrcode');
 const sc = require('./lib/soundcloud');
 const bt = require('./lib/bluetooth');
 const shuffleMgr = require('./lib/shuffle');
+const offlineMgr = require('./lib/offline');
 
 const PORT = Number(process.env.PORT) || 3456;
 const UPLOADS_DIR = path.join(__dirname, 'uploads');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const DATA_DIR = path.join(__dirname, 'data');
 const EQ_FILE = path.join(DATA_DIR, 'eq.json');
+const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 fs.mkdirSync(DATA_DIR, { recursive: true });
+
+function loadSavedSettings() {
+  const def = {
+    volume: 85,
+    muted: false,
+    shuffle: true,
+    shuffleMode: 'all_no_repeat',
+    repeat: 'off',
+    sinkId: '',
+    widgetEnabled: false,
+    widgetPos: null,
+  };
+  try {
+    if (fs.existsSync(SETTINGS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object') return { ...def, ...parsed };
+    }
+  } catch {}
+  return def;
+}
+
+const savedSettings = loadSavedSettings();
+let saveSettingsTimer = null;
+function persistSettings() {
+  if (saveSettingsTimer) clearTimeout(saveSettingsTimer);
+  saveSettingsTimer = setTimeout(() => {
+    saveSettingsTimer = null;
+    try {
+      const out = {
+        volume: state.volume,
+        muted: state.muted,
+        shuffle: state.shuffle,
+        shuffleMode: state.shuffleMode,
+        repeat: state.repeat,
+        sinkId: state.sinkId || '',
+        widgetEnabled: Boolean(state.widgetEnabled),
+        widgetPos: savedSettings.widgetPos || null,
+      };
+      fs.writeFileSync(SETTINGS_FILE, JSON.stringify(out, null, 2), 'utf8');
+    } catch {}
+  }, 250);
+}
+
+function setWidgetPosition(pos) {
+  savedSettings.widgetPos = pos;
+  persistSettings();
+}
+function getSavedWidgetPosition() {
+  return savedSettings.widgetPos || null;
+}
 
 function loadSavedEq() {
   const def = {
@@ -51,11 +103,13 @@ function saveEqFile(eq) {
 let electronLoginFn = null;
 let electronLogoutFn = null;
 let electronRestartFn = null;
+let electronWidgetToggleFn = null;
 
-function registerLoginHandlers(loginFn, logoutFn, restartFn = null) {
+function registerLoginHandlers(loginFn, logoutFn, restartFn = null, widgetToggleFn = null) {
   electronLoginFn = loginFn;
   electronLogoutFn = logoutFn;
   electronRestartFn = restartFn;
+  electronWidgetToggleFn = widgetToggleFn;
 }
 
 // Track source file timestamps so the app detects code updates automatically
@@ -66,6 +120,7 @@ const WATCH_BACKEND = [
   path.join(__dirname, 'lib', 'bluetooth.js'),
   path.join(__dirname, 'lib', 'bt-worker.ps1'),
   path.join(__dirname, 'lib', 'shuffle.js'),
+  path.join(__dirname, 'lib', 'offline.js'),
 ];
 const WATCH_FRONTEND = [
   path.join(__dirname, 'public', 'index.html'),
@@ -73,6 +128,8 @@ const WATCH_FRONTEND = [
   path.join(__dirname, 'public', 'player.js'),
   path.join(__dirname, 'public', 'remote.html'),
   path.join(__dirname, 'public', 'remote.js'),
+  path.join(__dirname, 'public', 'widget.html'),
+  path.join(__dirname, 'public', 'widget.js'),
 ];
 
 function snapshotMtimes(files) {
@@ -97,6 +154,9 @@ app.get('/vendor/hls.min.js', (req, res) => {
 app.use(express.static(PUBLIC_DIR));
 app.get('/remote', (req, res) => {
   res.sendFile(path.join(PUBLIC_DIR, 'remote.html'));
+});
+app.get('/widget', (req, res) => {
+  res.sendFile(path.join(PUBLIC_DIR, 'widget.html'));
 });
 
 const storage = multer.diskStorage({
@@ -168,7 +228,7 @@ function getNetworkUrls() {
   return urls;
 }
 
-// Shared playback & account state
+// Shared playback & account state (restored from data/settings.json on boot!)
 const state = {
   queue: [],
   queueContextTitle: '',
@@ -176,11 +236,15 @@ const state = {
   isPlaying: false,
   position: 0,
   duration: 0,
-  volume: 85,
-  muted: false,
-  shuffle: true, // Smart no-repeat shuffle ON by default!
-  shuffleMode: 'all_no_repeat', // 'all_no_repeat' | 'unplayed_only'
-  repeat: 'off', // off | one | all
+  volume: Number.isFinite(Number(savedSettings.volume))
+    ? Math.max(0, Math.min(100, Number(savedSettings.volume)))
+    : 85,
+  muted: Boolean(savedSettings.muted),
+  shuffle: typeof savedSettings.shuffle === 'boolean' ? savedSettings.shuffle : true,
+  shuffleMode: savedSettings.shuffleMode || 'all_no_repeat',
+  repeat: ['off', 'one', 'all'].includes(savedSettings.repeat) ? savedSettings.repeat : 'off',
+  sinkId: savedSettings.sinkId || '',
+  widgetEnabled: Boolean(savedSettings.widgetEnabled),
   bassBoost: 0,
   eq: loadSavedEq(),
   pcConnected: false,
@@ -189,6 +253,7 @@ const state = {
   bluetooth: bt.state,
   scUser: sc.getCachedUser(),
   playedCount: shuffleMgr.getPlayedKeys().length,
+  offlineCount: offlineMgr.listTracks().ids.length,
   updateAvailable: { available: false, needsRestart: false, detectedAt: 0 },
   playNonce: 0,
 };
@@ -352,7 +417,7 @@ wss.on('connection', (ws) => {
     try { msg = JSON.parse(raw.toString()); } catch { return; }
 
     if (msg.type === 'register') {
-      ws.role = msg.role === 'pc' ? 'pc' : 'remote';
+      ws.role = msg.role === 'pc' ? 'pc' : (msg.role === 'widget' ? 'widget' : 'remote');
       ws.audioUnlocked = Boolean(msg.audioUnlocked);
       updateClientCounts();
       ws.send(JSON.stringify({ type: 'state', state }));
@@ -649,12 +714,14 @@ function handleControl(msg) {
     case 'volume':
       state.volume = Math.max(0, Math.min(100, Number(msg.volume) || 0));
       state.muted = false;
+      persistSettings();
       broadcastCommand('volume', { volume: state.volume, muted: false });
       broadcastMeta();
       break;
 
     case 'mute':
       state.muted = typeof msg.muted === 'boolean' ? msg.muted : !state.muted;
+      persistSettings();
       broadcastCommand('volume', { volume: state.volume, muted: state.muted });
       broadcastMeta();
       break;
@@ -682,11 +749,13 @@ function handleControl(msg) {
 
     case 'shuffle':
       applyShuffleToCurrentQueue(!state.shuffle);
+      persistSettings();
       broadcastState();
       break;
 
     case 'repeat':
       state.repeat = state.repeat === 'off' ? 'all' : state.repeat === 'all' ? 'one' : 'off';
+      persistSettings();
       broadcastState();
       break;
 
@@ -886,6 +955,11 @@ app.post('/api/sc/like', async (req, res) => {
     const { trackId, liked } = req.body || {};
     if (!trackId) return res.status(400).json({ error: 'trackId required' });
     const r = await sc.toggleLike(trackId, Boolean(liked));
+    // Update liked flag on matching tracks in live queue and broadcast to main window & widget!
+    for (const t of state.queue) {
+      if (String(t.scId) === String(trackId)) t.liked = Boolean(liked);
+    }
+    broadcastState({ kind: 'like_changed', trackId: String(trackId), liked: Boolean(liked) });
     res.json(r);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1002,12 +1076,86 @@ app.post('/api/sc/resolve', async (req, res) => {
 
 app.get('/api/sc/stream/:id', async (req, res) => {
   try {
-    const info = await sc.getTrackStream(req.params.id);
+    const id = String(req.params.id || '');
+    // Offline-first! If track is downloaded locally, play instantly with 0 internet & 0 VPN!
+    const offEntry = offlineMgr.getEntry(id);
+    if (offEntry) {
+      return res.json({
+        offline: true,
+        drmOnly: false,
+        blocked: false,
+        protocol: 'progressive',
+        mimeType: offEntry.mimeType || 'audio/mp4',
+        durationMs: offEntry.durationMs || 0,
+        permalinkUrl: offEntry.permalinkUrl || '',
+        proxiedUrl: `/api/offline/audio/${encodeURIComponent(id)}`,
+      });
+    }
+    const info = await sc.getTrackStream(id);
     const proxiedUrl = info.url ? `/api/sc/proxy?url=${encodeURIComponent(info.url)}` : null;
     res.json({ ...info, proxiedUrl });
   } catch (err) {
     res.status(500).json({ error: err.message || 'Ошибка получения аудиопотока' });
   }
+});
+
+// ---------- Offline Track Cache API ----------
+
+app.get('/api/offline/list', (req, res) => {
+  const data = offlineMgr.listTracks();
+  state.offlineCount = data.ids.length;
+  res.json(data);
+});
+
+app.post('/api/offline/download', async (req, res) => {
+  try {
+    const track = req.body?.track;
+    if (!track || !track.scId) return res.status(400).json({ error: 'Не передан трек для скачивания' });
+    const entry = await offlineMgr.downloadTrack(track);
+    const list = offlineMgr.listTracks();
+    state.offlineCount = list.ids.length;
+    broadcastState({ kind: 'offline_changed', scId: entry.scId });
+    res.json({ ok: true, entry, totalCount: list.ids.length, totalBytes: list.totalBytes });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message || 'Не удалось скачать трек офлайн' });
+  }
+});
+
+app.delete('/api/offline/:id', (req, res) => {
+  const ok = offlineMgr.removeTrack(req.params.id);
+  const list = offlineMgr.listTracks();
+  state.offlineCount = list.ids.length;
+  broadcastState({ kind: 'offline_changed', scId: String(req.params.id) });
+  res.json({ ok, totalCount: list.ids.length, totalBytes: list.totalBytes });
+});
+
+app.get('/api/offline/audio/:id', (req, res) => {
+  const p = offlineMgr.getAudioPath(req.params.id);
+  if (!p) return res.status(404).send('Not found');
+  res.sendFile(p);
+});
+
+app.get('/api/offline/artwork/:id', (req, res) => {
+  const p = offlineMgr.getArtworkPath(req.params.id);
+  if (!p) return res.status(404).send('Not found');
+  res.sendFile(p);
+});
+
+// ---------- Persistent Settings & Floating Widget API ----------
+
+app.post('/api/settings/sink', (req, res) => {
+  state.sinkId = String(req.body?.sinkId || '');
+  persistSettings();
+  res.json({ ok: true, sinkId: state.sinkId });
+});
+
+app.post('/api/widget/toggle', (req, res) => {
+  const enabled = typeof req.body?.enabled === 'boolean' ? req.body.enabled : !state.widgetEnabled;
+  state.widgetEnabled = enabled;
+  persistSettings();
+  if (electronWidgetToggleFn) electronWidgetToggleFn(enabled);
+  broadcastState({ kind: 'widget_changed', enabled });
+  res.json({ ok: true, enabled });
 });
 
 app.get('/api/sc/proxy', async (req, res) => {
@@ -1264,4 +1412,14 @@ function dispatchMediaControl(action) {
   handleControl({ action });
 }
 
-module.exports = { startServer, stopServer, registerLoginHandlers, notifyAuthChanged, dispatchMediaControl, PORT };
+module.exports = {
+  startServer,
+  stopServer,
+  registerLoginHandlers,
+  notifyAuthChanged,
+  dispatchMediaControl,
+  setWidgetPosition,
+  getSavedWidgetPosition,
+  getInitialWidgetEnabled: () => Boolean(state.widgetEnabled),
+  PORT,
+};
