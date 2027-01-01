@@ -40,38 +40,57 @@
           🔄 Обновить
         </button>
 
-        <button class="nav-pill" id="toggleWidgetBtn" title="Включить или выключить мини-виджет поверх всех окон">
-          📌 Виджет
-        </button>
-
-        <button class="nav-pill" id="openBtBtn" title="Bluetooth-приёмник звука с телефона">
-          <span class="dot" id="btTopDot"></span>
-          <span id="btTopText">Bluetooth</span>
-        </button>
-
-        <button class="nav-pill" id="openRemoteBtn" title="Пульт и загрузка с телефона (QR)">
-          <span class="dot" id="remoteDot"></span>
-          <span>📲 Пульт</span>
-        </button>
-
-        <select id="sinkSelect" class="sink-select" title="Выбор наушников">
-          <option value="">🎧 Наушники ПК</option>
-        </select>
-
-        <button class="nav-pill" id="openBugBtn" title="Сообщить об ошибке">
-          🐛
-        </button>
-
-        <button class="nav-pill" id="openDevBtn" title="О разработчике">
-          👤
-        </button>
-
-        <!-- Account Login / Profile -->
+        <!-- Account Login / Profile Dropdown Trigger -->
         <button class="nav-pill sc-primary" id="scLoginBtn">Войти в SoundCloud</button>
-        <div class="user-pill hidden" id="scUserPill">
-          <img id="scUserAvatar" src="" alt="" />
-          <span id="scUserName">User</span>
-          <button id="scLogoutBtn" title="Выйти из аккаунта" style="color:var(--text-muted);margin-left:4px;">✕</button>
+
+        <div class="profile-menu-wrap" id="profileMenuWrap">
+          <button class="nav-pill" id="guestMenuBtn" title="Меню: настройки, виджет, Bluetooth, пульт">☰ Меню ▾</button>
+
+          <button class="user-pill hidden" id="scUserPill" title="Открыть меню (настройки, виджет, Bluetooth, пульт)">
+            <img id="scUserAvatar" src="" alt="" />
+            <span id="scUserName">User</span>
+            <span class="user-caret">▾</span>
+          </button>
+
+          <div class="profile-dropdown hidden" id="profileMenu">
+            <button class="pm-item" id="openSettingsBtn">
+              <span class="pm-left">⚙ Настройки и цвет</span>
+              <span class="pm-swatch" id="menuAccentDot"></span>
+            </button>
+
+            <button class="pm-item" id="toggleWidgetBtn">
+              <span class="pm-left">📌 Виджет поверх окон</span>
+              <span class="pm-badge" id="widgetMenuState">ВЫКЛ</span>
+            </button>
+
+            <button class="pm-item" id="openBtBtn">
+              <span class="pm-left"><span class="dot" id="btTopDot"></span> <span id="btTopText">Bluetooth</span></span>
+              <span class="pm-arrow">›</span>
+            </button>
+
+            <button class="pm-item" id="openRemoteBtn">
+              <span class="pm-left"><span class="dot" id="remoteDot"></span> 📲 Пульт с телефона</span>
+              <span class="pm-arrow">›</span>
+            </button>
+
+            <div class="pm-sep"></div>
+
+            <button class="pm-item" id="openBugBtn">
+              <span class="pm-left">🐛 Сообщить об ошибке</span>
+              <span class="pm-arrow">›</span>
+            </button>
+
+            <button class="pm-item" id="openDevBtn">
+              <span class="pm-left">👤 О разработчике</span>
+              <span class="pm-arrow">›</span>
+            </button>
+
+            <div class="pm-sep hidden" id="menuLogoutSep"></div>
+
+            <button class="pm-item pm-danger hidden" id="scLogoutBtn">
+              <span class="pm-left">🚪 Выйти из аккаунта</span>
+            </button>
+          </div>
         </div>
       </div>
     </header>
@@ -412,6 +431,72 @@
       <div style="font-size:11.5px;color:var(--text-dim);margin-top:10px;text-align:center;">
         Встроен мягкий лимитер против хрипов и перегруза в наушниках.
       </div>
+    </div>
+  </aside>
+
+  <!-- Drawer: Settings (RGB Accent Palette, Audio Output, Widget) -->
+  <aside class="drawer hidden" id="drawer-settings">
+    <div class="drawer-head">
+      <h3>⚙ Настройки</h3>
+      <button class="btn btn-sm" data-close-drawer>✕</button>
+    </div>
+    <div class="drawer-body">
+      <div class="settings-card">
+        <div class="settings-title">🎨 Цвет оформления (RGB палитра)</div>
+        <div class="settings-sub">Меняет акцентный цвет всего приложения, визуализатора, волн, кнопок и мини-виджета.</div>
+
+        <div class="rgb-picker-row">
+          <input type="color" id="accentColorPicker" value="#ff5500" title="Выбрать любой цвет" />
+          <input type="text" id="accentHexInput" class="rgb-hex-input" value="#ff5500" maxlength="7" spellcheck="false" />
+          <button class="btn btn-sm" id="resetAccentBtn" title="Вернуть стандартный оранжевый">↺ Сброс</button>
+        </div>
+
+        <div class="rgb-sliders">
+          <label class="rgb-slider-row">
+            <span style="color:#f87171;font-weight:800;">R</span>
+            <input type="range" id="rgbR" min="0" max="255" value="255" />
+            <span class="rgb-num" id="rgbRVal">255</span>
+          </label>
+          <label class="rgb-slider-row">
+            <span style="color:#4ade80;font-weight:800;">G</span>
+            <input type="range" id="rgbG" min="0" max="255" value="85" />
+            <span class="rgb-num" id="rgbGVal">85</span>
+          </label>
+          <label class="rgb-slider-row">
+            <span style="color:#60a5fa;font-weight:800;">B</span>
+            <input type="range" id="rgbB" min="0" max="255" value="0" />
+            <span class="rgb-num" id="rgbBVal">0</span>
+          </label>
+        </div>
+
+        <div class="rgb-swatches" id="accentSwatches">
+          <button class="rgb-swatch" data-color="#ff5500" style="background:#ff5500;" title="SoundCloud Оранжевый"></button>
+          <button class="rgb-swatch" data-color="#a855f7" style="background:#a855f7;" title="Неон Фиолетовый"></button>
+          <button class="rgb-swatch" data-color="#0ea5e9" style="background:#0ea5e9;" title="Кибер Голубой"></button>
+          <button class="rgb-swatch" data-color="#22c55e" style="background:#22c55e;" title="Изумрудный"></button>
+          <button class="rgb-swatch" data-color="#ec4899" style="background:#ec4899;" title="Малиновый"></button>
+          <button class="rgb-swatch" data-color="#ef4444" style="background:#ef4444;" title="Красный"></button>
+          <button class="rgb-swatch" data-color="#eab308" style="background:#eab308;" title="Золотой"></button>
+          <button class="rgb-swatch" data-color="#e4e4e7" style="background:#e4e4e7;" title="Светло-серый"></button>
+        </div>
+      </div>
+
+      <div class="settings-card">
+        <div class="settings-title">🎧 Устройство вывода (Наушники ПК)</div>
+        <select id="sinkSelect" class="sink-select settings-sink-select" title="Выбор наушников">
+          <option value="">🎧 Наушники ПК (по умолчанию)</option>
+        </select>
+      </div>
+
+      <div class="settings-card">
+        <div class="settings-title">📌 Мини-виджет поверх всех окон</div>
+        <label class="eq-switch" style="margin-top:6px;">
+          <input type="checkbox" id="settingsWidgetCheck" />
+          <span>Показывать виджет поверх окон</span>
+        </label>
+      </div>
+
+      <button class="btn" id="settingsOpenEqBtn" style="width:100%;">🎚 Открыть Эквалайзер &amp; Авто ИИ</button>
     </div>
   </aside>
 

@@ -133,8 +133,8 @@ fn create_or_show_widget(app: &AppHandle, ctx: &Arc<AppContext>) {
         })
         .unwrap_or((1.0, 1920.0, 1080.0));
 
-    let w_logical = 368.0;
-    let h_logical = 132.0;
+    let w_logical = 376.0;
+    let h_logical = 162.0;
     let mut lx = (work_w - w_logical - 20.0).max(20.0);
     let mut ly = 20.0;
 

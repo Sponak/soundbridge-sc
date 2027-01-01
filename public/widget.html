@@ -4,6 +4,13 @@
   <meta charset="UTF-8" />
   <title>SoundBridge Widget</title>
   <style>
+    :root {
+      --sc: #ff5500;
+      --sc-hover: #ff6b1a;
+      --sc-soft: rgba(255, 85, 0, 0.18);
+      --sc-glow: rgba(255, 85, 0, 0.45);
+      --sc-border: rgba(255, 85, 0, 0.48);
+    }
     * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
     html, body {
       width: 100%; height: 100%;
@@ -17,15 +24,15 @@
       width: calc(100% - 10px);
       height: calc(100% - 10px);
       margin: 5px;
-      padding: 11px 13px 14px;
+      padding: 10px 13px 10px;
       border-radius: 14px;
       background: rgba(16, 16, 20, 0.94);
-      border: 1px solid rgba(255, 85, 0, 0.45);
+      border: 1px solid var(--sc-border);
       box-shadow: 0 8px 22px rgba(0, 0, 0, 0.65);
       display: flex;
       flex-direction: column;
       justify-content: space-between;
-      gap: 8px;
+      gap: 6px;
       overflow: hidden;
       -webkit-app-region: drag;
     }
@@ -37,20 +44,17 @@
       width: 100%;
     }
     .art {
-      width: 44px; height: 44px;
+      width: 42px; height: 42px;
       border-radius: 8px;
       background: #24242c;
       flex-shrink: 0;
       overflow: hidden;
       display: grid; place-items: center;
-      font-size: 20px;
+      font-size: 19px;
       border: 1px solid rgba(255, 255, 255, 0.08);
     }
     .art img { width: 100%; height: 100%; object-fit: cover; display: block; }
-    .meta {
-      flex: 1;
-      min-width: 0;
-    }
+    .meta { flex: 1; min-width: 0; }
     .title {
       font-size: 13px;
       font-weight: 800;
@@ -62,7 +66,7 @@
     .artist {
       font-size: 11.5px;
       color: #a1a1aa;
-      margin-top: 2px;
+      margin-top: 1px;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -82,10 +86,72 @@
     }
     .like-btn:hover { color: #fff; background: rgba(255, 255, 255, 0.12); }
     .like-btn.liked {
-      color: #ff5500;
-      border-color: rgba(255, 85, 0, 0.55);
-      background: rgba(255, 85, 0, 0.18);
+      color: var(--sc);
+      border-color: var(--sc-border);
+      background: var(--sc-soft);
     }
+
+    /* Live Visualizer + Seek Scrubber Row (matches main player bar!) */
+    .scrubber-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+      width: 100%;
+      -webkit-app-region: no-drag;
+    }
+    .w-time {
+      font-size: 10.5px;
+      font-weight: 700;
+      color: var(--sc);
+      font-variant-numeric: tabular-nums;
+      min-width: 28px;
+      flex-shrink: 0;
+      text-align: right;
+    }
+    .w-time.dur {
+      color: #a1a1aa;
+      font-weight: 600;
+      text-align: left;
+    }
+    .w-scrub-wrap {
+      flex: 1;
+      min-width: 0;
+      height: 26px;
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+    #wViz {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      opacity: 0.42;
+      pointer-events: none;
+    }
+    .w-scrub-wrap input[type="range"] {
+      position: relative;
+      z-index: 2;
+      width: 100%;
+      min-width: 0;
+      -webkit-appearance: none;
+      appearance: none;
+      height: 4px;
+      background: rgba(255, 255, 255, 0.2);
+      border-radius: 99px;
+      outline: none;
+      cursor: pointer;
+    }
+    .w-scrub-wrap input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      width: 11px; height: 11px;
+      border-radius: 50%;
+      background: var(--sc);
+      border: 2px solid #fff;
+      cursor: pointer;
+    }
+
     .controls-row {
       display: flex;
       align-items: center;
@@ -117,12 +183,12 @@
     .cbtn:active { transform: scale(0.93); }
     .cbtn.play {
       width: 32px; height: 32px;
-      background: #ff5500;
+      background: var(--sc);
       color: #fff;
       font-size: 14px;
-      box-shadow: 0 2px 12px rgba(255, 85, 0, 0.45);
+      box-shadow: 0 2px 12px var(--sc-glow);
     }
-    .cbtn.play:hover { background: #ff6b1a; }
+    .cbtn.play:hover { background: var(--sc-hover); }
     .vol-wrap {
       display: flex;
       align-items: center;
@@ -148,7 +214,7 @@
       -webkit-appearance: none;
       width: 11px; height: 11px;
       border-radius: 50%;
-      background: #ff5500;
+      background: var(--sc);
       border: 2px solid #fff;
     }
     .vol-pct {
@@ -158,18 +224,6 @@
       flex-shrink: 0;
       text-align: right;
       font-variant-numeric: tabular-nums;
-    }
-    .progress-bar {
-      position: absolute;
-      left: 0; right: 0; bottom: 0;
-      height: 3px;
-      background: rgba(255, 255, 255, 0.08);
-    }
-    .progress-fill {
-      height: 100%;
-      width: 0%;
-      background: linear-gradient(90deg, #ff5500, #fbbf24);
-      transition: width 0.35s linear;
     }
   </style>
 </head>
@@ -184,6 +238,15 @@
       <button class="like-btn" id="wLikeBtn" title="Лайк / убрать лайк">♥</button>
     </div>
 
+    <div class="scrubber-row">
+      <span class="w-time" id="wCur">0:00</span>
+      <div class="w-scrub-wrap">
+        <canvas id="wViz" width="280" height="26"></canvas>
+        <input type="range" id="wSeek" min="0" max="100" value="0" step="0.5" />
+      </div>
+      <span class="w-time dur" id="wDur">0:00</span>
+    </div>
+
     <div class="controls-row">
       <div class="transport">
         <button class="cbtn" id="wPrev" title="Предыдущий">⏮</button>
@@ -196,8 +259,6 @@
         <span class="vol-pct" id="wVolVal">85%</span>
       </div>
     </div>
-
-    <div class="progress-bar"><div class="progress-fill" id="wProg"></div></div>
   </div>
   <script src="/widget.js"></script>
 </body>

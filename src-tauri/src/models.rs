@@ -114,7 +114,11 @@ pub struct SavedSettings {
     pub auth_profile_gen: u64,
     #[serde(default)]
     pub last_release_tag_ts: String,
+    #[serde(default = "default_accent_color")]
+    pub accent_color: String,
 }
+
+fn default_accent_color() -> String { "#ff5500".to_string() }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -151,6 +155,7 @@ impl Default for SavedSettings {
             widget_pos: None,
             auth_profile_gen: 0,
             last_release_tag_ts: String::new(),
+            accent_color: "#ff5500".to_string(),
         }
     }
 }
@@ -224,6 +229,7 @@ pub struct PlayerState {
     pub repeat: String,
     pub sink_id: String,
     pub widget_enabled: bool,
+    pub accent_color: String,
     pub bass_boost: i32,
     pub eq: EqState,
     pub pc_connected: bool,

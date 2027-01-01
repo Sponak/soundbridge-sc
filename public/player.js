@@ -32,6 +32,7 @@
   let batchOfflineRunning = false;
   let batchOfflineCancel = false;
   let appliedSinkId = '';
+  let currentAccentHex = '#ff5500';
   let consecutiveSkipCount = 0;
   let pendingSeekFrac = null; // { trackKey, frac } when clicking waveform of non-playing track
   let hasDoneInitialSync = false;
@@ -445,6 +446,22 @@
   // Visualizer behind bottom scrubber — runs ONLY while playing (~20 FPS, 0% CPU when paused!)
   let vizRafId = null;
   let lastVizTs = 0;
+  let lastWidgetVizTs = 0;
+
+  function sendWidgetVizSnapshot() {
+    if (!state?.widgetEnabled || !analyser || !freqData || audioEl.paused) return;
+    const now = performance.now();
+    if (now - lastWidgetVizTs < 65) return;
+    lastWidgetVizTs = now;
+    const wBars = 26;
+    const out = new Array(wBars);
+    for (let i = 0; i < wBars; i++) {
+      const idx = Math.min(freqData.length - 1, Math.floor((i / wBars) * freqData.length * 0.85));
+      out[i] = freqData[idx];
+    }
+    sendWs({ type: 'pc_viz', bars: out });
+  }
+
   function drawVisualizer(ts = 0) {
     vizRafId = null;
     if (audioEl.paused || document.hidden) {
@@ -460,10 +477,11 @@
     if (!analyser || !freqData) return;
     analyser.getByteFrequencyData(freqData);
     updateAutoAiFromSpectrum();
+    sendWidgetVizSnapshot();
     const bars = 36;
     const gap = 3;
     const bw = (w - gap * (bars - 1)) / bars;
-    ctx2d.fillStyle = '#ff5500';
+    ctx2d.fillStyle = currentAccentHex;
     for (let i = 0; i < bars; i++) {
       const idx = Math.min(freqData.length - 1, Math.floor((i / bars) * freqData.length * 0.85));
       const bh = Math.max(2, (freqData[idx] / 255) * h);
@@ -479,18 +497,26 @@
   audioEl.addEventListener('pause', () => {
     if (vizRafId) { cancelAnimationFrame(vizRafId); vizRafId = null; }
     ctx2d.clearRect(0, 0, canvas.width, canvas.height);
+    if (state?.widgetEnabled) sendWs({ type: 'pc_viz', bars: [] });
   });
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) startVisualizerLoop();
   });
 
-  // Keep Auto-AI spectral equalizer adapting even when minimized to System Tray or behind games!
+  // Keep Auto-AI & Floating Widget visualizer alive even when minimized to System Tray!
+  let bgAiTick = 0;
   setInterval(() => {
-    if (document.hidden && !audioEl.paused && eqState.enabled && eqState.preset === 'auto' && analyser && freqData) {
-      analyser.getByteFrequencyData(freqData);
+    if (!document.hidden || audioEl.paused || !analyser || !freqData) return;
+    const needAi = eqState.enabled && eqState.preset === 'auto';
+    const needWidget = Boolean(state?.widgetEnabled);
+    if (!needAi && !needWidget) return;
+    analyser.getByteFrequencyData(freqData);
+    if (needWidget) sendWidgetVizSnapshot();
+    bgAiTick++;
+    if (needAi && bgAiTick % 12 === 0) {
       updateAutoAiFromSpectrum();
     }
-  }, 950);
+  }, 80);
 
   // ---------- WebSocket Sync ----------
   function sendWs(obj) {
@@ -994,17 +1020,24 @@
   function renderState() {
     if (!state) return;
 
-    // Account UI
+    // Account UI & Profile Menu State
     const u = state.scUser;
-    $('appUpdateBtn')?.classList.toggle('hidden', !state.updateAvailable?.available);
-    const wBtn = $('toggleWidgetBtn');
-    if (wBtn) {
-      const wOn = Boolean(state.widgetEnabled);
-      wBtn.classList.toggle('widget-on', wOn);
-      wBtn.textContent = wOn ? '📌 Виджет ВКЛ' : '📌 Виджет';
+    if (state.accentColor && state.accentColor !== currentAccentHex) {
+      applyAccentColor(state.accentColor, false);
     }
+    $('appUpdateBtn')?.classList.toggle('hidden', !state.updateAvailable?.available);
+    const wOn = Boolean(state.widgetEnabled);
+    const wState = $('widgetMenuState');
+    if (wState) {
+      wState.textContent = wOn ? 'ВКЛ' : 'ВЫКЛ';
+      wState.classList.toggle('on', wOn);
+    }
+    if ($('settingsWidgetCheck')) $('settingsWidgetCheck').checked = wOn;
     $('scLoginBtn').classList.toggle('hidden', Boolean(u));
+    $('guestMenuBtn')?.classList.toggle('hidden', Boolean(u));
     $('scUserPill').classList.toggle('hidden', !u);
+    $('menuLogoutSep')?.classList.toggle('hidden', !u);
+    $('scLogoutBtn')?.classList.toggle('hidden', !u);
     $('loginPromoBanner').classList.toggle('hidden', Boolean(u));
     $('homeQuickLogged').classList.toggle('hidden', !u);
     if (u) {
@@ -1403,9 +1436,9 @@
     });
   });
 
-  // Floating Always-On-Top Widget Toggle
-  $('toggleWidgetBtn')?.addEventListener('click', async () => {
-    const next = !Boolean(state?.widgetEnabled);
+  // Floating Always-On-Top Widget Toggle (from Profile Menu OR Settings Drawer)
+  async function toggleWidgetAction(desired = null) {
+    const next = typeof desired === 'boolean' ? desired : !Boolean(state?.widgetEnabled);
     try {
       const res = await fetch('/api/widget/toggle', {
         method: 'POST',
@@ -1416,12 +1449,97 @@
       if (state) state.widgetEnabled = Boolean(data.enabled);
       renderState();
       toast(data.enabled
-        ? '📌 Виджет включён поверх всех окон (закрыть можно только здесь)'
+        ? '📌 Виджет включён поверх всех окон (выключается в меню)'
         : 'Виджет выключен', 'ok');
     } catch (err) {
       toast('Ошибка виджета: ' + err.message, 'err');
     }
+  }
+  $('toggleWidgetBtn')?.addEventListener('click', () => { closeProfileMenu(); toggleWidgetAction(); });
+  $('settingsWidgetCheck')?.addEventListener('change', () => toggleWidgetAction($('settingsWidgetCheck').checked));
+
+  // Profile Dropdown Menu
+  function closeProfileMenu() {
+    $('profileMenu')?.classList.add('hidden');
+  }
+  function toggleProfileMenu(e) {
+    e?.stopPropagation();
+    $('profileMenu')?.classList.toggle('hidden');
+  }
+  $('scUserPill')?.addEventListener('click', toggleProfileMenu);
+  $('guestMenuBtn')?.addEventListener('click', toggleProfileMenu);
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('#profileMenuWrap')) closeProfileMenu();
   });
+
+  // RGB Accent Color Engine (applies across entire UI + visualizer + floating widget)
+  let themeSaveTimer = null;
+  function rgbToHex(r, g, b) {
+    const h = (n) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0');
+    return `#${h(r)}${h(g)}${h(b)}`;
+  }
+
+  function applyAccentColor(hex, persist = false) {
+    if (!/^#[0-9a-fA-F]{6}$/.test(hex || '')) return;
+    const clean = hex.toLowerCase();
+    currentAccentHex = clean;
+    const r = parseInt(clean.slice(1, 3), 16);
+    const g = parseInt(clean.slice(3, 5), 16);
+    const b = parseInt(clean.slice(5, 7), 16);
+    const lr = Math.min(255, Math.round(r + (255 - r) * 0.16));
+    const lg = Math.min(255, Math.round(g + (255 - g) * 0.16));
+    const lb = Math.min(255, Math.round(b + (255 - b) * 0.16));
+
+    const root = document.documentElement.style;
+    root.setProperty('--sc', clean);
+    root.setProperty('--sc-hover', `rgb(${lr}, ${lg}, ${lb})`);
+    root.setProperty('--sc-soft', `rgba(${r}, ${g}, ${b}, 0.16)`);
+    root.setProperty('--sc-glow', `rgba(${r}, ${g}, ${b}, 0.38)`);
+    root.setProperty('--sc-border', `rgba(${r}, ${g}, ${b}, 0.45)`);
+
+    if ($('accentColorPicker')) $('accentColorPicker').value = clean;
+    if ($('accentHexInput') && document.activeElement !== $('accentHexInput')) $('accentHexInput').value = clean;
+    if ($('rgbR')) { $('rgbR').value = r; $('rgbRVal').textContent = String(r); }
+    if ($('rgbG')) { $('rgbG').value = g; $('rgbGVal').textContent = String(g); }
+    if ($('rgbB')) { $('rgbB').value = b; $('rgbBVal').textContent = String(b); }
+    document.querySelectorAll('#accentSwatches .rgb-swatch').forEach(sw => {
+      sw.classList.toggle('active', sw.dataset.color === clean);
+    });
+
+    if (persist) {
+      if (state) state.accentColor = clean;
+      if (themeSaveTimer) clearTimeout(themeSaveTimer);
+      themeSaveTimer = setTimeout(() => {
+        fetch('/api/settings/theme', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ accentColor: clean }),
+        }).catch(() => {});
+      }, 120);
+    }
+  }
+
+  $('accentColorPicker')?.addEventListener('input', (e) => applyAccentColor(e.target.value, true));
+  $('accentHexInput')?.addEventListener('input', (e) => {
+    const v = e.target.value.trim();
+    if (/^#[0-9a-fA-F]{6}$/.test(v)) applyAccentColor(v, true);
+  });
+  function onRgbSliderInput() {
+    const hex = rgbToHex(Number($('rgbR').value), Number($('rgbG').value), Number($('rgbB').value));
+    applyAccentColor(hex, true);
+  }
+  $('rgbR')?.addEventListener('input', onRgbSliderInput);
+  $('rgbG')?.addEventListener('input', onRgbSliderInput);
+  $('rgbB')?.addEventListener('input', onRgbSliderInput);
+  $('accentSwatches')?.addEventListener('click', (e) => {
+    const sw = e.target.closest('.rgb-swatch');
+    if (sw?.dataset.color) applyAccentColor(sw.dataset.color, true);
+  });
+  $('resetAccentBtn')?.addEventListener('click', () => {
+    applyAccentColor('#ff5500', true);
+    toast('Возвращён стандартный цвет SoundCloud', 'ok');
+  });
+  $('settingsOpenEqBtn')?.addEventListener('click', () => { renderEqUi(); openDrawer('drawer-eq'); });
 
   // Drawers (toggleable; Queue & EQ stay non-blocking with zero blur!)
   let activeDrawerId = null;
@@ -1432,7 +1550,7 @@
     }
     closeDrawers();
     activeDrawerId = id;
-    const needsBackdrop = (id === 'drawer-bt' || id === 'drawer-remote' || id === 'drawer-dev' || id === 'drawer-bug');
+    const needsBackdrop = (id === 'drawer-bt' || id === 'drawer-remote' || id === 'drawer-dev' || id === 'drawer-bug' || id === 'drawer-settings');
     $('drawerBackdrop').classList.toggle('hidden', !needsBackdrop);
     $(id).classList.remove('hidden');
     if (id === 'drawer-bt') loadBtDevices();
@@ -1446,12 +1564,13 @@
   }
   $('drawerBackdrop').addEventListener('click', closeDrawers);
   document.querySelectorAll('[data-close-drawer]').forEach(b => b.addEventListener('click', closeDrawers));
-  $('openBtBtn').addEventListener('click', () => openDrawer('drawer-bt'));
+  $('openBtBtn').addEventListener('click', () => { closeProfileMenu(); openDrawer('drawer-bt'); });
   $('heroBtBtn').addEventListener('click', () => openDrawer('drawer-bt'));
-  $('openRemoteBtn').addEventListener('click', () => openDrawer('drawer-remote'));
-  $('openBugBtn')?.addEventListener('click', () => openDrawer('drawer-bug'));
+  $('openRemoteBtn').addEventListener('click', () => { closeProfileMenu(); openDrawer('drawer-remote'); });
+  $('openSettingsBtn')?.addEventListener('click', () => { closeProfileMenu(); openDrawer('drawer-settings'); });
+  $('openBugBtn')?.addEventListener('click', () => { closeProfileMenu(); openDrawer('drawer-bug'); });
   $('devToBugBtn')?.addEventListener('click', () => openDrawer('drawer-bug'));
-  $('openDevBtn')?.addEventListener('click', () => openDrawer('drawer-dev'));
+  $('openDevBtn')?.addEventListener('click', () => { closeProfileMenu(); openDrawer('drawer-dev'); });
   $('copyDevEmailBtn')?.addEventListener('click', () => {
     const mail = $('devEmailText')?.textContent?.trim();
     if (mail) navigator.clipboard?.writeText(mail).then(() => toast('Почта скопирована!', 'ok')).catch(() => {});
@@ -1766,6 +1885,7 @@
   $('scLoginBtn').addEventListener('click', triggerLogin);
   $('heroLoginBtn').addEventListener('click', triggerLogin);
   $('scLogoutBtn').addEventListener('click', async () => {
+    closeProfileMenu();
     if (!confirm('Выйти из аккаунта SoundCloud?')) return;
     await fetch('/api/sc/logout', { method: 'POST' });
     likesTracks = [];
@@ -2472,6 +2592,7 @@
   window.addEventListener('keydown', (e) => {
     if (e.code === 'Escape') {
       closeDrawers();
+      closeProfileMenu();
       return;
     }
     const activeTag = document.activeElement?.tagName;

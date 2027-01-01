@@ -1,12 +1,56 @@
 (() => {
   const $ = (id) => document.getElementById(id);
+  const vizCanvas = $('wViz');
+  const vizCtx = vizCanvas?.getContext('2d');
+
   let ws = null;
   let state = null;
   let likedIds = new Set();
   let volTimer = null;
+  let isSeeking = false;
+  let accentHex = '#ff5500';
 
   function escHtml(s) {
     return String(s || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  function fmtTime(sec) {
+    if (!Number.isFinite(sec) || sec < 0) return '0:00';
+    const s = Math.floor(sec);
+    return `${Math.floor(s / 60)}:${(s % 60) < 10 ? '0' : ''}${s % 60}`;
+  }
+
+  function applyAccentColor(hex) {
+    if (!/^#[0-9a-fA-F]{6}$/.test(hex || '')) return;
+    accentHex = hex.toLowerCase();
+    const r = parseInt(accentHex.slice(1, 3), 16);
+    const g = parseInt(accentHex.slice(3, 5), 16);
+    const b = parseInt(accentHex.slice(5, 7), 16);
+    const lr = Math.min(255, Math.round(r + (255 - r) * 0.16));
+    const lg = Math.min(255, Math.round(g + (255 - g) * 0.16));
+    const lb = Math.min(255, Math.round(b + (255 - b) * 0.16));
+    const root = document.documentElement.style;
+    root.setProperty('--sc', accentHex);
+    root.setProperty('--sc-hover', `rgb(${lr}, ${lg}, ${lb})`);
+    root.setProperty('--sc-soft', `rgba(${r}, ${g}, ${b}, 0.18)`);
+    root.setProperty('--sc-glow', `rgba(${r}, ${g}, ${b}, 0.45)`);
+    root.setProperty('--sc-border', `rgba(${r}, ${g}, ${b}, 0.5)`);
+  }
+
+  function drawWidgetViz(bars) {
+    if (!vizCanvas || !vizCtx) return;
+    const w = vizCanvas.width;
+    const h = vizCanvas.height;
+    vizCtx.clearRect(0, 0, w, h);
+    if (!Array.isArray(bars) || !bars.length || !state?.isPlaying) return;
+    const n = bars.length;
+    const gap = 2;
+    const bw = Math.max(2, (w - gap * (n - 1)) / n);
+    vizCtx.fillStyle = accentHex;
+    for (let i = 0; i < n; i++) {
+      const bh = Math.max(2, ((Number(bars[i]) || 0) / 255) * h);
+      vizCtx.fillRect(i * (bw + gap), h - bh, bw, bh);
+    }
   }
 
   function sendWs(obj) {
@@ -36,6 +80,7 @@
       try { msg = JSON.parse(ev.data); } catch { return; }
       if (msg.type === 'state') {
         state = msg.state;
+        if (state.accentColor) applyAccentColor(state.accentColor);
         if (msg.event?.kind === 'like_changed' && msg.event.trackId) {
           const idStr = String(msg.event.trackId);
           if (msg.event.liked) likedIds.add(idStr);
@@ -45,6 +90,7 @@
           if (state.scUser) refreshLikedSet();
           else likedIds.clear();
         }
+        if (!state.isPlaying) drawWidgetViz([]);
         render();
       } else if (msg.type === 'meta' && state) {
         state.volume = msg.volume;
@@ -54,6 +100,8 @@
         state.position = msg.position;
         state.duration = msg.duration;
         renderProgress();
+      } else if (msg.type === 'viz') {
+        drawWidgetViz(msg.bars);
       }
     };
     ws.onclose = () => setTimeout(connectWs, 1200);
@@ -69,11 +117,16 @@
   }
 
   function renderProgress() {
-    if (!state) return;
-    const dur = Number(state.duration) || 0;
-    const pos = Number(state.position) || 0;
-    const pct = dur > 0 ? Math.min(100, Math.max(0, (pos / dur) * 100)) : 0;
-    $('wProg').style.width = `${pct}%`;
+    if (!state || isSeeking) return;
+    const cur = state.currentIndex >= 0 ? state.queue[state.currentIndex] : null;
+    const dur = Number(state.duration) > 0
+      ? Number(state.duration)
+      : ((cur?.durationMs || 0) / 1000);
+    const pos = Math.max(0, Number(state.position) || 0);
+    $('wCur').textContent = fmtTime(pos);
+    $('wDur').textContent = fmtTime(dur);
+    $('wSeek').max = dur || 100;
+    $('wSeek').value = Math.min(dur || 100, pos);
   }
 
   function render() {
@@ -105,12 +158,22 @@
   $('wNext').addEventListener('click', () => control('next'));
   $('wMute').addEventListener('click', () => control('mute'));
 
+  $('wSeek').addEventListener('input', () => {
+    isSeeking = true;
+    $('wCur').textContent = fmtTime(Number($('wSeek').value));
+  });
+  $('wSeek').addEventListener('change', () => {
+    isSeeking = false;
+    control('seek', { position: Number($('wSeek').value) });
+  });
+
   // Native window dragging support in Tauri v2 (mousedown on card background)
   document.querySelector('.widget-card')?.addEventListener('mousedown', (e) => {
     if (e.button !== 0) return;
     if (e.target.closest('button, input, a')) return;
     fetch('/api/widget/drag', { method: 'POST' }).catch(() => {});
   });
+
   $('wVol').addEventListener('input', () => {
     const v = Number($('wVol').value);
     $('wVolVal').textContent = `${v}%`;

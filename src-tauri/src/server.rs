@@ -153,6 +153,11 @@ impl AppContext {
             },
             sink_id: saved.sink_id.clone(),
             widget_enabled: saved.widget_enabled,
+            accent_color: if saved.accent_color.starts_with('#') && saved.accent_color.len() == 7 {
+                saved.accent_color.clone()
+            } else {
+                "#ff5500".to_string()
+            },
             bass_boost: 0,
             eq,
             pc_connected: false,
@@ -200,6 +205,7 @@ impl AppContext {
         sv.repeat = st.repeat.clone();
         sv.sink_id = st.sink_id.clone();
         sv.widget_enabled = st.widget_enabled;
+        sv.accent_color = st.accent_color.clone();
         if let Ok(json) = serde_json::to_string_pretty(&*sv) {
             let _ = fs::write(&self.settings_file, json);
         }
@@ -1037,6 +1043,12 @@ async fn handle_ws_socket(socket: WebSocket, ctx: Arc<AppContext>) {
             "pc_ended" => {
                 ctx.handle_track_ended();
             }
+            "pc_viz" => {
+                // Relay live visualizer spectrum bars to floating widget
+                if let Some(bars) = val.get("bars") {
+                    ctx.broadcast_json(&json!({ "type": "viz", "bars": bars }));
+                }
+            }
             "control" => {
                 ctx.handle_control(&val);
             }
@@ -1486,6 +1498,23 @@ async fn api_settings_sink(State(ctx): State<Arc<AppContext>>, Json(body): Json<
     ctx.state.lock().unwrap().sink_id = sink_id.clone();
     ctx.persist_settings();
     Json(json!({ "ok": true, "sinkId": sink_id }))
+}
+
+async fn api_settings_theme(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>) -> Json<Value> {
+    let raw = body
+        .get("accentColor")
+        .and_then(|v| v.as_str())
+        .unwrap_or("#ff5500")
+        .trim()
+        .to_lowercase();
+    let valid = raw.len() == 7
+        && raw.starts_with('#')
+        && raw.chars().skip(1).all(|c| c.is_ascii_hexdigit());
+    let color = if valid { raw } else { "#ff5500".to_string() };
+    ctx.state.lock().unwrap().accent_color = color.clone();
+    ctx.persist_settings();
+    ctx.broadcast_state(Some(json!({ "kind": "theme_changed", "accentColor": color })));
+    Json(json!({ "ok": true, "accentColor": color }))
 }
 
 async fn api_widget_toggle(State(ctx): State<Arc<AppContext>>, body: Option<Json<Value>>) -> Json<Value> {
@@ -2039,6 +2068,7 @@ pub fn build_router(ctx: Arc<AppContext>) -> Router {
         .route("/api/offline/audio/:id", get(api_offline_audio))
         .route("/api/offline/artwork/:id", get(api_offline_artwork))
         .route("/api/settings/sink", post(api_settings_sink))
+        .route("/api/settings/theme", post(api_settings_theme))
         .route("/api/widget/toggle", post(api_widget_toggle))
         .route("/api/widget/drag", post(api_widget_drag))
         .route("/api/open-external", post(api_open_external))
