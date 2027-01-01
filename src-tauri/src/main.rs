@@ -21,6 +21,21 @@ use url::Url;
 static IS_QUITTING: AtomicBool = AtomicBool::new(false);
 static ALLOW_WIDGET_CLOSE: AtomicBool = AtomicBool::new(false);
 
+// Shared across BOTH main & widget windows so WebView2 shares ONE single lightweight renderer process
+// and never fails to create the second window due to mismatched browser args!
+const WEBVIEW_ARGS: &str = "--autoplay-policy=no-user-gesture-required --renderer-process-limit=1 --js-flags=--max-old-space-size=96 --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,BackForwardCache,MediaRouter,OptimizationHints";
+
+#[cfg(windows)]
+fn trim_process_memory() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(windows))]
+fn trim_process_memory() {}
+
 #[cfg(windows)]
 fn assert_window_topmost(win: &tauri::WebviewWindow) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -114,10 +129,13 @@ fn create_or_show_widget(app: &AppHandle, ctx: &Arc<AppContext>) {
         .skip_taskbar(true)
         .shadow(false)
         .visible(true)
-        .focused(false);
+        .focused(false)
+        .additional_browser_args(WEBVIEW_ARGS);
 
     if let Some(pos) = ctx.get_widget_pos() {
-        builder = builder.position(pos.x as f64, pos.y as f64);
+        if pos.x > -200 && pos.y > -100 && pos.x < 7000 && pos.y < 4000 {
+            builder = builder.position(pos.x as f64, pos.y as f64);
+        }
     }
 
     if let Ok(win) = builder.build() {
@@ -286,23 +304,24 @@ fn main() {
                 }
             });
 
-            // Create Main Window (native Rust Tauri shell + WebView2, ZERO bundled Chromium!)
+            // Create Main Window (native Rust Tauri shell + low-RAM WebView2)
             let main_url = Url::parse(&format!("http://127.0.0.1:{}/?tauri=1", PORT)).unwrap();
             let main_win = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(main_url))
                 .title("SoundBridge — SoundCloud Desktop (by Krigan)")
                 .inner_size(1360.0, 860.0)
                 .min_inner_size(980.0, 650.0)
                 .center()
-                .additional_browser_args("--autoplay-policy=no-user-gesture-required --renderer-process-limit=2")
+                .additional_browser_args(WEBVIEW_ARGS)
                 .build()?;
 
-            // Hide to tray instead of quitting when closing main window
+            // Hide to tray instead of quitting when closing main window, and trim RAM
             let main_ref = main_win.clone();
             main_win.on_window_event(move |event| {
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     if !IS_QUITTING.load(Ordering::SeqCst) {
                         api.prevent_close();
                         let _ = main_ref.hide();
+                        trim_process_memory();
                     }
                 }
             });

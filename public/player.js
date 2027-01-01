@@ -739,7 +739,9 @@
             enableWorker: true,
             lowLatencyMode: false,
             startPosition: targetSeekSec > 0 ? targetSeekSec : 0,
-            maxBufferLength: 30,
+            maxBufferLength: 15,
+            maxMaxBufferLength: 30,
+            backBufferLength: 10,
           });
           hls = hlsInst;
 
@@ -1652,7 +1654,7 @@
             ${shelf.items.map((item, iIdx) => `
               <div class="sc-card" data-open-shelf="${sIdx}" data-open-item="${iIdx}">
                 <div class="sc-card-art">
-                  ${item.artwork ? `<img src="${escHtml(item.artwork)}" loading="lazy" />` : '☁️'}
+                  ${item.artwork ? `<img src="${escHtml(String(item.artwork).replace('-t500x500.', '-t200x200.'))}" loading="lazy" decoding="async" />` : '☁️'}
                   <button class="sc-card-dl" data-dl-shelf="${sIdx}" data-dl-item="${iIdx}" title="Скачать весь микс офлайн">⬇</button>
                   <button class="sc-card-play" data-play-shelf="${sIdx}" data-play-item="${iIdx}" title="Включить микс">▶</button>
                 </div>
@@ -1927,7 +1929,7 @@
       $('playlistsGrid').innerHTML = myPlaylists.map((pl, i) => `
         <div class="sc-card" data-open-pl="${i}">
           <div class="sc-card-art">
-            ${pl.artwork ? `<img src="${escHtml(pl.artwork)}" loading="lazy" />` : '📀'}
+            ${pl.artwork ? `<img src="${escHtml(String(pl.artwork).replace('-t500x500.', '-t200x200.'))}" loading="lazy" decoding="async" />` : '📀'}
             <button class="sc-card-dl" data-dl-pl="${i}" title="Скачать весь плейлист офлайн">⬇</button>
             <button class="sc-card-play" data-play-pl="${i}">▶</button>
           </div>

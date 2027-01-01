@@ -113,9 +113,9 @@ jobs:
           git tag -f windows-latest
           git push -f origin windows-latest
           $signLine = if ($env:SIGNED -eq "true") {
-            "Цифровая подпись: Free code signing provided by SignPath.io, certificate by SignPath Foundation."
+            "Code signing: Free code signing provided by SignPath.io, certificate by SignPath Foundation."
           } else {
-            "Сборка открытого исходного кода (MIT) на GitHub Actions. Если Windows SmartScreen покажет предупреждение до активации сертификата SignPath Foundation — нажмите «Подробнее» -> «Выполнить в любом случае». Хэши для проверки: SHA256SUMS.txt."
+            "Code signing: Free code signing provided by SignPath.io, certificate by SignPath Foundation (application in progress; SHA-256 verification available in SHA256SUMS.txt)."
           }
           $notes = @(
             "**Создатель:** Krigan (@kirillagut666)",
