@@ -1,12 +1,14 @@
 use crate::models::{ScUser, Track};
 use base64::Engine;
+use futures_util::future::join_all;
+use rand::seq::SliceRandom;
 use rand::RngCore;
 use regex::Regex;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -77,6 +79,8 @@ pub struct SoundCloudClient {
     official_oauth: Mutex<OfficialOAuthFile>,
     pending_oauth: Mutex<Option<PendingOAuth>>,
     oauth_refresh_lock: tokio::sync::Mutex<()>,
+    recent_wave_seeds: Mutex<HashSet<String>>,
+    recent_wave_tracks: Mutex<HashSet<String>>,
 }
 
 fn now_ms() -> u64 {
@@ -198,6 +202,8 @@ impl SoundCloudClient {
             official_oauth: Mutex::new(official_oauth),
             pending_oauth: Mutex::new(None),
             oauth_refresh_lock: tokio::sync::Mutex::new(()),
+            recent_wave_seeds: Mutex::new(HashSet::new()),
+            recent_wave_tracks: Mutex::new(HashSet::new()),
         }
     }
 
@@ -1014,6 +1020,127 @@ impl SoundCloudClient {
             "waveTracks": wave_tracks,
             "trending": trending
         })
+    }
+
+    pub async fn generate_my_wave(&self) -> Result<(Vec<Track>, Vec<String>), String> {
+        let likes = self.get_my_likes(false).await?;
+        if likes.is_empty() {
+            return Err("В твоих любимых пока нет треков — поставь пару лайков для «Моей волны»!".to_string());
+        }
+
+        let liked_ids: HashSet<String> = likes.iter().filter_map(|t| t.sc_id.clone()).collect();
+
+        // Pick 5 fresh random seed tracks from user's likes, avoiding seeds used in previous waves
+        let seeds: Vec<Track> = {
+            let mut used = self.recent_wave_seeds.lock().unwrap();
+            let mut fresh: Vec<Track> = likes
+                .iter()
+                .filter(|t| t.sc_id.as_deref().map(|id| !used.contains(id)).unwrap_or(false))
+                .cloned()
+                .collect();
+            if fresh.len() < 5 {
+                used.clear();
+                fresh = likes.clone();
+            }
+            let mut rng = rand::thread_rng();
+            fresh.shuffle(&mut rng);
+            let picked: Vec<Track> = fresh.into_iter().take(5).collect();
+            for p in &picked {
+                if let Some(ref sid) = p.sc_id {
+                    used.insert(sid.clone());
+                }
+            }
+            picked
+        };
+
+        let mut seed_artists: Vec<String> = Vec::new();
+        for s in &seeds {
+            if !s.artist.is_empty() && !seed_artists.contains(&s.artist) && seed_artists.len() < 3 {
+                seed_artists.push(s.artist.clone());
+            }
+        }
+
+        // Fetch related tracks for all 5 seeds in parallel for instant wave generation!
+        let futs = seeds.iter().filter_map(|s| s.sc_id.clone()).map(|sid| async move {
+            self.api_get(&format!("/tracks/{}/related", sid), &[("limit", "15".to_string())])
+                .await
+        });
+        let results = join_all(futs).await;
+
+        let mut raw_candidates: Vec<Track> = Vec::new();
+        let mut seen_cand: HashSet<String> = HashSet::new();
+        for res in results {
+            if let Ok(rel) = res {
+                if let Some(arr) = rel.get("collection").and_then(|c| c.as_array()) {
+                    for item in arr {
+                        if let Some(t) = normalize_track(item, false, None) {
+                            if let Some(ref tid) = t.sc_id {
+                                if !liked_ids.contains(tid) && seen_cand.insert(tid.clone()) {
+                                    raw_candidates.push(t);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if raw_candidates.is_empty() {
+            return Err("Не удалось подобрать похожие треки — попробуй нажать ещё раз".to_string());
+        }
+
+        // Shuffle candidates, avoid repeating tracks from the previous wave, and cap max 2 tracks per artist
+        let mut rng = rand::thread_rng();
+        raw_candidates.shuffle(&mut rng);
+
+        let mut wave: Vec<Track> = Vec::new();
+        {
+            let mut recent_tracks = self.recent_wave_tracks.lock().unwrap();
+            if recent_tracks.len() > 320 {
+                recent_tracks.clear();
+            }
+
+            let mut artist_counts: HashMap<String, usize> = HashMap::new();
+            for t in &raw_candidates {
+                let Some(ref tid) = t.sc_id else { continue };
+                if recent_tracks.contains(tid) {
+                    continue;
+                }
+                let akey = t.artist.to_lowercase();
+                let cnt = artist_counts.entry(akey).or_insert(0);
+                if *cnt >= 2 {
+                    continue;
+                }
+                *cnt += 1;
+                wave.push(t.clone());
+                if wave.len() >= 40 {
+                    break;
+                }
+            }
+
+            // If almost everything was in recent_tracks, clear history and refill so every click stays rich!
+            if wave.len() < 12 {
+                recent_tracks.clear();
+                let mut picked_ids: HashSet<String> = wave.iter().filter_map(|t| t.sc_id.clone()).collect();
+                for t in &raw_candidates {
+                    let Some(ref tid) = t.sc_id else { continue };
+                    if picked_ids.insert(tid.clone()) {
+                        wave.push(t.clone());
+                        if wave.len() >= 36 {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            for t in &wave {
+                if let Some(ref tid) = t.sc_id {
+                    recent_tracks.insert(tid.clone());
+                }
+            }
+        }
+
+        Ok((wave, seed_artists))
     }
 
     async fn send_official_like_request(

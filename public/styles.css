@@ -1002,6 +1002,19 @@ body.remote-page { overflow: auto; }
   animation: updatePulse 2s infinite;
 }
 
+.btn-wave {
+  background: linear-gradient(135deg, rgba(var(--sc-rgb), 0.24), rgba(56, 189, 248, 0.2));
+  border-color: rgba(var(--sc-rgb), 0.55);
+  color: #fff;
+  font-weight: 700;
+  box-shadow: 0 2px 14px rgba(var(--sc-rgb), 0.22);
+}
+.btn-wave:hover {
+  background: linear-gradient(135deg, rgba(var(--sc-rgb), 0.38), rgba(56, 189, 248, 0.32));
+  border-color: var(--sc);
+  box-shadow: 0 4px 18px rgba(var(--sc-rgb), 0.35);
+}
+
 /* Official SoundCloud OAuth 2.1 Settings Section */
 .oauth-status {
   font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 99px;

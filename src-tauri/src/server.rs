@@ -1211,6 +1211,36 @@ async fn api_sc_recs(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
     Json(data)
 }
 
+async fn api_sc_my_wave(State(ctx): State<Arc<AppContext>>) -> Response {
+    match ctx.sc.generate_my_wave().await {
+        Ok((tracks, seed_artists)) => {
+            let cnt = tracks.len();
+            ctx.replace_queue_and_play(
+                tracks.clone(),
+                0,
+                "🌊 Моя волна".to_string(),
+                Some(true),
+                "all_no_repeat",
+            );
+            Json(json!({
+                "ok": true,
+                "queued": cnt,
+                "tracks": tracks,
+                "seedArtists": seed_artists,
+            }))
+            .into_response()
+        }
+        Err(e) => {
+            let code = if e.contains("Войди") {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (code, Json(json!({ "ok": false, "error": e }))).into_response()
+        }
+    }
+}
+
 async fn api_sc_like(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>) -> Response {
     let Some(track_id) = body.get("trackId").map(|v| v.to_string().trim_matches('"').to_string()) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "trackId required" }))).into_response();
@@ -2240,6 +2270,7 @@ pub fn build_router(ctx: Arc<AppContext>) -> Router {
         .route("/api/sc/playlist/tracks", post(api_sc_playlist_tracks))
         .route("/api/sc/stream-feed", get(api_sc_stream_feed))
         .route("/api/sc/recs", get(api_sc_recs))
+        .route("/api/sc/my-wave", post(api_sc_my_wave))
         .route("/api/sc/like", post(api_sc_like))
         .route("/api/sc/oauth/status", get(api_sc_oauth_status))
         .route("/api/sc/oauth/config", post(api_sc_oauth_config))

@@ -2341,11 +2341,56 @@
     }
   }
 
-  $('smartShuffleAllLikesBtn').addEventListener('click', () => startSmartShuffleLikes(true));
-  $('homeShuffleAllLikesBtn').addEventListener('click', () => startSmartShuffleLikes(true));
-  $('smartShuffleLikesBtn').addEventListener('click', () => startSmartShuffleLikes(false));
-  $('homeShuffleLikesBtn').addEventListener('click', () => startSmartShuffleLikes(false));
-  $('homeRefreshRecsBtn').addEventListener('click', () => loadRecs(true));
+  let myWaveLoading = false;
+  async function startMyWave() {
+    if (!state?.scUser) {
+      toast('Сначала войди в аккаунт SoundCloud!', 'err');
+      return triggerLogin();
+    }
+    if (myWaveLoading) return;
+    myWaveLoading = true;
+    const btn = $('homeMyWaveBtn');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '🌊 Собираю волну...';
+    }
+    try {
+      const res = await fetch('/api/sc/my-wave', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось собрать волну');
+
+      // Live-update the bottom "🌊 Волна по твоим любимым" list with the brand-new wave tracks!
+      if (Array.isArray(data.tracks) && data.tracks.length) {
+        lastWaveTracks = data.tracks;
+        const waveEl = $('waveTracksList');
+        if (waveEl) {
+          renderTrackRows(waveEl, lastWaveTracks, 'wave');
+        }
+      }
+
+      const artists = (data.seedArtists || []).slice(0, 2).join(', ');
+      toast(
+        artists
+          ? `🌊 Моя волна: ${data.queued} новых треков (в духе ${artists})`
+          : `🌊 Моя волна: ${data.queued} свежих треков!`,
+        'ok'
+      );
+    } catch (err) {
+      toast(err.message, 'err');
+    } finally {
+      myWaveLoading = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '🌊 Моя волна';
+      }
+    }
+  }
+
+  $('smartShuffleAllLikesBtn')?.addEventListener('click', () => startSmartShuffleLikes(true));
+  $('homeShuffleAllLikesBtn')?.addEventListener('click', () => startSmartShuffleLikes(true));
+  $('smartShuffleLikesBtn')?.addEventListener('click', () => startSmartShuffleLikes(false));
+  $('homeMyWaveBtn')?.addEventListener('click', startMyWave);
+  $('homeRefreshRecsBtn')?.addEventListener('click', () => loadRecs(true));
 
   $('resetHistoryBtn').addEventListener('click', async () => {
     await fetch('/api/shuffle/reset', { method: 'POST' });
