@@ -69,6 +69,7 @@
   let audioCtx = null;
   let sourceNode = null;
   let eqFilters = [];
+  let normAnalyser = null;
   let normGain = null;
   let xfadeGain = null;
   let compressor = null;
@@ -77,6 +78,8 @@
   let timeData = null;
   let normSmoothedRms = 0.19;
   let crossfadeOutTriggeredKey = '';
+  let activeCustomEqId = null;
+  let activeSleepMinutes = 0;
 
   // Local Auto-AI EQ state (OFF by default for everyone)
   let eqState = {
@@ -171,6 +174,11 @@
       return f;
     });
 
+    // Dedicated pre-gain analyzer for volume normalization (prevents feedback pumping!)
+    normAnalyser = audioCtx.createAnalyser();
+    normAnalyser.fftSize = 256;
+    timeData = new Uint8Array(normAnalyser.fftSize);
+
     // Soft mastering limiter prevents distortion/clipping when user boosts bass or highs
     normGain = audioCtx.createGain();
     normGain.gain.value = 1.0;
@@ -189,13 +197,14 @@
     analyser.fftSize = 256;
     analyser.smoothingTimeConstant = 0.8;
     freqData = new Uint8Array(analyser.frequencyBinCount);
-    timeData = new Uint8Array(analyser.fftSize);
 
     let node = sourceNode;
     for (const f of eqFilters) {
       node.connect(f);
       node = f;
     }
+    // Tap pre-normGain signal into normAnalyser so loudness measurement never oscillates!
+    node.connect(normAnalyser);
     node.connect(normGain);
     normGain.connect(xfadeGain);
     xfadeGain.connect(compressor);
@@ -206,13 +215,13 @@
   }
 
   function updateVolumeNormalization() {
-    if (!normGain || !audioCtx || !analyser || !timeData) return;
+    if (!normGain || !audioCtx || !normAnalyser || !timeData) return;
     const now = audioCtx.currentTime;
     if (!state?.normalizeVolume || audioEl.paused) {
       normGain.gain.setTargetAtTime(1.0, now, 0.25);
       return;
     }
-    analyser.getByteTimeDomainData(timeData);
+    normAnalyser.getByteTimeDomainData(timeData);
     let sumSq = 0;
     for (let i = 0; i < timeData.length; i++) {
       const v = (timeData[i] - 128) / 128;
@@ -224,6 +233,14 @@
     const targetRms = 0.19;
     const desiredGain = Math.max(0.55, Math.min(1.85, targetRms / Math.max(0.04, normSmoothedRms)));
     normGain.gain.setTargetAtTime(desiredGain, now, 0.45);
+  }
+
+  function resetCrossfadeGain() {
+    crossfadeOutTriggeredKey = '';
+    if (!xfadeGain || !audioCtx) return;
+    const now = audioCtx.currentTime;
+    xfadeGain.gain.cancelScheduledValues(now);
+    xfadeGain.gain.setTargetAtTime(1.0, now, 0.08);
   }
 
   function triggerCrossfadeIn() {
@@ -969,6 +986,7 @@
       }
 
       if (autoplay || state?.isPlaying) {
+        ensureAudioGraph();
         crossfadeOutTriggeredKey = '';
         normSmoothedRms = 0.19;
         triggerCrossfadeIn();
@@ -1109,6 +1127,7 @@
       else audioEl.pause();
     } else if (msg.cmd === 'stop') stopPlayback();
     else if (msg.cmd === 'seek' && Number.isFinite(msg.position)) {
+      resetCrossfadeGain();
       if (usingWidget && scWidget) { try { scWidget.seekTo(msg.position * 1000); } catch {} }
       else { try { audioEl.currentTime = msg.position; } catch {} }
     } else if (msg.cmd === 'volume') applyVolume();
@@ -1763,10 +1782,11 @@
     if ($('settingsOfflineDirText') && state.offlineDir) $('settingsOfflineDirText').textContent = state.offlineDir;
 
     const sleepEnd = Number(state.sleepTimerEndMs) || 0;
+    if (sleepEnd === 0) activeSleepMinutes = 0;
     if ($('sleepTimerStatus')) $('sleepTimerStatus').textContent = formatSleepRemaining(sleepEnd);
     document.querySelectorAll('#sleepTimerChips .sleep-chip').forEach(b => {
       const m = Number(b.dataset.sleepMin);
-      b.classList.toggle('active', sleepEnd === 0 ? m === 0 : false);
+      b.classList.toggle('active', sleepEnd === 0 ? m === 0 : m === activeSleepMinutes);
     });
   }
 
@@ -1827,6 +1847,7 @@
     const b = e.target.closest('[data-sleep-min]');
     if (!b) return;
     const mins = Number(b.dataset.sleepMin);
+    activeSleepMinutes = mins;
     try {
       const res = await fetch('/api/sleep-timer', {
         method: 'POST',
@@ -2289,6 +2310,14 @@
       btn.classList.remove('eq-on');
       return;
     }
+    if (eqState.preset === 'custom' && activeCustomEqId) {
+      const cp = (state?.customEqPresets || []).find(x => x.id === activeCustomEqId);
+      if (cp) {
+        btn.textContent = `🎚 EQ · ${cp.name}`;
+        btn.classList.add('eq-on');
+        return;
+      }
+    }
     const p = EQ_PRESETS[eqState.preset] || EQ_PRESETS.custom;
     btn.textContent = `🎚 EQ · ${p.short}`;
     btn.classList.toggle('eq-on', eqState.preset !== 'flat');
@@ -2403,6 +2432,7 @@
 
     eqState.enabled = true;
     eqState.preset = 'custom';
+    activeCustomEqId = null;
     if (lastCurveBandIdx >= 0 && Math.abs(idx - lastCurveBandIdx) > 1) {
       const lo = Math.min(lastCurveBandIdx, idx);
       const hi = Math.max(lastCurveBandIdx, idx);
@@ -2448,7 +2478,7 @@
       return;
     }
     grid.innerHTML = list.map(p => `
-      <div class="eq-custom-chip" data-custom-eq-id="${escHtml(p.id)}">
+      <div class="eq-custom-chip ${eqState.enabled && eqState.preset === 'custom' && activeCustomEqId === p.id ? 'active' : ''}" data-custom-eq-id="${escHtml(p.id)}">
         <span>✏️ ${escHtml(p.name)}</span>
         <button type="button" class="eq-custom-del" data-del-custom-eq="${escHtml(p.id)}" title="Удалить">✕</button>
       </div>
@@ -2468,8 +2498,9 @@
       const d = await res.json();
       if (!res.ok || !d.ok) throw new Error(d.error || 'Не удалось сохранить');
       if (state) state.customEqPresets = d.presets || [];
+      if (d.preset?.id) activeCustomEqId = d.preset.id;
       if (inp) inp.value = '';
-      renderCustomEqPresets();
+      renderEqUi();
       toast(`💾 Линия «${name}» сохранена!`, 'ok');
     } catch (err) {
       toast(err.message, 'err');
@@ -2484,7 +2515,8 @@
       const res = await fetch(`/api/settings/eq-presets/${encodeURIComponent(id)}`, { method: 'DELETE' });
       const d = await res.json();
       if (state) state.customEqPresets = d.presets || [];
-      renderCustomEqPresets();
+      if (activeCustomEqId === id) activeCustomEqId = null;
+      renderEqUi();
       toast('Пресет удалён');
       return;
     }
@@ -2494,6 +2526,7 @@
     if (!p || !Array.isArray(p.bands) || p.bands.length !== 10) return;
     eqState.enabled = true;
     eqState.preset = 'custom';
+    activeCustomEqId = p.id;
     eqState.bands = [...p.bands];
     applyEqToFilters(false);
     renderEqUi();
@@ -2503,6 +2536,7 @@
 
   function renderEqUi() {
     updateEqButtonLabel();
+    renderCustomEqPresets();
     if ($('eqEnabledCheck')) $('eqEnabledCheck').checked = Boolean(eqState.enabled);
     document.querySelectorAll('[data-eq-preset]').forEach(b => {
       b.classList.toggle('active', b.dataset.eqPreset === eqState.preset);
@@ -2530,6 +2564,7 @@
   $('eqResetBtn').addEventListener('click', () => {
     eqState.enabled = true;
     eqState.preset = 'flat';
+    activeCustomEqId = null;
     eqState.bands = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     applyEqToFilters(false);
     renderEqUi();
@@ -2542,6 +2577,7 @@
     const key = btn.dataset.eqPreset;
     eqState.enabled = true;
     eqState.preset = key;
+    activeCustomEqId = null;
     if (key === 'auto') {
       const cur = state?.currentIndex >= 0 ? state.queue[state.currentIndex] : null;
       resetAiForTrack(cur);
@@ -2560,6 +2596,7 @@
     const idx = Number(sl.dataset.eqBand);
     eqState.enabled = true;
     eqState.preset = 'custom';
+    activeCustomEqId = null;
     eqState.bands[idx] = Number(sl.value);
     applyEqToFilters(true);
     renderEqUi();

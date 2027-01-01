@@ -110,11 +110,14 @@ fn resolve_paths(app: &AppHandle) -> (PathBuf, PathBuf, PathBuf) {
 }
 
 fn create_or_show_widget(app: &AppHandle, ctx: &Arc<AppContext>) {
+    let is_topmost = ctx.get_widget_always_on_top();
     if let Some(w) = app.get_webview_window("widget") {
         let _ = w.unminimize();
         let _ = w.show();
-        let _ = w.set_always_on_top(true);
-        assert_window_topmost(&w);
+        let _ = w.set_always_on_top(is_topmost);
+        if is_topmost {
+            assert_window_topmost(&w);
+        }
         return;
     }
 
@@ -444,13 +447,17 @@ fn main() {
                             let _ = main_ref.hide();
                             trim_process_memory();
                         } else {
+                            api.prevent_close();
                             IS_QUITTING.store(true, Ordering::SeqCst);
                             ALLOW_WIDGET_CLOSE.store(true, Ordering::SeqCst);
                             ctx_close.persist_settings();
                             ctx_close.persist_last_session();
                             let c = ctx_close.clone();
-                            tauri::async_runtime::spawn(async move { c.bt.shutdown().await; });
-                            app_close.exit(0);
+                            let ah = app_close.clone();
+                            tauri::async_runtime::spawn(async move {
+                                c.bt.shutdown().await;
+                                ah.exit(0);
+                            });
                         }
                     }
                 }
@@ -508,8 +515,11 @@ fn main() {
                         ctx_tray.persist_settings();
                         ctx_tray.persist_last_session();
                         let c = ctx_tray.clone();
-                        tauri::async_runtime::spawn(async move { c.bt.shutdown().await; });
-                        app.exit(0);
+                        let ah = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            c.bt.shutdown().await;
+                            ah.exit(0);
+                        });
                     }
                     _ => {}
                 })

@@ -864,7 +864,11 @@ impl AppContext {
                         let mut st = self.state.lock().unwrap();
                         if i < st.queue.len() {
                             let rem_cur = (i as i32) == st.current_index;
-                            st.queue.remove(i);
+                            let removed = st.queue.remove(i);
+                            {
+                                let mut orig = self.original_queue_order.lock().unwrap();
+                                orig.retain(|t| t.uid != removed.uid);
+                            }
                             if st.queue.is_empty() {
                                 st.current_index = -1;
                                 st.is_playing = false;
@@ -2046,7 +2050,7 @@ fn pick_folder_dialog_windows(initial_dir: &str) -> Option<String> {
     const CREATE_NO_WINDOW: u32 = 0x08000000;
     let safe_init = initial_dir.replace('\'', "''");
     let script = format!(
-        "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Выбери папку для офлайн-треков SoundBridge'; $d.SelectedPath = '{}'; if ($d.ShowDialog() -eq 'OK') {{ [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $d.SelectedPath }}",
+        "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.Form; $f.TopMost = $true; $f.StartPosition = 'CenterScreen'; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Выбери папку для офлайн-треков SoundBridge'; $d.SelectedPath = '{}'; if ($d.ShowDialog($f) -eq 'OK') {{ [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $d.SelectedPath }}; $f.Dispose()",
         safe_init
     );
     let out = std::process::Command::new("powershell.exe")
