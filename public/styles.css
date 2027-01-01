@@ -1218,6 +1218,90 @@ body.remote-page { overflow: auto; }
   color: #f87171;
 }
 
+/* Three-dots Track Context Menu (⋮) */
+.track-more-btn {
+  font-size: 16px;
+  font-weight: 800;
+  line-height: 1;
+}
+.track-ctx-menu {
+  position: fixed;
+  z-index: 120;
+  min-width: 236px;
+  max-width: 276px;
+  padding: 6px;
+  border-radius: 12px;
+  background: rgba(20, 20, 25, 0.98);
+  border: 1px solid var(--border-bright);
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.68);
+  backdrop-filter: blur(12px);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.tctx-head {
+  padding: 6px 9px 7px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 4px;
+}
+.tctx-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: #fff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tctx-artist {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: 1px;
+}
+.tctx-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+.tctx-item:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+}
+.tctx-item.wave-accent {
+  color: var(--sc-light);
+  font-weight: 700;
+  background: rgba(var(--sc-rgb), 0.12);
+}
+.tctx-item.wave-accent:hover {
+  background: rgba(var(--sc-rgb), 0.24);
+  color: #fff;
+}
+.tctx-item.danger {
+  color: #fca5a5;
+}
+.tctx-item.danger:hover {
+  background: rgba(239, 68, 68, 0.16);
+  color: #fecaca;
+}
+.tctx-sep {
+  height: 1px;
+  background: var(--border);
+  margin: 4px 6px;
+}
+
 /* Official SoundCloud OAuth 2.1 Settings Section */
 .oauth-status {
   font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 99px;

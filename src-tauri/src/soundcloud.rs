@@ -1419,6 +1419,93 @@ impl SoundCloudClient {
         Ok((wave, seed_artists))
     }
 
+    /// Builds a fresh SoundCloud Station-style wave seeded from one specific track.
+    /// Places the seed track first (when `include_seed` is true) followed by shuffled similar playable tracks.
+    pub async fn generate_track_wave(
+        &self,
+        seed: &Track,
+        include_seed: bool,
+    ) -> Result<Vec<Track>, String> {
+        let seed_id = seed
+            .sc_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "Волна по треку работает только для треков SoundCloud".to_string())?
+            .to_string();
+
+        let rel = self
+            .api_get(
+                &format!("/tracks/{}/related", urlencoding::encode(&seed_id)),
+                &[("limit", "35".to_string())],
+            )
+            .await?;
+
+        let mut candidates: Vec<Track> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        seen.insert(seed_id.clone());
+
+        if let Some(arr) = rel.get("collection").and_then(|c| c.as_array()) {
+            for item in arr {
+                let policy = item.get("policy").and_then(|v| v.as_str()).unwrap_or("");
+                if policy == "BLOCK" {
+                    continue;
+                }
+                if let Some(trans) = item.pointer("/media/transcodings").and_then(|v| v.as_array()) {
+                    if !trans.is_empty() {
+                        let has_playable = trans.iter().any(|tr| {
+                            let p = tr
+                                .pointer("/format/protocol")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_lowercase();
+                            !p.contains("encrypted")
+                        });
+                        if !has_playable {
+                            continue;
+                        }
+                    }
+                }
+                if let Some(t) = normalize_track(item, false, None) {
+                    if let Some(ref tid) = t.sc_id {
+                        if seen.insert(tid.clone()) {
+                            candidates.push(t);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut rng = rand::thread_rng();
+        candidates.shuffle(&mut rng);
+
+        // Cap max 3 tracks per artist so the wave stays varied yet faithful to the seed track
+        let mut artist_counts: HashMap<String, usize> = HashMap::new();
+        let mut filtered: Vec<Track> = Vec::new();
+        for t in candidates {
+            let akey = t.artist.to_lowercase();
+            let cnt = artist_counts.entry(akey).or_insert(0);
+            if *cnt >= 3 {
+                continue;
+            }
+            *cnt += 1;
+            filtered.push(t);
+            if filtered.len() >= 34 {
+                break;
+            }
+        }
+
+        if filtered.is_empty() && !include_seed {
+            return Err("Не удалось подобрать похожие треки для этого трека".to_string());
+        }
+
+        let mut out = Vec::with_capacity(filtered.len() + 1);
+        if include_seed {
+            out.push(seed.clone());
+        }
+        out.extend(filtered);
+        Ok(out)
+    }
+
     async fn send_official_like_request(
         &self,
         token: &str,

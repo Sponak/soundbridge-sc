@@ -314,6 +314,7 @@
         </div>
 
         <button class="icon-act" id="nowLikeBtn" title="Добавить в любимые SoundCloud">♥</button>
+        <button class="icon-act track-more-btn" id="nowMoreBtn" title="Действия с треком (Волна по треку и др.)">⋮</button>
         <button class="btn btn-sm" id="openQueueBtn" title="Очередь воспроизведения">🎶 <span id="queueCount">0</span></button>
       </div>
     </footer>
@@ -756,6 +757,9 @@
     </div>
     <button type="button" class="gh-star-never" id="ghStarNeverBtn">Больше не напоминать</button>
   </div>
+
+  <!-- Shared Track Context Menu (⋮ Three Vertical Dots) -->
+  <div class="track-ctx-menu hidden" id="trackCtxMenu" role="menu"></div>
 
   <div id="scWidgetWrap"></div>
   <audio id="audioEl" crossorigin="anonymous" preload="auto"></audio>

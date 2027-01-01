@@ -1430,6 +1430,7 @@
             <button class="icon-act" data-add-row="${i}" title="В очередь">+</button>
             ${listType === 'offline' && t.scId ? `<button class="icon-act" data-del-offline="${i}" title="Удалить из офлайн-памяти">🗑</button>` : ''}
             ${listType === 'local' && t.filename ? `<button class="icon-act" data-del-local="${i}" title="Удалить файл с ПК">🗑</button>` : ''}
+            <button class="icon-act track-more-btn" data-more-row="${i}" title="Ещё действия (Волна по треку и др.)">⋮</button>
             <span class="sc-dur">${t.durationMs ? fmtTime(t.durationMs / 1000) : ''}</span>
           </div>
         </div>
@@ -1545,6 +1546,14 @@
         return;
       }
 
+      const moreBtn = e.target.closest('[data-more-row]');
+      if (moreBtn) {
+        e.stopPropagation();
+        const t = tracks[Number(moreBtn.dataset.moreRow)];
+        if (t) openTrackContextMenu(moreBtn, t);
+        return;
+      }
+
       const addBtn = e.target.closest('[data-add-row]');
       if (addBtn) {
         const t = tracks[Number(addBtn.dataset.addRow)];
@@ -1595,6 +1604,196 @@
       }
     });
   }
+
+  // ---------- Shared Three-Dots Track Context Menu (⋮ + 🌊 Волна по треку) ----------
+  let activeCtxTrack = null;
+
+  function closeTrackContextMenu() {
+    activeCtxTrack = null;
+    $('trackCtxMenu')?.classList.add('hidden');
+  }
+
+  async function startTrackWave(track) {
+    if (!track || track.source !== 'soundcloud' || !track.scId) {
+      toast('Волна по треку доступна только для треков SoundCloud', 'err');
+      return;
+    }
+    toast(`🌊 Собираю волну по треку «${track.title}»...`);
+    try {
+      const res = await fetch('/api/sc/track-wave', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ track }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось запустить волну по треку');
+      toast(`🌊 Волна по треку «${track.title}»: ${data.queued} треков!`, 'ok');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  }
+
+  async function toggleTrackLikeAction(track) {
+    if (!track || track.source !== 'soundcloud' || !track.scId) return;
+    const currentlyLiked = Boolean(track.liked || likedIds.has(String(track.scId)));
+    const nextLiked = !currentlyLiked;
+    try {
+      const res = await fetch('/api/sc/like', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          trackId: track.scId,
+          liked: nextLiked,
+          permalinkUrl: track.permalinkUrl || '',
+          title: track.title || '',
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (data.needsOAuth) {
+          openOAuthSettings();
+          toast(data.error || 'Подключи Официальный API SoundCloud в Настройках ♥', 'err');
+          return;
+        }
+        throw new Error(data.error || 'Не удалось изменить лайк');
+      }
+      if (data.openedWindow) {
+        toast('Открыл трек на SoundCloud — нажми ♥ там и закрой окно, лайк обновится сам!', 'ok');
+        return;
+      }
+      track.liked = nextLiked;
+      syncLikedHeartsInDom(track.scId, nextLiked);
+      toast(nextLiked ? `♥ Добавлено в любимые: ${track.title}` : 'Убрано из любимых', 'ok');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  }
+
+  function openTrackContextMenu(anchorEl, track) {
+    const menu = $('trackCtxMenu');
+    if (!menu || !track) return;
+    if (activeCtxTrack && activeCtxTrack.uid === track.uid && !menu.classList.contains('hidden')) {
+      closeTrackContextMenu();
+      return;
+    }
+    activeCtxTrack = track;
+    const isSc = track.source === 'soundcloud' && Boolean(track.scId);
+    const sid = isSc ? String(track.scId) : '';
+    const isLiked = isSc && Boolean(track.liked || likedIds.has(sid));
+    const isSaved = isSc && offlineIds.has(sid);
+
+    let html = `
+      <div class="tctx-head">
+        <div class="tctx-title">${escHtml(track.title)}</div>
+        <div class="tctx-artist">${escHtml(track.artist || 'SoundCloud')}</div>
+      </div>
+    `;
+    if (isSc) {
+      html += `<button class="tctx-item wave-accent" data-tctx="wave"><span>🌊</span><span>Волна по треку</span></button>`;
+    }
+    html += `
+      <button class="tctx-item" data-tctx="play-next"><span>⏭</span><span>Включить следующим</span></button>
+      <button class="tctx-item" data-tctx="add-queue"><span>➕</span><span>Добавить в конец очереди</span></button>
+    `;
+    if (isSc) {
+      html += `
+        <div class="tctx-sep"></div>
+        <button class="tctx-item" data-tctx="like"><span>${isLiked ? '💔' : '♥'}</span><span>${isLiked ? 'Убрать из любимых' : 'Добавить в любимые'}</span></button>
+        <button class="tctx-item" data-tctx="offline"><span>${isSaved ? '🗑' : '⬇'}</span><span>${isSaved ? 'Удалить из офлайн-памяти' : 'Скачать офлайн'}</span></button>
+        <div class="tctx-sep"></div>
+        <button class="tctx-item" data-tctx="artist"><span>🎤</span><span>Найти треки артиста</span></button>
+      `;
+      if (track.permalinkUrl) {
+        html += `
+          <button class="tctx-item" data-tctx="copy-link"><span>🔗</span><span>Копировать ссылку</span></button>
+          <button class="tctx-item" data-tctx="open-sc"><span>☁️</span><span>Открыть на SoundCloud ↗</span></button>
+        `;
+      }
+    } else if (track.filename) {
+      html += `
+        <div class="tctx-sep"></div>
+        <button class="tctx-item danger" data-tctx="del-local"><span>🗑</span><span>Удалить файл с ПК</span></button>
+      `;
+    }
+
+    menu.innerHTML = html;
+    menu.classList.remove('hidden');
+
+    // Smart viewport positioning (flips up or left if near edge!)
+    const rect = anchorEl.getBoundingClientRect();
+    const mw = menu.offsetWidth || 240;
+    const mh = menu.offsetHeight || 260;
+    let left = rect.right - mw;
+    if (left < 10) left = Math.min(window.innerWidth - mw - 10, rect.left);
+    if (left + mw > window.innerWidth - 10) left = window.innerWidth - mw - 10;
+    let top = rect.bottom + 6;
+    if (top + mh > window.innerHeight - 10) {
+      top = Math.max(10, rect.top - mh - 6);
+    }
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.top = `${Math.round(top)}px`;
+  }
+
+  $('trackCtxMenu')?.addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-tctx]');
+    if (!btn || !activeCtxTrack) return;
+    const act = btn.dataset.tctx;
+    const t = activeCtxTrack;
+    closeTrackContextMenu();
+
+    if (act === 'wave') {
+      await startTrackWave(t);
+    } else if (act === 'play-next') {
+      control('playNext', { track: t });
+      toast(`⏭ Включится следующим: ${t.title}`, 'ok');
+    } else if (act === 'add-queue') {
+      control('addTrack', { track: t, playNow: false });
+      toast(`Добавлено в очередь: ${t.title}`, 'ok');
+    } else if (act === 'like') {
+      await toggleTrackLikeAction(t);
+    } else if (act === 'offline' && t.scId) {
+      const sid = String(t.scId);
+      if (offlineIds.has(sid)) {
+        if (confirm(`Удалить «${t.title}» из офлайн-памяти?`)) {
+          await removeOfflineTrack(sid, t.title);
+        }
+      } else {
+        await downloadSingleOffline(t);
+      }
+    } else if (act === 'artist' && t.artist) {
+      $('scSearchInput').value = t.artist;
+      showView('search');
+      runSearch(t.artist);
+    } else if (act === 'copy-link' && t.permalinkUrl) {
+      navigator.clipboard?.writeText(t.permalinkUrl)
+        .then(() => toast('🔗 Ссылка на трек скопирована!', 'ok'))
+        .catch(() => toast(t.permalinkUrl));
+    } else if (act === 'open-sc' && t.permalinkUrl) {
+      openExternalSafe(t.permalinkUrl);
+    } else if (act === 'del-local' && t.filename) {
+      if (confirm(`Удалить файл «${t.title}» с ПК?`)) {
+        const res = await fetch(`/api/library/${encodeURIComponent(t.filename)}`, { method: 'DELETE' });
+        if (res.ok) {
+          toast(`Удалён файл: ${t.title}`, 'ok');
+          loadLocalFiles();
+        }
+      }
+    }
+  });
+
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('#trackCtxMenu') && !e.target.closest('[data-more-row]') && !e.target.closest('#nowMoreBtn')) {
+      closeTrackContextMenu();
+    }
+  });
+  window.addEventListener('scroll', closeTrackContextMenu, true);
+
+  $('nowMoreBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const cur = state?.currentIndex >= 0 ? state.queue[state.currentIndex] : null;
+    if (!cur) return toast('Сначала включи любой трек');
+    openTrackContextMenu($('nowMoreBtn'), cur);
+  });
 
   // ---------- Navigation & Views ----------
   function showView(name) {
@@ -3405,6 +3604,7 @@
     if (e.code === 'Escape') {
       closeDrawers();
       closeProfileMenu();
+      closeTrackContextMenu();
       return;
     }
     const activeTag = document.activeElement?.tagName;

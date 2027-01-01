@@ -73,6 +73,7 @@ pub struct AppContext {
     pub clients: Mutex<HashMap<u64, String>>, // client_id -> role
     pub client_seq: AtomicU64,
     pub wave_extending: AtomicBool,
+    pub wave_seed_track: Mutex<Option<Track>>,
     pub sleep_timer_seq: AtomicU64,
     pub tauri_tx: tokio::sync::mpsc::UnboundedSender<TauriAction>,
 }
@@ -217,6 +218,7 @@ impl AppContext {
             clients: Mutex::new(HashMap::new()),
             client_seq: AtomicU64::new(1),
             wave_extending: AtomicBool::new(false),
+            wave_seed_track: Mutex::new(None),
             sleep_timer_seq: AtomicU64::new(0),
             tauri_tx,
         })
@@ -539,17 +541,30 @@ impl AppContext {
     }
 
     pub fn maybe_extend_my_wave(self: &Arc<Self>, resume_if_at_end: bool) {
-        let should_fetch = {
+        let (is_my_wave, is_track_wave, fallback_seed) = {
             let st = self.state.lock().unwrap();
-            if st.queue_context_title != "🌊 Моя волна" || st.queue.is_empty() {
-                false
+            let my_w = st.queue_context_title == "🌊 Моя волна";
+            let tr_w = st.queue_context_title.starts_with("🌊 Волна: ");
+            if (!my_w && !tr_w) || st.queue.is_empty() {
+                (false, false, None)
             } else {
                 let cur = st.current_index.max(0) as usize;
                 let remaining = st.queue.len().saturating_sub(cur + 1);
-                remaining <= 5
+                if remaining > 5 {
+                    (false, false, None)
+                } else {
+                    let seed = st
+                        .queue
+                        .iter()
+                        .rev()
+                        .take(5)
+                        .find(|t| t.source == "soundcloud" && t.sc_id.is_some())
+                        .cloned();
+                    (my_w, tr_w, seed)
+                }
             }
         };
-        if !should_fetch {
+        if !is_my_wave && !is_track_wave {
             return;
         }
         if self.wave_extending.swap(true, Ordering::SeqCst) {
@@ -557,13 +572,22 @@ impl AppContext {
         }
         let ctx = self.clone();
         tauri::async_runtime::spawn(async move {
-            let (w_mode, w_mood) = {
-                let st = ctx.state.lock().unwrap();
-                (st.wave_mode.clone(), st.wave_mood.clone())
+            let fetched: Result<Vec<Track>, String> = if is_my_wave {
+                let (w_mode, w_mood) = {
+                    let st = ctx.state.lock().unwrap();
+                    (st.wave_mode.clone(), st.wave_mood.clone())
+                };
+                ctx.sc.generate_my_wave(&w_mode, &w_mood).await.map(|(t, _)| t)
+            } else {
+                let seed = fallback_seed
+                    .or_else(|| ctx.wave_seed_track.lock().unwrap().clone());
+                match seed {
+                    Some(s) => ctx.sc.generate_track_wave(&s, false).await,
+                    None => Err("no seed".to_string()),
+                }
             };
-            let res = ctx.sc.generate_my_wave(&w_mode, &w_mood).await;
             ctx.wave_extending.store(false, Ordering::SeqCst);
-            let Ok((new_tracks, _)) = res else {
+            let Ok(new_tracks) = fetched else {
                 return;
             };
             if new_tracks.is_empty() {
@@ -572,7 +596,9 @@ impl AppContext {
             let mut should_resume_load = false;
             {
                 let mut st = ctx.state.lock().unwrap();
-                if st.queue_context_title != "🌊 Моя волна" {
+                let still_wave = st.queue_context_title == "🌊 Моя волна"
+                    || st.queue_context_title.starts_with("🌊 Волна: ");
+                if !still_wave {
                     return;
                 }
                 let existing_ids: HashSet<String> =
@@ -667,7 +693,10 @@ impl AppContext {
                         if let Some(cur) = st.queue.get(next_i as usize) {
                             self.session_played.lock().unwrap().insert(cur.canonical_key());
                         }
-                    } else if st.repeat == "all" && st.queue_context_title != "🌊 Моя волна" {
+                    } else if st.repeat == "all"
+                        && st.queue_context_title != "🌊 Моя волна"
+                        && !st.queue_context_title.starts_with("🌊 Волна: ")
+                    {
                         if st.shuffle {
                             st.queue = SmartShuffleManager::fisher_yates(&st.queue);
                         }
@@ -680,7 +709,9 @@ impl AppContext {
                     } else {
                         st.is_playing = false;
                         stopped = true;
-                        cycle_done = st.shuffle && st.queue_context_title != "🌊 Моя волна";
+                        cycle_done = st.shuffle
+                            && st.queue_context_title != "🌊 Моя волна"
+                            && !st.queue_context_title.starts_with("🌊 Волна: ");
                     }
                 }
                 self.broadcast_state(if cycle_done {
@@ -852,6 +883,35 @@ impl AppContext {
                     if let Ok(track) = serde_json::from_value::<Track>(tv.clone()) {
                         let play_now = msg.get("playNow").and_then(|v| v.as_bool()).unwrap_or(false);
                         self.enqueue_tracks(vec![track], play_now);
+                    }
+                }
+            }
+            "playNext" => {
+                if let Some(tv) = msg.get("track") {
+                    if let Ok(track) = serde_json::from_value::<Track>(tv.clone()) {
+                        let mut should_load = false;
+                        {
+                            let mut st = self.state.lock().unwrap();
+                            if st.queue.is_empty() || st.current_index < 0 {
+                                st.queue.push(track);
+                                st.current_index = 0;
+                                st.position = 0.0;
+                                st.duration = 0.0;
+                                st.is_playing = true;
+                                st.play_nonce += 1;
+                                *self.marked_current_played.lock().unwrap() = false;
+                                should_load = true;
+                            } else {
+                                let insert_at = ((st.current_index as usize) + 1).min(st.queue.len());
+                                st.queue.insert(insert_at, track);
+                            }
+                        }
+                        self.persist_last_session();
+                        self.broadcast_state(None);
+                        if should_load {
+                            self.broadcast_command("load_current", json!({ "autoplay": true }));
+                        }
+                        self.prefetch_upcoming();
                     }
                 }
             }
@@ -1382,6 +1442,7 @@ async fn api_sc_my_wave(State(ctx): State<Arc<AppContext>>) -> Response {
     match ctx.sc.generate_my_wave(&w_mode, &w_mood).await {
         Ok((tracks, seed_artists)) => {
             let cnt = tracks.len();
+            *ctx.wave_seed_track.lock().unwrap() = None;
             ctx.replace_queue_and_play(
                 tracks.clone(),
                 0,
@@ -1405,6 +1466,31 @@ async fn api_sc_my_wave(State(ctx): State<Arc<AppContext>>) -> Response {
             };
             (code, Json(json!({ "ok": false, "error": e }))).into_response()
         }
+    }
+}
+
+async fn api_sc_track_wave(
+    State(ctx): State<Arc<AppContext>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Ok(track) = serde_json::from_value::<Track>(body.get("track").cloned().unwrap_or(Value::Null)) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "Не передан трек" }))).into_response();
+    };
+    match ctx.sc.generate_track_wave(&track, true).await {
+        Ok(tracks) => {
+            let cnt = tracks.len();
+            *ctx.wave_seed_track.lock().unwrap() = Some(track.clone());
+            let title = format!("🌊 Волна: {}", track.title);
+            ctx.replace_queue_and_play(tracks.clone(), 0, title, Some(true), "all_no_repeat");
+            Json(json!({
+                "ok": true,
+                "queued": cnt,
+                "seedTitle": track.title,
+                "tracks": tracks,
+            }))
+            .into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
     }
 }
 
@@ -2768,6 +2854,7 @@ pub fn build_router(ctx: Arc<AppContext>) -> Router {
         .route("/api/sc/stream-feed", get(api_sc_stream_feed))
         .route("/api/sc/recs", get(api_sc_recs))
         .route("/api/sc/my-wave", post(api_sc_my_wave))
+        .route("/api/sc/track-wave", post(api_sc_track_wave))
         .route("/api/sc/like", post(api_sc_like))
         .route("/api/sc/oauth/status", get(api_sc_oauth_status))
         .route("/api/sc/oauth/config", post(api_sc_oauth_config))
