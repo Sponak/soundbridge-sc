@@ -21,6 +21,8 @@ pub struct Track {
     pub permalink_url: String,
     #[serde(default)]
     pub genre: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tag_list: String,
     #[serde(default)]
     pub playback_count: u64,
     #[serde(default)]
@@ -108,6 +110,23 @@ pub struct CustomEqPreset {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AudioVibeProfile {
+    pub sub: f32,
+    pub low: f32,
+    pub mid: f32,
+    pub high: f32,
+    pub energy: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentHistoryEntry {
+    pub track: Track,
+    pub played_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SavedSettings {
     #[serde(default = "default_volume")]
     pub volume: u8,
@@ -117,6 +136,8 @@ pub struct SavedSettings {
     pub shuffle: bool,
     #[serde(default = "default_shuffle_mode")]
     pub shuffle_mode: String,
+    #[serde(default)]
+    pub vibe_shuffle: bool,
     #[serde(default = "default_repeat")]
     pub repeat: String,
     #[serde(default)]
@@ -189,6 +210,7 @@ impl Default for SavedSettings {
             muted: false,
             shuffle: true,
             shuffle_mode: "all_no_repeat".to_string(),
+            vibe_shuffle: false,
             repeat: "off".to_string(),
             sink_id: String::new(),
             widget_enabled: false,
@@ -277,6 +299,7 @@ pub struct PlayerState {
     pub muted: bool,
     pub shuffle: bool,
     pub shuffle_mode: String,
+    pub vibe_shuffle: bool,
     pub repeat: String,
     pub sink_id: String,
     pub widget_enabled: bool,

@@ -145,6 +145,7 @@ impl OfflineManager {
                 artwork: art,
                 permalink_url: e.permalink_url.clone(),
                 genre: e.genre.clone(),
+                tag_list: String::new(),
                 playback_count: e.playback_count,
                 likes_count: e.likes_count,
                 liked: false,

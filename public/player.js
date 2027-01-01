@@ -306,10 +306,13 @@
     return { label: 'Адаптивный профиль', bands: [3, 2, 1, -1, 0, 1, 2, 2, 2, 2] };
   }
 
+  let vibeReportedTrackKey = '';
+
   function resetAiForTrack(track) {
     aiTrackUid = track ? track.uid : null;
     aiSamples = { count: 0, sub: 0, low: 0, mid: 0, high: 0 };
     aiLastApplyTs = 0;
+    vibeReportedTrackKey = '';
 
     if (!track) {
       aiBaseLabel = 'Ожидание трека...';
@@ -377,6 +380,26 @@
       aiSamples.high += (high - aiSamples.high) * alpha;
     }
     aiSamples.count++;
+
+    // Layer 2 Vibe Flow: report real FFT audio fingerprint once per track (~28 frames)
+    if (aiSamples.count >= 28 && state?.currentIndex >= 0) {
+      const curT = state.queue?.[state.currentIndex];
+      const curK = trackKey(curT);
+      if (curK && vibeReportedTrackKey !== curK) {
+        vibeReportedTrackKey = curK;
+        const tot = aiSamples.sub + aiSamples.low + aiSamples.mid + aiSamples.high + 0.001;
+        const energy = Math.max(0, Math.min(1, tot / 2.2));
+        sendWs({
+          type: 'pc_vibe',
+          key: curK,
+          sub: +(aiSamples.sub / tot).toFixed(3),
+          low: +(aiSamples.low / tot).toFixed(3),
+          mid: +(aiSamples.mid / tot).toFixed(3),
+          high: +(aiSamples.high / tot).toFixed(3),
+          energy: +energy.toFixed(3),
+        });
+      }
+    }
 
     if (!eqState.enabled || eqState.preset !== 'auto') return;
 
@@ -627,11 +650,13 @@
   setInterval(() => {
     if (!document.hidden || audioEl.paused || !analyser || !freqData) return;
     const needAi = eqState.enabled && eqState.preset === 'auto';
+    const curK = state?.currentIndex >= 0 ? trackKey(state.queue?.[state.currentIndex]) : '';
+    const needVibe = Boolean(state?.vibeShuffle) && Boolean(curK) && vibeReportedTrackKey !== curK;
     const needNorm = Boolean(state?.normalizeVolume);
     const needWidget = Boolean(state?.widgetEnabled);
-    if (!needAi && !needNorm && !needWidget) return;
+    if (!needAi && !needVibe && !needNorm && !needWidget) return;
     analyser.getByteFrequencyData(freqData);
-    if (needAi) updateAutoAiFromSpectrum();
+    if (needAi || needVibe) updateAutoAiFromSpectrum();
     if (needNorm) updateVolumeNormalization();
     if (needWidget) emitWidgetVizBars(performance.now());
   }, 150);
@@ -668,6 +693,10 @@
           playedSet.clear();
           updateLikesStatsUi();
           refreshActiveTrackMarks();
+        }
+        if (msg.event?.kind === 'recent_history_cleared') {
+          recentHistoryTracks = [];
+          renderRecentHistory();
         }
         if (msg.event?.kind === 'queue_cycle_complete') {
           toast('Все треки в круге прослушаны! Нажми «Перемешать новые» для нового круга.', 'ok');
@@ -1267,9 +1296,19 @@
 
     $('playPauseBtn').textContent = state.isPlaying ? '⏸' : '▶';
     $('shuffleBtn').classList.toggle('active', Boolean(state.shuffle));
+    $('shuffleBtn').classList.toggle('vibe-active', Boolean(state.shuffle && state.vibeShuffle));
     $('shuffleBtn').title = state.shuffle
-      ? 'Умная перемешка без повторов: ВКЛ'
+      ? (state.vibeShuffle
+        ? '✨ Вайб-перемешка: ВКЛ (продолжает настроение текущей песни)'
+        : 'Умная перемешка без повторов: ВКЛ')
       : 'Перемешка: ВЫКЛ';
+    if ($('view-history')?.classList.contains('active')) {
+      const curKeyNow = trackKey(cur);
+      if (curKeyNow && curKeyNow !== lastHistorySeenTrackKey) {
+        lastHistorySeenTrackKey = curKeyNow;
+        loadRecentHistory();
+      }
+    }
     $('repeatBtn').classList.toggle('active', state.repeat !== 'off');
     $('repeatBtn').textContent = state.repeat === 'one' ? '🔂' : '🔁';
     $('muteBtn').textContent = state.muted || state.volume === 0 ? '🔇' : state.volume < 45 ? '🔉' : '🔊';
@@ -1807,6 +1846,8 @@
       loadLocalFiles();
     } else if (name === 'feed' && state?.scUser && !feedTracks.length) {
       loadFeed();
+    } else if (name === 'history') {
+      loadRecentHistory();
     }
   }
 
@@ -1970,6 +2011,7 @@
     if ($('settingsCrossfadeVal')) $('settingsCrossfadeVal').textContent = xf > 0 ? `${xf} сек` : 'Выкл';
 
     if ($('settingsNormalizeCheck')) $('settingsNormalizeCheck').checked = Boolean(state.normalizeVolume);
+    if ($('settingsVibeShuffleCheck')) $('settingsVibeShuffleCheck').checked = Boolean(state.vibeShuffle);
     const waveMode = state.waveMode || 'discovery';
     const waveMood = state.waveMood || 'all';
     if ($('settingsWaveMode')) $('settingsWaveMode').value = waveMode;
@@ -2022,6 +2064,13 @@
   $('settingsNormalizeCheck')?.addEventListener('change', () => {
     const v = $('settingsNormalizeCheck').checked;
     savePreferences({ normalizeVolume: v }, v ? 'Нормализация громкости включена' : 'Нормализация громкости выключена');
+  });
+  $('settingsVibeShuffleCheck')?.addEventListener('change', () => {
+    const v = $('settingsVibeShuffleCheck').checked;
+    savePreferences(
+      { vibeShuffle: v },
+      v ? '✨ Вайб-перемешка включена — очередь продолжит настроение трека!' : 'Вайб-перемешка выключена (обычная умная перемешка)'
+    );
   });
   const WAVE_MOOD_SHORT_LABELS = {
     all: '',
@@ -3375,6 +3424,70 @@
   $('feedRefreshBtn').addEventListener('click', loadFeed);
   $('feedShuffleBtn').addEventListener('click', () => playCollectionSmart(feedTracks, 'Лента подписок'));
   $('feedDownloadAllBtn')?.addEventListener('click', () => downloadTrackCollection(feedTracks, 'Лента подписок'));
+
+  // ---------- Listening History (capped to save RAM) ----------
+  let recentHistoryTracks = [];
+  let recentHistoryMax = 80;
+  let lastHistorySeenTrackKey = '';
+
+  function renderRecentHistory() {
+    const el = $('historyList');
+    const sub = $('historySub');
+    if (sub) {
+      sub.textContent = recentHistoryTracks.length
+        ? `Показано ${recentHistoryTracks.length} из ${recentHistoryMax} макс. — ограничено для экономии ОЗУ`
+        : `Недавно игравшие треки (лимит до ${recentHistoryMax} треков для экономии ОЗУ)`;
+    }
+    if (!el) return;
+    if (!recentHistoryTracks.length) {
+      el.innerHTML = '<div class="empty-state">История пока пуста — включи любой трек, и он появится здесь.</div>';
+      return;
+    }
+    renderTrackRows(el, recentHistoryTracks, 'history');
+  }
+
+  async function loadRecentHistory() {
+    try {
+      const res = await fetch('/api/history/recent');
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось загрузить историю');
+      recentHistoryMax = Number(data.maxItems) || 80;
+      const entries = Array.isArray(data.entries) ? data.entries : [];
+      recentHistoryTracks = entries.map(e => e.track).filter(Boolean);
+      renderRecentHistory();
+    } catch (err) {
+      if ($('historyList')) {
+        $('historyList').innerHTML = `<div class="empty-state">${escHtml(err.message)}</div>`;
+      }
+    }
+  }
+
+  wireTrackListClicks($('historyList'), () => recentHistoryTracks, 'История прослушивания');
+  $('historyShuffleBtn')?.addEventListener('click', () => {
+    if (!recentHistoryTracks.length) return toast('История пока пуста', 'err');
+    playCollectionSmart(recentHistoryTracks, 'История прослушивания');
+  });
+  $('historyPlayAllBtn')?.addEventListener('click', async () => {
+    if (!recentHistoryTracks.length) return toast('История пока пуста', 'err');
+    await fetch('/api/shuffle/play-collection', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tracks: recentHistoryTracks,
+        startIndex: 0,
+        title: 'История прослушивания',
+        smartShuffle: false,
+        forceOrder: true,
+      }),
+    });
+  });
+  $('historyClearBtn')?.addEventListener('click', async () => {
+    if (!recentHistoryTracks.length) return;
+    await fetch('/api/history/clear', { method: 'POST' });
+    recentHistoryTracks = [];
+    renderRecentHistory();
+    toast('🕒 История прослушивания очищена', 'ok');
+  });
 
   // ---------- Search & SoundCloud URL ----------
   async function runSearch(raw) {

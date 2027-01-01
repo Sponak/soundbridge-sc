@@ -107,6 +107,29 @@ body.desktop-app .app-frame {
 }
 .sc-nav-btn:hover { color: #fff; }
 .sc-nav-btn.active { color: #fff; border-bottom-color: var(--sc); background: rgba(var(--sc-rgb), 0.08); }
+.sc-nav-history {
+  flex-shrink: 0;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 11px;
+}
+
+.pb-btn.vibe-active {
+  position: relative;
+  color: var(--sc-light);
+  text-shadow: 0 0 10px rgba(var(--sc-rgb), 0.55);
+}
+.pb-btn.vibe-active::after {
+  content: '✨';
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  font-size: 9px;
+  line-height: 1;
+  pointer-events: none;
+}
 
 .sc-search-wrap {
   flex: 1; max-width: 440px; min-width: 180px;

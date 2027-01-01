@@ -154,6 +154,7 @@ pub struct SoundCloudClient {
     stream_cache: Mutex<HashMap<String, CachedStream>>,
     proxy_cache: Mutex<ProxyWarmCache>,
     prefetching_ids: Mutex<HashSet<String>>,
+    related_ids_cache: Mutex<(HashMap<String, Vec<String>>, VecDeque<String>)>,
 }
 
 fn now_ms() -> u64 {
@@ -217,6 +218,13 @@ pub fn normalize_track(t: &Value, extra_liked: bool, reposted_by: Option<String>
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
+        tag_list: t
+            .get("tag_list")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .chars()
+            .take(200)
+            .collect(),
         playback_count: t
             .get("playback_count")
             .and_then(|v| v.as_u64())
@@ -280,7 +288,59 @@ impl SoundCloudClient {
             stream_cache: Mutex::new(HashMap::new()),
             proxy_cache: Mutex::new(ProxyWarmCache::new()),
             prefetching_ids: Mutex::new(HashSet::new()),
+            related_ids_cache: Mutex::new((HashMap::new(), VecDeque::new())),
         }
+    }
+
+    pub async fn get_related_ids(&self, sc_id: &str) -> HashSet<String> {
+        if sc_id.is_empty() {
+            return HashSet::new();
+        }
+        {
+            let guard = self.related_ids_cache.lock().unwrap();
+            if let Some(list) = guard.0.get(sc_id) {
+                return list.iter().cloned().collect();
+            }
+        }
+        let Ok(rel) = self
+            .api_get(
+                &format!("/tracks/{}/related", urlencoding::encode(sc_id)),
+                &[("limit", "25".to_string())],
+            )
+            .await
+        else {
+            return HashSet::new();
+        };
+        let mut ids: Vec<String> = Vec::new();
+        if let Some(arr) = rel.get("collection").and_then(|c| c.as_array()) {
+            for item in arr {
+                if let Some(idv) = item.get("id") {
+                    let s = if let Some(n) = idv.as_u64() {
+                        n.to_string()
+                    } else if let Some(st) = idv.as_str() {
+                        st.to_string()
+                    } else {
+                        continue;
+                    };
+                    if s != sc_id {
+                        ids.push(s);
+                    }
+                }
+            }
+        }
+        {
+            let mut guard = self.related_ids_cache.lock().unwrap();
+            if !guard.0.contains_key(sc_id) {
+                if guard.0.len() >= 40 {
+                    if let Some(old) = guard.1.pop_front() {
+                        guard.0.remove(&old);
+                    }
+                }
+                guard.1.push_back(sc_id.to_string());
+                guard.0.insert(sc_id.to_string(), ids.clone());
+            }
+        }
+        ids.into_iter().collect()
     }
 
     pub fn get_cached_proxy(&self, url: &str) -> Option<CachedProxyItem> {

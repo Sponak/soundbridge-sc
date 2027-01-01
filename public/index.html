@@ -34,6 +34,8 @@
         <button id="scSearchBtn" title="Найти или открыть ссылку">🔍</button>
       </div>
 
+      <button class="sc-nav-btn sc-nav-history" id="historyNavBtn" data-view="history" title="История недавно прослушанных треков (до 80)">🕒 История</button>
+
       <div class="sc-nav-right">
         <button class="nav-pill update-ready hidden" id="appUpdateBtn" title="Вышло обновление SoundBridge — нажми, чтобы применить">
           🔄 Обновить
@@ -305,6 +307,24 @@
           <div id="plTracksList" class="sc-track-list"></div>
         </section>
 
+        <!-- VIEW 6: LISTENING HISTORY (capped to save RAM) -->
+        <section class="view-section" id="view-history">
+          <div class="section-head">
+            <div>
+              <h3>🕒 История прослушивания</h3>
+              <div class="sub" id="historySub">Недавно игравшие треки (лимит до 80 треков для экономии ОЗУ)</div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="btn btn-sc btn-sm" id="historyShuffleBtn">🔀 Перемешать историю</button>
+              <button class="btn btn-sm" id="historyPlayAllBtn">▶ Играть по порядку</button>
+              <button class="btn btn-sm btn-danger" id="historyClearBtn" title="Очистить список истории прослушивания">🧹 Очистить</button>
+            </div>
+          </div>
+          <div id="historyList" class="sc-track-list">
+            <div class="empty-state">История пока пуста — включи любой трек, и он появится здесь.</div>
+          </div>
+        </section>
+
       </div>
     </main>
 
@@ -438,6 +458,10 @@
         <label class="settings-toggle-row" style="cursor:pointer;margin-top:8px;">
           <span>Нормализация громкости (ровный звук)</span>
           <input type="checkbox" id="settingsNormalizeCheck" style="width:17px;height:17px;accent-color:var(--sc);cursor:pointer;" />
+        </label>
+        <label class="settings-toggle-row" style="cursor:pointer;margin-top:6px;" title="Умная перемешка подбирает следующие треки, продолжающие настроение и звучание текущей песни">
+          <span>✨ Вайб-перемешка (продолжать вайб трека)</span>
+          <input type="checkbox" id="settingsVibeShuffleCheck" style="width:17px;height:17px;accent-color:var(--sc);cursor:pointer;" />
         </label>
         <div class="settings-toggle-row" style="margin-top:6px;">
           <span>🎚 Эквалайзер, кривая и Авто ИИ</span>

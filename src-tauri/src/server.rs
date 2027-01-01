@@ -1,7 +1,7 @@
 use crate::bluetooth::BluetoothManager;
-use crate::models::{CustomEqPreset, EqState, LastSession, PlayerState, SavedSettings, Track, UpdateInfo, WidgetPos};
+use crate::models::{AudioVibeProfile, CustomEqPreset, EqState, LastSession, PlayerState, SavedSettings, Track, UpdateInfo, WidgetPos};
 use crate::offline::OfflineManager;
-use crate::shuffle::SmartShuffleManager;
+use crate::shuffle::{SmartShuffleManager, MAX_RECENT_HISTORY};
 use crate::soundcloud::{SoundCloudClient, UA};
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -163,6 +163,7 @@ impl AppContext {
             muted: saved.muted,
             shuffle: saved.shuffle,
             shuffle_mode: saved.shuffle_mode.clone(),
+            vibe_shuffle: saved.vibe_shuffle,
             repeat: if ["off", "one", "all"].contains(&saved.repeat.as_str()) {
                 saved.repeat.clone()
             } else {
@@ -238,6 +239,7 @@ impl AppContext {
         sv.muted = st.muted;
         sv.shuffle = st.shuffle;
         sv.shuffle_mode = st.shuffle_mode.clone();
+        sv.vibe_shuffle = st.vibe_shuffle;
         sv.repeat = st.repeat.clone();
         sv.sink_id = st.sink_id.clone();
         sv.widget_enabled = st.widget_enabled;
@@ -386,6 +388,99 @@ impl AppContext {
         self.broadcast_json(&msg);
     }
 
+    fn record_current_to_recent(&self) {
+        let cur = {
+            let st = self.state.lock().unwrap();
+            if st.current_index >= 0 {
+                st.queue.get(st.current_index as usize).cloned()
+            } else {
+                None
+            }
+        };
+        if let Some(track) = cur {
+            self.shuffle.record_recent_play(&track);
+        }
+    }
+
+    pub fn boost_vibe_with_related_bg(self: &Arc<Self>) {
+        let (sc_id, anchor_uid, play_nonce) = {
+            let st = self.state.lock().unwrap();
+            if !st.shuffle || !st.vibe_shuffle || st.current_index < 0 {
+                return;
+            }
+            if st.queue_context_title == "🌊 Моя волна"
+                || st.queue_context_title.starts_with("🌊 Волна: ")
+            {
+                return;
+            }
+            let cur_i = st.current_index as usize;
+            if cur_i + 2 >= st.queue.len() {
+                return;
+            }
+            let Some(cur) = st.queue.get(cur_i) else {
+                return;
+            };
+            if cur.source != "soundcloud" {
+                return;
+            }
+            let Some(ref sid) = cur.sc_id else {
+                return;
+            };
+            (sid.clone(), cur.uid.clone(), st.play_nonce)
+        };
+
+        let ctx = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let rel_ids = ctx.sc.get_related_ids(&sc_id).await;
+            if rel_ids.is_empty() {
+                return;
+            }
+            let changed = {
+                let mut st = ctx.state.lock().unwrap();
+                if !st.shuffle || !st.vibe_shuffle || st.play_nonce != play_nonce || st.current_index < 0 {
+                    return;
+                }
+                let cur_i = st.current_index as usize;
+                let Some(cur) = st.queue.get(cur_i).cloned() else {
+                    return;
+                };
+                if cur.uid != anchor_uid || cur_i + 2 >= st.queue.len() {
+                    return;
+                }
+                let recent_artists: Vec<String> = st.queue[..=cur_i]
+                    .iter()
+                    .rev()
+                    .take(4)
+                    .map(|t| t.artist.clone())
+                    .collect();
+                let upcoming = st.queue[(cur_i + 1)..].to_vec();
+                let has_overlap = upcoming
+                    .iter()
+                    .any(|t| t.sc_id.as_ref().map(|id| rel_ids.contains(id)).unwrap_or(false));
+                if !has_overlap {
+                    false
+                } else {
+                    let reordered = ctx.shuffle.build_vibe_chain(
+                        &cur,
+                        &upcoming,
+                        &recent_artists,
+                        Some(&rel_ids),
+                        None,
+                    );
+                    let mut new_q = st.queue[..=cur_i].to_vec();
+                    new_q.extend(reordered);
+                    st.queue = new_q;
+                    true
+                }
+            };
+            if changed {
+                ctx.persist_last_session();
+                ctx.broadcast_state(None);
+                ctx.prefetch_upcoming();
+            }
+        });
+    }
+
     fn apply_shuffle_to_current_queue(&self, enable: bool) {
         let mut st = self.state.lock().unwrap();
         let mut orig = self.original_queue_order.lock().unwrap();
@@ -404,7 +499,17 @@ impl AppContext {
             }
             let prefix = st.queue[..=cur_idx].to_vec();
             let mut upcoming = st.queue[(cur_idx + 1)..].to_vec();
-            upcoming = SmartShuffleManager::fisher_yates(&upcoming);
+            if st.vibe_shuffle {
+                let recent_artists: Vec<String> = prefix
+                    .iter()
+                    .rev()
+                    .take(4)
+                    .map(|t| t.artist.clone())
+                    .collect();
+                upcoming = self.shuffle.build_vibe_chain(&cur, &upcoming, &recent_artists, None, None);
+            } else {
+                upcoming = SmartShuffleManager::fisher_yates(&upcoming);
+            }
             let mut new_q = prefix;
             new_q.extend(upcoming);
             st.queue = new_q;
@@ -497,8 +602,12 @@ impl AppContext {
                     .filter(|(i, _)| *i != safe_idx)
                     .map(|(_, t)| t.clone())
                     .collect();
-                let mut new_q = vec![picked];
-                new_q.extend(SmartShuffleManager::fisher_yates(&rest));
+                let mut new_q = vec![picked.clone()];
+                if st.vibe_shuffle {
+                    new_q.extend(self.shuffle.build_vibe_chain(&picked, &rest, &[], None, None));
+                } else {
+                    new_q.extend(SmartShuffleManager::fisher_yates(&rest));
+                }
                 st.queue = new_q;
                 st.current_index = 0;
             } else {
@@ -515,11 +624,13 @@ impl AppContext {
             st.is_playing = true;
             st.play_nonce += 1;
         }
+        self.record_current_to_recent();
         self.persist_settings();
         self.persist_last_session();
         self.broadcast_state(None);
         self.broadcast_command("load_current", json!({ "autoplay": true }));
         self.prefetch_upcoming();
+        self.boost_vibe_with_related_bg();
     }
 
     pub fn enqueue_tracks(&self, tracks: Vec<Track>, play_now: bool) {
@@ -542,6 +653,9 @@ impl AppContext {
             }
         }
         self.persist_last_session();
+        if should_load {
+            self.record_current_to_recent();
+        }
         self.broadcast_state(None);
         if should_load {
             self.broadcast_command("load_current", json!({ "autoplay": true }));
@@ -683,6 +797,7 @@ impl AppContext {
                 self.handle_control(&json!({ "action": if is_playing { "pause" } else { "play" } }));
             }
             "next" => {
+                let from_ended = msg.get("fromEnded").and_then(|v| v.as_bool()).unwrap_or(false);
                 let mut stopped = false;
                 let mut cycle_done = false;
                 {
@@ -690,6 +805,12 @@ impl AppContext {
                     if st.queue.is_empty() {
                         return;
                     }
+                    let prev_pos = st.position;
+                    let skipped_track = if !from_ended && prev_pos >= 0.5 && prev_pos <= 7.0 && st.current_index >= 0 {
+                        st.queue.get(st.current_index as usize).cloned()
+                    } else {
+                        None
+                    };
                     let next_i = st.current_index + 1;
                     if (next_i as usize) < st.queue.len() {
                         st.current_index = next_i;
@@ -698,15 +819,47 @@ impl AppContext {
                         st.is_playing = true;
                         st.play_nonce += 1;
                         *self.marked_current_played.lock().unwrap() = false;
-                        if let Some(cur) = st.queue.get(next_i as usize) {
+                        if let Some(cur) = st.queue.get(next_i as usize).cloned() {
                             self.session_played.lock().unwrap().insert(cur.canonical_key());
+                            // Quick-skip adaptation in Vibe Shuffle: steer upcoming queue away from skipped vibe
+                            if st.shuffle
+                                && st.vibe_shuffle
+                                && skipped_track.is_some()
+                                && st.queue_context_title != "🌊 Моя волна"
+                                && !st.queue_context_title.starts_with("🌊 Волна: ")
+                                && (next_i as usize) + 2 < st.queue.len()
+                            {
+                                let ni = next_i as usize;
+                                let recent_artists: Vec<String> = st.queue[..=ni]
+                                    .iter()
+                                    .rev()
+                                    .take(4)
+                                    .map(|t| t.artist.clone())
+                                    .collect();
+                                let upcoming = st.queue[(ni + 1)..].to_vec();
+                                let reordered = self.shuffle.build_vibe_chain(
+                                    &cur,
+                                    &upcoming,
+                                    &recent_artists,
+                                    None,
+                                    skipped_track.as_ref(),
+                                );
+                                let mut new_q = st.queue[..=ni].to_vec();
+                                new_q.extend(reordered);
+                                st.queue = new_q;
+                            }
                         }
                     } else if st.repeat == "all"
                         && st.queue_context_title != "🌊 Моя волна"
                         && !st.queue_context_title.starts_with("🌊 Волна: ")
                     {
                         if st.shuffle {
-                            st.queue = SmartShuffleManager::fisher_yates(&st.queue);
+                            if st.vibe_shuffle {
+                                let last_t = st.queue.last().cloned();
+                                st.queue = self.shuffle.vibe_shuffle_collection(&st.queue, last_t.as_ref(), None);
+                            } else {
+                                st.queue = SmartShuffleManager::fisher_yates(&st.queue);
+                            }
                         }
                         st.current_index = 0;
                         st.position = 0.0;
@@ -722,6 +875,9 @@ impl AppContext {
                             && !st.queue_context_title.starts_with("🌊 Волна: ");
                     }
                 }
+                if !stopped {
+                    self.record_current_to_recent();
+                }
                 self.broadcast_state(if cycle_done {
                     Some(json!({ "kind": "queue_cycle_complete" }))
                 } else {
@@ -733,6 +889,7 @@ impl AppContext {
                     self.persist_last_session();
                     self.broadcast_command("load_current", json!({ "autoplay": true }));
                     self.prefetch_upcoming();
+                    self.boost_vibe_with_related_bg();
                 }
                 // Infinite My Wave: automatically prefetch & append fresh tracks when <= 5 left
                 self.maybe_extend_my_wave(stopped);
@@ -763,6 +920,7 @@ impl AppContext {
                 if seek_zero {
                     self.broadcast_command("seek", json!({ "position": 0.0 }));
                 } else {
+                    self.record_current_to_recent();
                     self.persist_last_session();
                     self.broadcast_state(None);
                     self.broadcast_command("load_current", json!({ "autoplay": true }));
@@ -810,6 +968,10 @@ impl AppContext {
                 self.apply_shuffle_to_current_queue(new_val);
                 self.persist_settings();
                 self.broadcast_state(None);
+                if new_val {
+                    self.prefetch_upcoming();
+                    self.boost_vibe_with_related_bg();
+                }
             }
             "repeat" => {
                 {
@@ -872,16 +1034,44 @@ impl AppContext {
                             st.is_playing = true;
                             st.play_nonce += 1;
                             *self.marked_current_played.lock().unwrap() = false;
+                            // In Vibe Shuffle mode, dynamically re-align upcoming tail to the newly picked track!
+                            if st.shuffle
+                                && st.vibe_shuffle
+                                && st.queue_context_title != "🌊 Моя волна"
+                                && !st.queue_context_title.starts_with("🌊 Волна: ")
+                                && i + 2 < st.queue.len()
+                            {
+                                let cur = st.queue[i].clone();
+                                let recent_artists: Vec<String> = st.queue[..=i]
+                                    .iter()
+                                    .rev()
+                                    .take(4)
+                                    .map(|t| t.artist.clone())
+                                    .collect();
+                                let upcoming = st.queue[(i + 1)..].to_vec();
+                                let reordered = self.shuffle.build_vibe_chain(
+                                    &cur,
+                                    &upcoming,
+                                    &recent_artists,
+                                    None,
+                                    None,
+                                );
+                                let mut new_q = st.queue[..=i].to_vec();
+                                new_q.extend(reordered);
+                                st.queue = new_q;
+                            }
                             true
                         } else {
                             false
                         }
                     };
                     if valid {
+                        self.record_current_to_recent();
                         self.persist_last_session();
                         self.broadcast_state(None);
                         self.broadcast_command("load_current", json!({ "autoplay": true }));
                         self.prefetch_upcoming();
+                        self.boost_vibe_with_related_bg();
                         self.maybe_extend_my_wave(false);
                     }
                 }
@@ -915,6 +1105,9 @@ impl AppContext {
                             }
                         }
                         self.persist_last_session();
+                        if should_load {
+                            self.record_current_to_recent();
+                        }
                         self.broadcast_state(None);
                         if should_load {
                             self.broadcast_command("load_current", json!({ "autoplay": true }));
@@ -1006,7 +1199,7 @@ impl AppContext {
         if let Some(t) = cur_track {
             let _ = self.shuffle.mark_played(&t);
         }
-        self.handle_control(&json!({ "action": "next" }));
+        self.handle_control(&json!({ "action": "next", "fromEnded": true }));
     }
 
     pub fn get_uploaded_library(&self) -> Vec<Track> {
@@ -1055,6 +1248,7 @@ impl AppContext {
                     artwork: None,
                     permalink_url: String::new(),
                     genre: String::new(),
+                    tag_list: String::new(),
                     playback_count: 0,
                     likes_count: 0,
                     liked: false,
@@ -1275,6 +1469,19 @@ async fn handle_ws_socket(socket: WebSocket, ctx: Arc<AppContext>) {
                     if let Some(bars) = val.get("bars") {
                         ctx.broadcast_json(&json!({ "type": "viz", "bars": bars }));
                     }
+                }
+            }
+            "pc_vibe" => {
+                if let Some(key) = val.get("key").and_then(|v| v.as_str()) {
+                    let sub = val.get("sub").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                    let low = val.get("low").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                    let mid = val.get("mid").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                    let high = val.get("high").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                    let energy = val.get("energy").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                    ctx.shuffle.record_audio_vibe(
+                        key,
+                        AudioVibeProfile { sub, low, mid, high, energy },
+                    );
                 }
             }
             "pc_ended" => {
@@ -1879,15 +2086,41 @@ async fn api_shuffle_play_likes(State(ctx): State<Arc<AppContext>>, Json(body): 
     if likes.is_empty() {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "В твоих любимых пока нет треков" }))).into_response();
     }
+    let (vibe_on, cur_seed) = {
+        let st = ctx.state.lock().unwrap();
+        let seed = if st.current_index >= 0 {
+            st.queue.get(st.current_index as usize).cloned()
+        } else {
+            None
+        };
+        (st.vibe_shuffle, seed)
+    };
     if include_played {
-        let shuffled = SmartShuffleManager::fisher_yates(&likes);
+        let shuffled = if vibe_on {
+            ctx.shuffle.vibe_shuffle_collection(&likes, cur_seed.as_ref(), None)
+        } else {
+            SmartShuffleManager::fisher_yates(&likes)
+        };
         let q = shuffled.len();
-        ctx.replace_queue_and_play(shuffled, 0, "Все любимые (Умная перемешка)".to_string(), Some(true), "all_no_repeat");
+        let ctx_label = if vibe_on {
+            "Все любимые (✨ Вайб-перемешка)"
+        } else {
+            "Все любимые (Умная перемешка)"
+        };
+        ctx.replace_queue_and_play(shuffled, 0, ctx_label.to_string(), Some(true), "all_no_repeat");
         return Json(json!({ "ok": true, "mode": "all", "queued": q, "total": likes.len(), "cycleReset": false })).into_response();
     }
-    let (tracks, total, cycle_reset) = ctx.shuffle.build_smart_shuffle_queue(&likes);
+    let (mut tracks, total, cycle_reset) = ctx.shuffle.build_smart_shuffle_queue(&likes);
+    if vibe_on {
+        tracks = ctx.shuffle.vibe_shuffle_collection(&tracks, cur_seed.as_ref(), None);
+    }
     let q = tracks.len();
-    ctx.replace_queue_and_play(tracks, 0, "Новые любимые (Умная перемешка)".to_string(), Some(true), "unplayed_only");
+    let ctx_label = if vibe_on {
+        "Новые любимые (✨ Вайб-перемешка)"
+    } else {
+        "Новые любимые (Умная перемешка)"
+    };
+    ctx.replace_queue_and_play(tracks, 0, ctx_label.to_string(), Some(true), "unplayed_only");
     Json(json!({ "ok": true, "mode": "unplayed", "queued": q, "total": total, "cycleReset": cycle_reset })).into_response()
 }
 
@@ -1906,13 +2139,29 @@ async fn api_shuffle_play_collection(State(ctx): State<Arc<AppContext>>, Json(bo
     let force_order = body.get("forceOrder").and_then(|v| v.as_bool()).unwrap_or(false);
 
     if smart_shuffle {
+        let (vibe_on, cur_seed) = {
+            let st = ctx.state.lock().unwrap();
+            let seed = if st.current_index >= 0 {
+                st.queue.get(st.current_index as usize).cloned()
+            } else {
+                None
+            };
+            (st.vibe_shuffle, seed)
+        };
         if include_played {
-            let shuffled = SmartShuffleManager::fisher_yates(&tracks);
+            let shuffled = if vibe_on {
+                ctx.shuffle.vibe_shuffle_collection(&tracks, cur_seed.as_ref(), None)
+            } else {
+                SmartShuffleManager::fisher_yates(&tracks)
+            };
             let q = shuffled.len();
             ctx.replace_queue_and_play(shuffled, 0, if title.is_empty() { "Умная перемешка всех".to_string() } else { title }, Some(true), "all_no_repeat");
             return Json(json!({ "ok": true, "queued": q, "total": tracks.len() })).into_response();
         }
-        let (built, total, cycle_reset) = ctx.shuffle.build_smart_shuffle_queue(&tracks);
+        let (mut built, total, cycle_reset) = ctx.shuffle.build_smart_shuffle_queue(&tracks);
+        if vibe_on {
+            built = ctx.shuffle.vibe_shuffle_collection(&built, cur_seed.as_ref(), None);
+        }
         let q = built.len();
         ctx.replace_queue_and_play(built, 0, if title.is_empty() { "Умная перемешка новых".to_string() } else { title }, Some(true), "unplayed_only");
         return Json(json!({ "ok": true, "queued": q, "total": total, "cycleReset": cycle_reset })).into_response();
@@ -1931,6 +2180,21 @@ async fn api_shuffle_history(State(ctx): State<Arc<AppContext>>) -> Json<Value> 
 async fn api_shuffle_reset(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
     ctx.shuffle.reset_all();
     ctx.broadcast_state(Some(json!({ "kind": "history_reset" })));
+    Json(json!({ "ok": true }))
+}
+
+async fn api_history_recent(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
+    let entries = ctx.shuffle.get_recent_history();
+    Json(json!({
+        "ok": true,
+        "maxItems": MAX_RECENT_HISTORY,
+        "entries": entries
+    }))
+}
+
+async fn api_history_clear(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
+    ctx.shuffle.clear_recent_history();
+    ctx.broadcast_state(Some(json!({ "kind": "recent_history_cleared" })));
     Json(json!({ "ok": true }))
 }
 
@@ -2056,7 +2320,7 @@ async fn api_settings_preferences(
 ) -> Response {
     let mut autostart_changed = false;
     let mut topmost_changed: Option<bool> = None;
-    let (auto_start_val, start_min_val) = {
+    let (auto_start_val, start_min_val, should_resort_vibe) = {
         let mut st = ctx.state.lock().unwrap();
         if let Some(v) = body.get("autoStart").and_then(|x| x.as_bool()) {
             st.auto_start = v;
@@ -2082,6 +2346,13 @@ async fn api_settings_preferences(
         if let Some(v) = body.get("normalizeVolume").and_then(|x| x.as_bool()) {
             st.normalize_volume = v;
         }
+        let mut vibe_toggled_on = false;
+        if let Some(v) = body.get("vibeShuffle").and_then(|x| x.as_bool()) {
+            if v && !st.vibe_shuffle {
+                vibe_toggled_on = true;
+            }
+            st.vibe_shuffle = v;
+        }
         if let Some(v) = body.get("waveMode").and_then(|x| x.as_str()) {
             if v == "discovery" || v == "mix" {
                 st.wave_mode = v.to_string();
@@ -2092,7 +2363,7 @@ async fn api_settings_preferences(
                 st.wave_mood = v.to_string();
             }
         }
-        (st.auto_start, st.start_minimized)
+        (st.auto_start, st.start_minimized, vibe_toggled_on && st.shuffle)
     };
 
     if autostart_changed {
@@ -2103,8 +2374,16 @@ async fn api_settings_preferences(
     if let Some(tm) = topmost_changed {
         let _ = ctx.tauri_tx.send(TauriAction::UpdateWidgetTopmost(tm));
     }
+    if should_resort_vibe {
+        ctx.apply_shuffle_to_current_queue(true);
+        ctx.persist_last_session();
+    }
     ctx.persist_settings();
     ctx.broadcast_state(Some(json!({ "kind": "settings_changed" })));
+    if should_resort_vibe {
+        ctx.prefetch_upcoming();
+        ctx.boost_vibe_with_related_bg();
+    }
     Json(json!({ "ok": true })).into_response()
 }
 
@@ -2700,6 +2979,7 @@ async fn api_upload(State(ctx): State<Arc<AppContext>>, mut mp: Multipart) -> Re
                     artwork: None,
                     permalink_url: String::new(),
                     genre: String::new(),
+                    tag_list: String::new(),
                     playback_count: 0,
                     likes_count: 0,
                     liked: false,
@@ -2877,6 +3157,8 @@ pub fn build_router(ctx: Arc<AppContext>) -> Router {
         .route("/api/shuffle/play-collection", post(api_shuffle_play_collection))
         .route("/api/shuffle/history", get(api_shuffle_history))
         .route("/api/shuffle/reset", post(api_shuffle_reset))
+        .route("/api/history/recent", get(api_history_recent))
+        .route("/api/history/clear", post(api_history_clear))
         .route("/api/offline/list", get(api_offline_list))
         .route("/api/offline/download", post(api_offline_download))
         .route("/api/offline/:id", delete(api_offline_delete))
