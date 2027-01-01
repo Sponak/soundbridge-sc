@@ -535,11 +535,22 @@
       vizRafId = requestAnimationFrame(drawVisualizer);
     }
   }
-  audioEl.addEventListener('play', startVisualizerLoop);
+  let audioSuspendTimer = null;
+  audioEl.addEventListener('play', () => {
+    if (audioSuspendTimer) { clearTimeout(audioSuspendTimer); audioSuspendTimer = null; }
+    if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+    startVisualizerLoop();
+  });
   audioEl.addEventListener('pause', () => {
     if (vizRafId) { cancelAnimationFrame(vizRafId); vizRafId = null; }
     ctx2d.clearRect(0, 0, canvas.width, canvas.height);
     if (state?.widgetEnabled) sendWs({ type: 'pc_viz', bars: [] });
+    if (audioSuspendTimer) clearTimeout(audioSuspendTimer);
+    audioSuspendTimer = setTimeout(() => {
+      if (audioEl.paused && audioCtx && audioCtx.state === 'running') {
+        audioCtx.suspend().catch(() => {});
+      }
+    }, 4000);
   });
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) startVisualizerLoop();
@@ -648,6 +659,11 @@
     scWidget = null;
     if (widgetProgressTimer) { clearInterval(widgetProgressTimer); widgetProgressTimer = null; }
     if (widgetWatchdogTimer) { clearTimeout(widgetWatchdogTimer); widgetWatchdogTimer = null; }
+    const oldFrame = $('scFallbackFrame');
+    if (oldFrame) {
+      try { oldFrame.src = 'about:blank'; } catch {}
+      try { oldFrame.remove(); } catch {}
+    }
     $('scWidgetWrap').classList.remove('visible');
     $('scWidgetWrap').innerHTML = '';
   }
@@ -3022,15 +3038,13 @@
     toast('Bluetooth отключён');
   });
 
-  // Boot
+  // Boot (lazy: Bluetooth PowerShell worker & QR network info load ONLY when user opens those panels!)
   (async function init() {
     try {
       const hist = await (await fetch('/api/shuffle/history')).json();
       playedSet = new Set(hist.playedKeys || []);
     } catch {}
     await loadOfflineList();
-    await loadBtDevices();
-    await loadServerInfo();
     const meRes = await (await fetch('/api/sc/me')).json().catch(() => ({}));
     if (meRes?.user) {
       if (!state) {

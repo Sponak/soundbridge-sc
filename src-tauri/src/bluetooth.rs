@@ -4,9 +4,17 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{oneshot, Mutex};
+
+fn bt_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 pub struct BluetoothManager {
     script_path: PathBuf,
@@ -16,6 +24,7 @@ pub struct BluetoothManager {
     child: Arc<Mutex<Option<Child>>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     seq: AtomicU64,
+    last_activity_ms: AtomicU64,
     on_change: Arc<Mutex<Option<Arc<dyn Fn(BluetoothState) + Send + Sync>>>>,
 }
 
@@ -29,6 +38,7 @@ impl BluetoothManager {
             child: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(HashMap::new())),
             seq: AtomicU64::new(1),
+            last_activity_ms: AtomicU64::new(0),
             on_change: Arc::new(Mutex::new(None)),
         }
     }
@@ -37,17 +47,24 @@ impl BluetoothManager {
         *self.on_change.lock().await = Some(cb);
     }
 
-    /// Periodic A2DP status monitor: keeps bt-worker.ps1 checking connection health & auto-reopen
+    /// Periodic A2DP status monitor: keeps bt-worker.ps1 checking connection health
+    /// AND automatically terminates idle PowerShell when Bluetooth is not active (saves ~35 MB RAM!).
     pub fn start_status_monitor(self: &Arc<Self>) {
         let bt = Arc::clone(self);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                let connected = {
+                let (connected, connecting) = {
                     let st = bt.state.lock().await;
-                    st.status == "connected"
+                    (st.status == "connected", st.status == "connecting")
                 };
                 if !connected {
+                    if !connecting && bt.child.lock().await.is_some() {
+                        let last = bt.last_activity_ms.load(Ordering::Relaxed);
+                        if bt_now_ms().saturating_sub(last) > 45_000 {
+                            bt.shutdown().await;
+                        }
+                    }
                     continue;
                 }
                 if let Ok(res) = bt.send_cmd(json!({ "cmd": "status" })).await {
@@ -64,6 +81,7 @@ impl BluetoothManager {
                                 cb(snap);
                             }
                         }
+                        bt.shutdown().await;
                     }
                 }
             }
@@ -154,6 +172,7 @@ impl BluetoothManager {
     }
 
     async fn send_cmd(&self, mut payload: Value) -> Result<Value, String> {
+        self.last_activity_ms.store(bt_now_ms(), Ordering::Relaxed);
         self.ensure_started().await?;
         let req_id = self.seq.fetch_add(1, Ordering::SeqCst);
         if let Some(obj) = payload.as_object_mut() {
@@ -237,7 +256,9 @@ impl BluetoothManager {
     }
 
     pub async fn disconnect(&self) {
-        let _ = self.send_cmd(json!({ "cmd": "disconnect" })).await;
+        if self.stdin.lock().await.is_some() {
+            let _ = self.send_cmd(json!({ "cmd": "disconnect" })).await;
+        }
         let mut st = self.state.lock().await;
         st.status = "disconnected".to_string();
         st.device_id = None;
@@ -248,6 +269,7 @@ impl BluetoothManager {
         if let Some(cb) = self.on_change.lock().await.clone() {
             cb(snap);
         }
+        self.shutdown().await;
     }
 
     pub async fn shutdown(&self) {

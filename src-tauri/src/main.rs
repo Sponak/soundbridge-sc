@@ -24,7 +24,7 @@ static ALLOW_WIDGET_CLOSE: AtomicBool = AtomicBool::new(false);
 // Shared across BOTH main & widget windows.
 // IMPORTANT: Never force --renderer-process-limit=1 or --max-old-space-size=96, as that starves V8 GC
 // and freezes WebView2 when hls.js + SoundCloud pages run simultaneously!
-const WEBVIEW_ARGS: &str = "--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,BackForwardCache,MediaRouter,OptimizationHints";
+const WEBVIEW_ARGS: &str = "--autoplay-policy=no-user-gesture-required --disable-background-networking --disable-component-update --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,BackForwardCache,MediaRouter,OptimizationHints";
 
 #[cfg(windows)]
 fn trim_process_memory() {
