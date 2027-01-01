@@ -121,7 +121,12 @@
     return t.uid || '';
   }
 
-  // Deterministic SoundCloud-style waveform bars per track
+  function thumbUrl(url) {
+    if (!url) return '';
+    return String(url).replace('-t500x500.', '-large.');
+  }
+
+  // Deterministic SoundCloud-style waveform bars per track (24 bars = half the DOM nodes)
   function makeWaveformHtml(seedStr, progressFrac = 0) {
     let h = 2166136261;
     const s = String(seedStr || 'sc');
@@ -129,7 +134,7 @@
       h ^= s.charCodeAt(i);
       h = Math.imul(h, 16777619);
     }
-    const bars = 46;
+    const bars = 24;
     let html = '';
     for (let i = 0; i < bars; i++) {
       h ^= h << 13; h ^= h >>> 17; h ^= h << 5;
@@ -437,26 +442,47 @@
     }
   });
 
-  // Visualizer behind bottom scrubber
-  function drawVisualizer() {
-    requestAnimationFrame(drawVisualizer);
+  // Visualizer behind bottom scrubber — runs ONLY while playing (~20 FPS, 0% CPU when paused!)
+  let vizRafId = null;
+  let lastVizTs = 0;
+  function drawVisualizer(ts = 0) {
+    vizRafId = null;
+    if (audioEl.paused || document.hidden) {
+      ctx2d.clearRect(0, 0, canvas.width, canvas.height);
+      return;
+    }
+    vizRafId = requestAnimationFrame(drawVisualizer);
+    if (ts - lastVizTs < 48) return;
+    lastVizTs = ts;
     const w = canvas.width;
     const h = canvas.height;
     ctx2d.clearRect(0, 0, w, h);
-    if (!analyser || !freqData || audioEl.paused) return;
+    if (!analyser || !freqData) return;
     analyser.getByteFrequencyData(freqData);
     updateAutoAiFromSpectrum();
-    const bars = 44;
+    const bars = 36;
     const gap = 3;
     const bw = (w - gap * (bars - 1)) / bars;
+    ctx2d.fillStyle = '#ff5500';
     for (let i = 0; i < bars; i++) {
       const idx = Math.min(freqData.length - 1, Math.floor((i / bars) * freqData.length * 0.85));
       const bh = Math.max(2, (freqData[idx] / 255) * h);
-      ctx2d.fillStyle = '#ff5500';
       ctx2d.fillRect(i * (bw + gap), h - bh, bw, bh);
     }
   }
-  drawVisualizer();
+  function startVisualizerLoop() {
+    if (!vizRafId && !audioEl.paused && !document.hidden) {
+      vizRafId = requestAnimationFrame(drawVisualizer);
+    }
+  }
+  audioEl.addEventListener('play', startVisualizerLoop);
+  audioEl.addEventListener('pause', () => {
+    if (vizRafId) { cancelAnimationFrame(vizRafId); vizRafId = null; }
+    ctx2d.clearRect(0, 0, canvas.width, canvas.height);
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) startVisualizerLoop();
+  });
 
   // ---------- WebSocket Sync ----------
   function sendWs(obj) {
@@ -1048,17 +1074,22 @@
       return;
     }
 
-    // Only rebuild the full DOM when queue items or played count actually changed (eliminates slider lag!)
-    const sig = `${state.queue.length}:${state.playedCount}:${state.queue.map(t => t.uid).join('|')}`;
+    // Only rebuild the full DOM when queue items or played count actually changed
+    // Render a compact window around currentIndex (max 80 rows) to keep WebView RAM low!
+    const winStart = Math.max(0, state.currentIndex - 15);
+    const winEnd = Math.min(state.queue.length, winStart + 80);
+    const sig = `${state.queue.length}:${winStart}:${winEnd}:${state.playedCount}:${state.queue.slice(winStart, winEnd).map(t => t.uid).join('|')}`;
     if (sig !== lastQueueStructureSig) {
       lastQueueStructureSig = sig;
       lastQueueActiveIdx = state.currentIndex;
-      el.innerHTML = state.queue.map((t, i) => {
+      let html = '';
+      for (let i = winStart; i < winEnd; i++) {
+        const t = state.queue[i];
         const isCur = i === state.currentIndex;
         const isPl = playedSet.has(trackKey(t));
-        return `
+        html += `
           <div class="track-item ${isCur ? 'active' : ''}" data-q-row="${i}" ${isCur ? 'id="activeQueueRow"' : ''}>
-            <div class="item-art">${t.artwork ? `<img src="${escHtml(t.artwork)}" loading="lazy" />` : (t.source === 'local' ? '🎵' : '☁️')}</div>
+            <div class="item-art">${t.artwork ? `<img src="${escHtml(thumbUrl(t.artwork))}" loading="lazy" decoding="async" />` : (t.source === 'local' ? '🎵' : '☁️')}</div>
             <div class="item-info" data-q-play="${i}">
               <div class="item-title">${isCur ? '▶ ' : `${i + 1}. `}${escHtml(t.title)}</div>
               <div class="item-sub">${escHtml(t.artist)}${isPl ? ' · ✓ прослушан' : ''}</div>
@@ -1066,7 +1097,11 @@
             <button class="btn btn-sm" data-q-rm="${i}" title="Убрать">✕</button>
           </div>
         `;
-      }).join('');
+      }
+      if (winEnd < state.queue.length) {
+        html += `<div style="text-align:center;font-size:12px;color:var(--text-muted);padding:8px;">… и ещё ${state.queue.length - winEnd} треков в очереди</div>`;
+      }
+      el.innerHTML = html;
       if (!$('drawer-queue').classList.contains('hidden')) {
         $('activeQueueRow')?.scrollIntoView({ block: 'nearest' });
       }
@@ -1109,16 +1144,17 @@
     }
   }
 
-  // ---------- Reusable SoundCloud Track Row Renderer ----------
-  function renderTrackRows(container, tracks, listType) {
+  // ---------- Reusable SoundCloud Track Row Renderer (Chunked for Low RAM!) ----------
+  function renderTrackRows(container, tracks, listType, maxItems = 60) {
     if (!tracks.length) {
       container.innerHTML = '<div class="empty-state">Треков пока нет.</div>';
       return;
     }
     const cur = state?.currentIndex >= 0 ? state.queue[state.currentIndex] : null;
     const curKey = trackKey(cur);
+    const slice = tracks.slice(0, maxItems);
 
-    container.innerHTML = tracks.map((t, i) => {
+    const rowsHtml = slice.map((t, i) => {
       const tk = trackKey(t);
       const isNow = curKey && tk === curKey;
       const isPlayed = playedSet.has(tk);
@@ -1126,7 +1162,7 @@
       return `
         <div class="sc-row ${isNow ? 'playing' : ''} ${isPlayed ? 'played-row' : ''}" data-tkey="${escHtml(tk)}" data-list="${listType}" data-idx="${i}">
           <div class="sc-row-art" data-play-row="${i}">
-            ${t.artwork ? `<img src="${escHtml(t.artwork)}" loading="lazy" />` : (t.source === 'local' ? '🎵' : '☁️')}
+            ${t.artwork ? `<img src="${escHtml(thumbUrl(t.artwork))}" loading="lazy" decoding="async" />` : (t.source === 'local' ? '🎵' : '☁️')}
           </div>
           <button class="sc-play-circle" data-play-row="${i}" title="Воспроизвести">${isNow && state?.isPlaying ? '⏸' : '▶'}</button>
           <div class="sc-row-body">
@@ -1157,6 +1193,17 @@
         </div>
       `;
     }).join('');
+
+    const moreHtml = tracks.length > maxItems
+      ? `<div style="text-align:center;margin-top:10px;"><button class="btn" data-show-more="${maxItems + 80}">Показать ещё (показано ${slice.length} из ${tracks.length})</button></div>`
+      : '';
+    container.innerHTML = rowsHtml + moreHtml;
+    const moreBtn = container.querySelector('[data-show-more]');
+    if (moreBtn) {
+      moreBtn.addEventListener('click', () => {
+        renderTrackRows(container, tracks, listType, Number(moreBtn.dataset.showMore) || (maxItems + 80));
+      });
+    }
   }
 
   function wireTrackListClicks(container, getTracks, contextTitle, getFullQueueTracks = null) {

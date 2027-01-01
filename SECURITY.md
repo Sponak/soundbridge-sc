@@ -21,4 +21,4 @@ Free code signing provided by [SignPath.io](https://signpath.io), certificate by
 
 ## Reporting a Vulnerability
 
-Please open a security advisory or issue at https://github.com/kirillagut666/soundbridge-sc/security or contact `@kirillagut666`.
+Please open a security advisory or issue at https://github.com/kirillagut666/soundbridge-sc/security or contact Krigan (`@kirillagut666`, `kirillagutin1@gmail.com`).

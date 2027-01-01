@@ -2,7 +2,7 @@
 name = "soundbridge"
 version = "2.0.0"
 description = "SoundBridge — SoundCloud Desktop Mod by Krigan (Rust + Tauri v2)"
-authors = ["Krigan <kirillagut666@users.noreply.github.com>"]
+authors = ["Krigan <kirillagutin1@gmail.com>"]
 edition = "2021"
 
 [build-dependencies]

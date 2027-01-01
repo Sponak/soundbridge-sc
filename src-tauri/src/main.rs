@@ -293,7 +293,7 @@ fn main() {
                 .inner_size(1360.0, 860.0)
                 .min_inner_size(980.0, 650.0)
                 .center()
-                .additional_browser_args("--autoplay-policy=no-user-gesture-required")
+                .additional_browser_args("--autoplay-policy=no-user-gesture-required --renderer-process-limit=2")
                 .build()?;
 
             // Hide to tray instead of quitting when closing main window
