@@ -80,7 +80,8 @@ body.desktop-app .app-frame {
   gap: 12px;
   padding: 0 18px;
   flex-shrink: 0;
-  z-index: 30;
+  position: relative;
+  z-index: 80;
 }
 
 .sc-logo {
