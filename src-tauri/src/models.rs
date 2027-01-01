@@ -67,11 +67,18 @@ pub struct ScUser {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EqState {
+    #[serde(default)]
     pub enabled: bool,
+    #[serde(default = "default_eq_preset")]
     pub preset: String,
+    #[serde(default = "default_eq_bands")]
     pub bands: Vec<f64>,
+    #[serde(default)]
     pub ai_summary: String,
 }
+
+fn default_eq_preset() -> String { "auto".to_string() }
+fn default_eq_bands() -> Vec<f64> { vec![0.0; 10] }
 
 impl Default for EqState {
     fn default() -> Self {

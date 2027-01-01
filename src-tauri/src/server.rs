@@ -104,6 +104,13 @@ fn load_saved_eq(path: &PathBuf) -> EqState {
                     eq.ai_summary =
                         "Эквалайзер выключен. Включи его, чтобы активировать пресеты или Авто ИИ."
                             .to_string();
+                } else if eq.ai_summary.trim().is_empty() {
+                    eq.ai_summary = if eq.preset == "auto" {
+                        "Авто ИИ включён — подстроит звук под каждый трек автоматически."
+                            .to_string()
+                    } else {
+                        "Эквалайзер включён — сохранённые настройки применены.".to_string()
+                    };
                 }
                 return eq;
             }
@@ -342,6 +349,7 @@ impl AppContext {
             "enabled": eq.enabled,
             "preset": eq.preset,
             "bands": eq.bands,
+            "aiSummary": eq.ai_summary,
         });
         if let Ok(s) = serde_json::to_string_pretty(&snap) {
             let _ = fs::write(&self.eq_file, s);
