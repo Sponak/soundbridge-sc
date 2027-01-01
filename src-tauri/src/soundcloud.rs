@@ -208,6 +208,41 @@ impl SoundCloudClient {
         }
     }
 
+    pub fn has_official_oauth(&self) -> bool {
+        let o = self.official_oauth.lock().unwrap();
+        o.access_token.is_some() || o.refresh_token.is_some()
+    }
+
+    pub fn invalidate_likes_cache(&self) {
+        self.cached_likes.lock().unwrap().fetched_at = None;
+    }
+
+    pub async fn get_track_permalink(&self, track_id: &str) -> Option<String> {
+        let clean = track_id.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        {
+            let cached = self.cached_likes.lock().unwrap();
+            if let Some(t) = cached.tracks.iter().find(|t| t.sc_id.as_deref() == Some(clean)) {
+                if !t.permalink_url.is_empty() {
+                    return Some(t.permalink_url.clone());
+                }
+            }
+        }
+        if let Ok(val) = self
+            .api_get(&format!("/tracks/{}", urlencoding::encode(clean)), &[])
+            .await
+        {
+            if let Some(u) = val.get("permalink_url").and_then(|v| v.as_str()) {
+                if !u.is_empty() {
+                    return Some(u.to_string());
+                }
+            }
+        }
+        None
+    }
+
     pub fn get_oauth_status(&self) -> Value {
         let o = self.official_oauth.lock().unwrap();
         let configured = !o.client_id.trim().is_empty();

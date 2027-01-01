@@ -43,6 +43,7 @@ pub const PORT: u16 = 3456;
 pub enum TauriAction {
     FocusMain,
     OpenLogin,
+    OpenSoundCloudTrack { url: String, title: String },
     Logout,
     ToggleWidget(bool),
     DragWidget,
@@ -1215,34 +1216,91 @@ async fn api_sc_like(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "trackId required" }))).into_response();
     };
     let liked = body.get("liked").and_then(|v| v.as_bool()).unwrap_or(true);
-    match ctx.sc.toggle_like(&track_id, liked).await {
-        Ok(r) => {
-            {
-                let mut st = ctx.state.lock().unwrap();
-                for t in &mut st.queue {
-                    if t.sc_id.as_deref() == Some(track_id.as_str()) {
-                        t.liked = liked;
+
+    // If Official SoundCloud API (OAuth 2.1) is connected, toggle directly in 1 click!
+    if ctx.sc.has_official_oauth() {
+        return match ctx.sc.toggle_like(&track_id, liked).await {
+            Ok(r) => {
+                {
+                    let mut st = ctx.state.lock().unwrap();
+                    for t in &mut st.queue {
+                        if t.sc_id.as_deref() == Some(track_id.as_str()) {
+                            t.liked = liked;
+                        }
                     }
                 }
+                ctx.broadcast_state(Some(json!({ "kind": "like_changed", "trackId": track_id, "liked": liked })));
+                Json(r).into_response()
             }
-            ctx.broadcast_state(Some(json!({ "kind": "like_changed", "trackId": track_id, "liked": liked })));
-            Json(r).into_response()
-        }
-        Err(e) => {
-            let needs_oauth = e.starts_with("OAUTH_NOT_CONNECTED:") || e.starts_with("OAUTH_REAUTH_REQUIRED:");
-            let clean = e
-                .trim_start_matches("OAUTH_NOT_CONNECTED:")
-                .trim_start_matches("OAUTH_REAUTH_REQUIRED:")
-                .trim()
-                .to_string();
-            let status = if needs_oauth {
-                StatusCode::PRECONDITION_FAILED
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            };
-            (status, Json(json!({ "error": clean, "needsOAuth": needs_oauth }))).into_response()
+            Err(e) => {
+                let needs_oauth = e.starts_with("OAUTH_NOT_CONNECTED:") || e.starts_with("OAUTH_REAUTH_REQUIRED:");
+                let clean = e
+                    .trim_start_matches("OAUTH_NOT_CONNECTED:")
+                    .trim_start_matches("OAUTH_REAUTH_REQUIRED:")
+                    .trim()
+                    .to_string();
+                let status = if needs_oauth {
+                    StatusCode::PRECONDITION_FAILED
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
+                (status, Json(json!({ "error": clean, "needsOAuth": needs_oauth }))).into_response()
+            }
+        };
+    }
+
+    // Without Artist Pro / Official Developer App: open the real SoundCloud track page
+    // in a visible logged-in window so the user clicks ♥ directly on SoundCloud,
+    // and auto-refresh likes in SoundBridge when the window closes!
+    let mut permalink = body
+        .get("permalinkUrl")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let mut title = body
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    if permalink.is_empty() || title.is_empty() {
+        let st = ctx.state.lock().unwrap();
+        if let Some(t) = st.queue.iter().find(|t| t.sc_id.as_deref() == Some(track_id.as_str())) {
+            if permalink.is_empty() {
+                permalink = t.permalink_url.clone();
+            }
+            if title.is_empty() {
+                title = t.title.clone();
+            }
         }
     }
+    if permalink.is_empty() {
+        if let Some(u) = ctx.sc.get_track_permalink(&track_id).await {
+            permalink = u;
+        }
+    }
+
+    let valid_sc = url::Url::parse(&permalink)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
+        .map(|h| h == "soundcloud.com" || h.ends_with(".soundcloud.com"))
+        .unwrap_or(false);
+
+    if !valid_sc {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Не удалось определить ссылку трека на SoundCloud" })),
+        )
+            .into_response();
+    }
+
+    let _ = ctx.tauri_tx.send(TauriAction::OpenSoundCloudTrack {
+        url: permalink.clone(),
+        title,
+    });
+    Json(json!({ "ok": true, "openedWindow": true, "permalinkUrl": permalink })).into_response()
 }
 
 // ---------- Official SoundCloud OAuth 2.1 + PKCE APIs ----------

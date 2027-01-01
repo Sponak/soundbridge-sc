@@ -599,6 +599,9 @@
         if (msg.event?.kind === 'like_changed' && msg.event.trackId) {
           syncLikedHeartsInDom(msg.event.trackId, Boolean(msg.event.liked));
         }
+        if (msg.event?.kind === 'likes_refresh') {
+          if (state.scUser) loadLikes(true, true);
+        }
         if (msg.event?.kind === 'oauth_changed') {
           loadOAuthStatus();
           if (msg.event.connected) {
@@ -1439,7 +1442,12 @@
           const res = await fetch('/api/sc/like', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ trackId: t.scId, liked: nextLiked }),
+            body: JSON.stringify({
+              trackId: t.scId,
+              liked: nextLiked,
+              permalinkUrl: t.permalinkUrl || '',
+              title: t.title || '',
+            }),
           });
           const data = await res.json().catch(() => ({}));
           if (!res.ok) {
@@ -1449,6 +1457,10 @@
               return;
             }
             throw new Error(data.error || 'Не удалось изменить лайк');
+          }
+          if (data.openedWindow) {
+            toast('Открыл трек на SoundCloud — нажми ♥ там и закрой окно, лайк обновится сам!', 'ok');
+            return;
           }
           t.liked = nextLiked;
           syncLikedHeartsInDom(t.scId, nextLiked);
@@ -1525,7 +1537,7 @@
       if (state) state.widgetEnabled = Boolean(data.enabled);
       renderState();
       toast(data.enabled
-        ? '📌 Виджет включён поверх всех окон (закрыть можно только здесь)'
+        ? '📌 Виджет включён поверх всех окон'
         : 'Виджет выключен', 'ok');
     } catch (err) {
       toast('Ошибка виджета: ' + err.message, 'err');
@@ -2229,9 +2241,11 @@
     renderTrackRows($('likesList'), filtered, 'likes');
   }
 
-  async function loadLikes(force = false) {
+  async function loadLikes(force = false, silent = false) {
     if (!state?.scUser) return;
-    $('likesList').innerHTML = '<div class="empty-state">Загружаю ВСЕ твои любимые треки из SoundCloud...</div>';
+    if (!silent) {
+      $('likesList').innerHTML = '<div class="empty-state">Загружаю ВСЕ твои любимые треки из SoundCloud...</div>';
+    }
     try {
       const res = await fetch(`/api/sc/likes${force ? '?refresh=1' : ''}`);
       const data = await res.json();
@@ -2241,13 +2255,19 @@
       playedSet = new Set(data.playedKeys || []);
       updateLikesStatsUi();
       renderFilteredLikes();
-      // Sync hearts on any already-rendered lists & bottom player
-      for (const id of likedIds) {
-        document.querySelectorAll(`[data-like-scid="${id}"]`).forEach(b => b.classList.add('liked'));
+      // Sync ALL hearts in DOM (both liked and newly unliked!) + queue
+      document.querySelectorAll('[data-like-scid]').forEach(b => {
+        b.classList.toggle('liked', likedIds.has(String(b.dataset.likeScid)));
+      });
+      if (state?.queue?.length) {
+        for (const qt of state.queue) {
+          if (qt.scId) qt.liked = likedIds.has(String(qt.scId));
+        }
       }
       renderState();
+      if (silent) toast('♥ Список любимых синхронизирован с SoundCloud', 'ok');
     } catch (err) {
-      $('likesList').innerHTML = `<div class="empty-state">${escHtml(err.message)}</div>`;
+      if (!silent) $('likesList').innerHTML = `<div class="empty-state">${escHtml(err.message)}</div>`;
     }
   }
 
@@ -2698,7 +2718,12 @@
       const res = await fetch('/api/sc/like', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ trackId: cur.scId, liked: nextLiked }),
+        body: JSON.stringify({
+          trackId: cur.scId,
+          liked: nextLiked,
+          permalinkUrl: cur.permalinkUrl || '',
+          title: cur.title || '',
+        }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -2708,6 +2733,10 @@
           return;
         }
         throw new Error(data.error || 'Ошибка лайка');
+      }
+      if (data.openedWindow) {
+        toast('Открыл трек на SoundCloud — нажми ♥ там и закрой окно, лайк обновится сам!', 'ok');
+        return;
       }
       syncLikedHeartsInDom(cur.scId, nextLiked);
       toast(nextLiked ? '♥ Добавлено в любимые!' : 'Убрано из любимых', 'ok');

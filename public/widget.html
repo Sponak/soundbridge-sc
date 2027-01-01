@@ -75,14 +75,21 @@
       overflow: hidden;
       text-overflow: ellipsis;
     }
+    .top-actions {
+      -webkit-app-region: no-drag;
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+    }
     .like-btn {
       -webkit-app-region: no-drag;
-      width: 30px; height: 30px;
+      width: 28px; height: 28px;
       border-radius: 8px;
       border: 1px solid #2e2e36;
       background: rgba(255, 255, 255, 0.05);
       color: #a1a1aa;
-      font-size: 15px;
+      font-size: 14px;
       cursor: pointer;
       display: grid; place-items: center;
       flex-shrink: 0;
@@ -93,6 +100,25 @@
       color: var(--sc);
       border-color: rgba(var(--sc-rgb), 0.55);
       background: var(--sc-soft);
+    }
+    .close-btn {
+      -webkit-app-region: no-drag;
+      width: 26px; height: 26px;
+      border-radius: 8px;
+      border: 1px solid #2e2e36;
+      background: rgba(255, 255, 255, 0.05);
+      color: #a1a1aa;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      display: grid; place-items: center;
+      flex-shrink: 0;
+      transition: all 0.14s;
+    }
+    .close-btn:hover {
+      color: #fff;
+      background: rgba(239, 68, 68, 0.3);
+      border-color: rgba(239, 68, 68, 0.6);
     }
 
     /* Middle Scrubber + Live Visualizer Row */
@@ -238,7 +264,10 @@
         <div class="title" id="wTitle">SoundBridge</div>
         <div class="artist" id="wArtist">Выбери трек в приложении</div>
       </div>
-      <button class="like-btn" id="wLikeBtn" title="Лайк / убрать лайк">♥</button>
+      <div class="top-actions">
+        <button class="like-btn" id="wLikeBtn" title="Лайк / убрать лайк">♥</button>
+        <button class="close-btn" id="wCloseBtn" title="Закрыть мини-виджет">✕</button>
+      </div>
     </div>
 
     <div class="scrubber-row">

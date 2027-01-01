@@ -217,6 +217,53 @@ fn set_widget_visible(app: &AppHandle, ctx: &Arc<AppContext>, enabled: bool) {
     }
 }
 
+fn open_soundcloud_track_window(app: &AppHandle, ctx: Arc<AppContext>, url: String, title: String) {
+    let Ok(parsed) = Url::parse(&url) else {
+        return;
+    };
+    let host = parsed.host_str().unwrap_or("").to_lowercase();
+    if host != "soundcloud.com" && !host.ends_with(".soundcloud.com") {
+        return;
+    }
+
+    let win_title = if title.is_empty() {
+        "SoundCloud — Нажми ♥ и закрой окно (лайк обновится сам)".to_string()
+    } else {
+        format!("SoundCloud: {} — нажми ♥ и закрой окно", title)
+    };
+
+    if let Some(w) = app.get_webview_window("sc-track-page") {
+        let _ = w.set_title(&win_title);
+        let _ = w.navigate(parsed);
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+
+    let gen = ctx.get_auth_profile_gen();
+    let auth_dir = ctx.data_dir.join(format!("sc-auth-webview-{}", gen));
+    let _ = std::fs::create_dir_all(&auth_dir);
+
+    let Ok(win) = WebviewWindowBuilder::new(app, "sc-track-page", WebviewUrl::External(parsed))
+        .title(&win_title)
+        .inner_size(940.0, 680.0)
+        .center()
+        .data_directory(auth_dir)
+        .build()
+    else {
+        return;
+    };
+
+    let ctx_close = ctx.clone();
+    win.on_window_event(move |ev| {
+        if let WindowEvent::Destroyed = ev {
+            ctx_close.sc.invalidate_likes_cache();
+            ctx_close.broadcast_state(Some(json!({ "kind": "likes_refresh" })));
+        }
+    });
+}
+
 fn open_soundcloud_login(app: &AppHandle, ctx: Arc<AppContext>) {
     if let Some(w) = app.get_webview_window("sc-login") {
         let _ = w.set_focus();
@@ -519,6 +566,13 @@ fn main() {
                             let c = ctx_actions.clone();
                             let _ = app_actions.run_on_main_thread(move || {
                                 open_soundcloud_login(&ah, c);
+                            });
+                        }
+                        TauriAction::OpenSoundCloudTrack { url, title } => {
+                            let ah = app_actions.clone();
+                            let c = ctx_actions.clone();
+                            let _ = app_actions.run_on_main_thread(move || {
+                                open_soundcloud_track_window(&ah, c, url, title);
                             });
                         }
                         TauriAction::Logout => {

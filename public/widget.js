@@ -62,12 +62,17 @@
     sendWs({ type: 'control', action, ...extra });
   }
 
-  async function refreshLikedSet() {
+  async function refreshLikedSet(force = false) {
     try {
-      const r = await fetch('/api/sc/likes');
+      const r = await fetch(`/api/sc/likes${force ? '?refresh=1' : ''}`);
       if (r.ok) {
         const d = await r.json();
         likedIds = new Set((d.tracks || []).map(t => String(t.scId)));
+        if (state?.queue?.length) {
+          for (const qt of state.queue) {
+            if (qt.scId) qt.liked = likedIds.has(String(qt.scId));
+          }
+        }
         render();
       }
     } catch {}
@@ -87,6 +92,9 @@
           const idStr = String(msg.event.trackId);
           if (msg.event.liked) likedIds.add(idStr);
           else likedIds.delete(idStr);
+        }
+        if (msg.event?.kind === 'likes_refresh') {
+          if (state.scUser) refreshLikedSet(true);
         }
         if (msg.event?.kind === 'auth') {
           if (state.scUser) refreshLikedSet();
@@ -187,6 +195,14 @@
     volTimer = setTimeout(() => control('volume', { volume: v }), 60);
   });
 
+  $('wCloseBtn')?.addEventListener('click', () => {
+    fetch('/api/widget/toggle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: false }),
+    }).catch(() => {});
+  });
+
   $('wLikeBtn').addEventListener('click', async () => {
     const cur = state?.currentIndex >= 0 ? state.queue[state.currentIndex] : null;
     if (!cur || cur.source !== 'soundcloud' || !cur.scId) return;
@@ -196,15 +212,15 @@
       const res = await fetch('/api/sc/like', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ trackId: cur.scId, liked: nextLiked }),
+        body: JSON.stringify({
+          trackId: cur.scId,
+          liked: nextLiked,
+          permalinkUrl: cur.permalinkUrl || '',
+          title: cur.title || '',
+        }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        if (data.needsOAuth) {
-          fetch('/api/app/focus', { method: 'POST' }).catch(() => {});
-        }
-        return;
-      }
+      if (!res.ok || data.openedWindow) return;
       cur.liked = nextLiked;
       if (nextLiked) likedIds.add(String(cur.scId));
       else likedIds.delete(String(cur.scId));
