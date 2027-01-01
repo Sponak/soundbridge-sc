@@ -371,7 +371,12 @@ impl SoundCloudClient {
             }
             let data = match self.api_get(&url, &[]).await {
                 Ok(v) => v,
-                Err(_) => break,
+                Err(e) => {
+                    if all.is_empty() {
+                        return Err(e);
+                    }
+                    break;
+                }
             };
             if let Some(coll) = data.get("collection").and_then(|c| c.as_array()) {
                 for item in coll {
@@ -735,11 +740,26 @@ impl SoundCloudClient {
             if !missing.is_empty() {
                 tracks.extend(self.fetch_tracks_by_ids(&missing[..missing.len().min(60)]).await);
             }
+        } else if kind == "user" {
+            if let Some(uid) = data.get("id").and_then(|v| v.as_u64()) {
+                if let Ok(ut) = self
+                    .api_get(&format!("/users/{}/tracks", uid), &[("limit", "30".to_string())])
+                    .await
+                {
+                    if let Some(arr) = ut.get("collection").and_then(|c| c.as_array()) {
+                        for item in arr {
+                            if let Some(t) = normalize_track(item, false, None) {
+                                tracks.push(t);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         Ok(json!({
             "kind": kind,
-            "title": data.get("title").and_then(|v| v.as_str()).unwrap_or("SoundCloud"),
+            "title": data.get("title").or_else(|| data.get("username")).and_then(|v| v.as_str()).unwrap_or("SoundCloud"),
             "tracks": tracks
         }))
     }

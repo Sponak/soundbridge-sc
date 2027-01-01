@@ -110,7 +110,28 @@ pub struct SavedSettings {
     pub widget_enabled: bool,
     #[serde(default)]
     pub widget_pos: Option<WidgetPos>,
+    #[serde(default)]
+    pub auth_profile_gen: u64,
+    #[serde(default)]
+    pub last_release_tag_ts: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LastSession {
+    #[serde(default)]
+    pub queue: Vec<Track>,
+    #[serde(default)]
+    pub queue_context_title: String,
+    #[serde(default = "default_neg_one")]
+    pub current_index: i32,
+    #[serde(default)]
+    pub position: f64,
+    #[serde(default)]
+    pub duration: f64,
+}
+
+fn default_neg_one() -> i32 { -1 }
 
 fn default_volume() -> u8 { 85 }
 fn default_true() -> bool { true }
@@ -128,6 +149,8 @@ impl Default for SavedSettings {
             sink_id: String::new(),
             widget_enabled: false,
             widget_pos: None,
+            auth_profile_gen: 0,
+            last_release_tag_ts: String::new(),
         }
     }
 }
@@ -167,6 +190,10 @@ pub struct UpdateInfo {
     pub available: bool,
     pub needs_restart: bool,
     pub detected_at: u64,
+    #[serde(default)]
+    pub download_url: String,
+    #[serde(default)]
+    pub release_ts: String,
 }
 
 impl Default for UpdateInfo {
@@ -175,6 +202,8 @@ impl Default for UpdateInfo {
             available: false,
             needs_restart: false,
             detected_at: 0,
+            download_url: String::new(),
+            release_ts: String::new(),
         }
     }
 }

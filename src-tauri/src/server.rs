@@ -1,5 +1,5 @@
 use crate::bluetooth::BluetoothManager;
-use crate::models::{EqState, PlayerState, SavedSettings, Track, UpdateInfo, WidgetPos};
+use crate::models::{EqState, LastSession, PlayerState, SavedSettings, Track, UpdateInfo, WidgetPos};
 use crate::offline::OfflineManager;
 use crate::shuffle::SmartShuffleManager;
 use crate::soundcloud::{SoundCloudClient, UA};
@@ -11,16 +11,19 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use base64::Engine;
-use futures_util::{SinkExt, StreamExt};
+use bytes::Bytes;
+use futures_util::{stream, SinkExt, StreamExt};
 use qrcode::render::svg;
 use qrcode::QrCode;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::SeekFrom;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::broadcast;
 use tower_http::cors::CorsLayer;
 
@@ -38,11 +41,13 @@ pub const PORT: u16 = 3456;
 
 #[derive(Debug, Clone)]
 pub enum TauriAction {
+    FocusMain,
     OpenLogin,
     Logout,
     ToggleWidget(bool),
     DragWidget,
     OpenExternal(String),
+    ApplyUpdate { download_url: String, release_ts: String },
     RestartApp,
 }
 
@@ -51,6 +56,8 @@ pub struct AppContext {
     pub uploads_dir: PathBuf,
     pub settings_file: PathBuf,
     pub eq_file: PathBuf,
+    pub session_file: PathBuf,
+    pub last_session_save_ms: AtomicU64,
     pub sc: Arc<SoundCloudClient>,
     pub shuffle: Arc<SmartShuffleManager>,
     pub offline: Arc<OfflineManager>,
@@ -65,6 +72,15 @@ pub struct AppContext {
     pub client_seq: AtomicU64,
     pub tauri_tx: tokio::sync::mpsc::UnboundedSender<TauriAction>,
     pub login_waiter: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
+}
+
+fn load_last_session(path: &PathBuf) -> Option<LastSession> {
+    let text = fs::read_to_string(path).ok()?;
+    let sess = serde_json::from_str::<LastSession>(&text).ok()?;
+    if sess.queue.is_empty() || sess.current_index < 0 || (sess.current_index as usize) >= sess.queue.len() {
+        return None;
+    }
+    Some(sess)
 }
 
 fn load_saved_settings(path: &PathBuf) -> SavedSettings {
@@ -103,22 +119,30 @@ impl AppContext {
         let _ = fs::create_dir_all(&uploads_dir);
         let settings_file = data_dir.join("settings.json");
         let eq_file = data_dir.join("eq.json");
+        let session_file = data_dir.join("last-session.json");
 
         let saved = load_saved_settings(&settings_file);
         let eq = load_saved_eq(&eq_file);
+        let restored = load_last_session(&session_file);
 
         let sc = Arc::new(SoundCloudClient::new(&data_dir));
         let shuffle = Arc::new(SmartShuffleManager::new(&data_dir));
         let offline = Arc::new(OfflineManager::new(&data_dir));
         let bt = Arc::new(BluetoothManager::new(bt_script));
 
+        let (init_q, init_ctx_title, init_idx, init_pos, init_dur) = if let Some(s) = restored {
+            (s.queue, s.queue_context_title, s.current_index, s.position, s.duration)
+        } else {
+            (Vec::new(), String::new(), -1, 0.0, 0.0)
+        };
+
         let initial_state = PlayerState {
-            queue: Vec::new(),
-            queue_context_title: String::new(),
-            current_index: -1,
-            is_playing: false,
-            position: 0.0,
-            duration: 0.0,
+            queue: init_q,
+            queue_context_title: init_ctx_title,
+            current_index: init_idx,
+            is_playing: false, // Never autoplay on fresh boot — show last track paused!
+            position: init_pos,
+            duration: init_dur,
             volume: saved.volume.min(100),
             muted: saved.muted,
             shuffle: saved.shuffle,
@@ -149,6 +173,8 @@ impl AppContext {
             uploads_dir,
             settings_file,
             eq_file,
+            session_file,
+            last_session_save_ms: AtomicU64::new(0),
             sc,
             shuffle,
             offline,
@@ -195,6 +221,67 @@ impl AppContext {
 
     pub fn get_initial_widget_enabled(&self) -> bool {
         self.saved_settings.lock().unwrap().widget_enabled
+    }
+
+    pub fn get_auth_profile_gen(&self) -> u64 {
+        self.saved_settings.lock().unwrap().auth_profile_gen
+    }
+
+    pub fn bump_auth_profile_gen(&self) -> u64 {
+        let next = {
+            let mut sv = self.saved_settings.lock().unwrap();
+            sv.auth_profile_gen = sv.auth_profile_gen.saturating_add(1);
+            sv.auth_profile_gen
+        };
+        self.persist_settings();
+        next
+    }
+
+    pub fn set_applied_release_ts(&self, ts: String) {
+        {
+            let mut sv = self.saved_settings.lock().unwrap();
+            sv.last_release_tag_ts = ts;
+        }
+        self.persist_settings();
+    }
+
+    pub fn persist_last_session(&self) {
+        let snap = {
+            let st = self.state.lock().unwrap();
+            if st.queue.is_empty() || st.current_index < 0 {
+                None
+            } else {
+                // Keep full queue up to 600 items (covers all user likes cleanly)
+                let limit = st.queue.len().min(600);
+                let idx = (st.current_index as usize).min(limit.saturating_sub(1)) as i32;
+                Some(LastSession {
+                    queue: st.queue[..limit].to_vec(),
+                    queue_context_title: st.queue_context_title.clone(),
+                    current_index: idx,
+                    position: st.position,
+                    duration: st.duration,
+                })
+            }
+        };
+        if let Some(sess) = snap {
+            if let Ok(s) = serde_json::to_string(&sess) {
+                let _ = fs::write(&self.session_file, s);
+            }
+        } else if self.session_file.exists() {
+            let _ = fs::remove_file(&self.session_file);
+        }
+    }
+
+    pub fn maybe_persist_session_throttled(&self) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let prev = self.last_session_save_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) >= 5000 {
+            self.last_session_save_ms.store(now, Ordering::Relaxed);
+            self.persist_last_session();
+        }
     }
 
     pub fn persist_eq(&self) {
@@ -342,6 +429,7 @@ impl AppContext {
             st.play_nonce += 1;
         }
         self.persist_settings();
+        self.persist_last_session();
         self.broadcast_state(None);
         self.broadcast_command("load_current", json!({ "autoplay": true }));
     }
@@ -365,6 +453,7 @@ impl AppContext {
                 should_load = true;
             }
         }
+        self.persist_last_session();
         self.broadcast_state(None);
         if should_load {
             self.broadcast_command("load_current", json!({ "autoplay": true }));
@@ -447,6 +536,7 @@ impl AppContext {
                 if stopped {
                     self.broadcast_command("pause", json!({}));
                 } else {
+                    self.persist_last_session();
                     self.broadcast_command("load_current", json!({ "autoplay": true }));
                 }
             }
@@ -476,6 +566,7 @@ impl AppContext {
                 if seek_zero {
                     self.broadcast_command("seek", json!({ "position": 0.0 }));
                 } else {
+                    self.persist_last_session();
                     self.broadcast_state(None);
                     self.broadcast_command("load_current", json!({ "autoplay": true }));
                 }
@@ -543,6 +634,20 @@ impl AppContext {
                     }
                     if let Some(pr) = msg.get("preset").and_then(|x| x.as_str()) {
                         st.eq.preset = pr.to_string();
+                        if msg.get("bands").is_none() {
+                            st.eq.bands = match pr {
+                                "flat" | "auto" => vec![0.0; 10],
+                                "bass" => vec![7.0, 6.0, 4.0, 1.0, 0.0, 0.0, 1.0, 2.0, 3.0, 2.0],
+                                "phonk" => vec![8.0, 7.0, 3.0, -2.0, -1.0, 1.0, 3.0, 4.0, 3.0, 2.0],
+                                "hiphop" => vec![6.0, 5.0, 2.0, 0.0, -1.0, 1.0, 2.0, 3.0, 2.0, 1.0],
+                                "electronic" => vec![6.0, 5.0, 2.0, -1.0, -2.0, 0.0, 2.0, 4.0, 5.0, 4.0],
+                                "rock" => vec![4.0, 3.0, 1.0, -1.0, -2.0, 1.0, 3.0, 4.0, 4.0, 3.0],
+                                "vocal" => vec![-1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 3.0, 2.0, 1.0],
+                                "chill" => vec![3.0, 3.0, 2.0, 1.0, 0.0, -1.0, -2.0, -2.0, -3.0, -3.0],
+                                "club" => vec![6.0, 5.0, 3.0, 0.0, -1.0, 1.0, 2.0, 4.0, 5.0, 5.0],
+                                _ => st.eq.bands.clone(),
+                            };
+                        }
                     }
                     if let Some(arr) = msg.get("bands").and_then(|x| x.as_array()) {
                         if arr.len() == 10 {
@@ -576,6 +681,7 @@ impl AppContext {
                         }
                     };
                     if valid {
+                        self.persist_last_session();
                         self.broadcast_state(None);
                         self.broadcast_command("load_current", json!({ "autoplay": true }));
                     }
@@ -619,6 +725,7 @@ impl AppContext {
                             }
                         }
                     }
+                    self.persist_last_session();
                     self.broadcast_state(None);
                     if let Some(c) = cmd_to_send {
                         self.broadcast_command(c, json!({ "autoplay": autoplay }));
@@ -636,6 +743,7 @@ impl AppContext {
                     st.position = 0.0;
                     st.duration = 0.0;
                 }
+                self.persist_last_session();
                 self.broadcast_command("stop", json!({}));
                 self.broadcast_state(None);
             }
@@ -787,47 +895,65 @@ fn build_network_urls() -> Vec<Value> {
 }
 
 async fn serve_file_with_range(path: PathBuf, headers: HeaderMap) -> Response {
-    let Ok(bytes) = tokio::fs::read(&path).await else {
+    let Ok(mut file) = tokio::fs::File::open(&path).await else {
         return (StatusCode::NOT_FOUND, "Not found").into_response();
     };
-    let total = bytes.len();
+    let Ok(meta) = file.metadata().await else {
+        return (StatusCode::NOT_FOUND, "Not found").into_response();
+    };
+    let total = meta.len();
     let mime = mime_guess::from_path(&path)
         .first_or_octet_stream()
         .to_string();
 
-    if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+    let (status, start, end) = if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
         if let Some(spec) = range_val.strip_prefix("bytes=") {
             let parts: Vec<&str> = spec.split('-').collect();
-            let start = parts.first().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-            let end = parts
+            let s = parts.first().and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
+            let e = parts
                 .get(1)
-                .and_then(|s| s.parse::<usize>().ok())
+                .and_then(|x| x.parse::<u64>().ok())
                 .unwrap_or(total.saturating_sub(1))
                 .min(total.saturating_sub(1));
-            if start <= end && start < total {
-                let slice = bytes[start..=end].to_vec();
-                return Response::builder()
-                    .status(StatusCode::PARTIAL_CONTENT)
-                    .header(header::CONTENT_TYPE, mime)
-                    .header(header::ACCEPT_RANGES, "bytes")
-                    .header(header::CONTENT_LENGTH, slice.len())
-                    .header(
-                        header::CONTENT_RANGE,
-                        format!("bytes {}-{}/{}", start, end, total),
-                    )
-                    .body(Body::from(slice))
-                    .unwrap();
+            if s <= e && s < total {
+                (StatusCode::PARTIAL_CONTENT, s, e)
+            } else {
+                return (StatusCode::RANGE_NOT_SATISFIABLE, "Invalid range").into_response();
             }
+        } else {
+            (StatusCode::OK, 0, total.saturating_sub(1))
         }
+    } else {
+        (StatusCode::OK, 0, total.saturating_sub(1))
+    };
+
+    let len = if total == 0 { 0 } else { end - start + 1 };
+    if start > 0 && file.seek(SeekFrom::Start(start)).await.is_err() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "Seek error").into_response();
     }
 
-    Response::builder()
-        .status(StatusCode::OK)
+    // Stream in 64 KB chunks so even 50MB FLAC / offline files never spike RAM!
+    let reader = file.take(len);
+    let body_stream = stream::try_unfold(reader, |mut r| async move {
+        let mut buf = vec![0u8; 65536];
+        let n = r.read(&mut buf).await?;
+        if n == 0 {
+            Ok::<Option<(Bytes, tokio::io::Take<tokio::fs::File>)>, std::io::Error>(None)
+        } else {
+            buf.truncate(n);
+            Ok(Some((Bytes::from(buf), r)))
+        }
+    });
+
+    let mut builder = Response::builder()
+        .status(status)
         .header(header::CONTENT_TYPE, mime)
         .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CONTENT_LENGTH, total)
-        .body(Body::from(bytes))
-        .unwrap()
+        .header(header::CONTENT_LENGTH, len);
+    if status == StatusCode::PARTIAL_CONTENT {
+        builder = builder.header(header::CONTENT_RANGE, format!("bytes {}-{}/{}", start, end, total));
+    }
+    builder.body(Body::from_stream(body_stream)).unwrap()
 }
 
 // ---------- WebSocket Handler ----------
@@ -899,6 +1025,7 @@ async fn handle_ws_socket(socket: WebSocket, ctx: Arc<AppContext>) {
                     }
                     st.is_playing
                 };
+                ctx.maybe_persist_session_throttled();
                 ctx.broadcast_json(&json!({
                     "type": "progress",
                     "position": pos,
@@ -1403,9 +1530,128 @@ async fn api_open_external(State(ctx): State<Arc<AppContext>>, Json(body): Json<
     Json(json!({ "ok": false }))
 }
 
+async fn api_app_focus(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
+    let _ = ctx.tauri_tx.send(TauriAction::FocusMain);
+    Json(json!({ "ok": true }))
+}
+
 async fn api_app_update(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
+    let info = ctx.state.lock().unwrap().update_available.clone();
+    if info.available && !info.download_url.is_empty() {
+        let _ = ctx.tauri_tx.send(TauriAction::ApplyUpdate {
+            download_url: info.download_url,
+            release_ts: info.release_ts,
+        });
+        return Json(json!({ "ok": true, "mode": "installer" }));
+    }
     let _ = ctx.tauri_tx.send(TauriAction::RestartApp);
     Json(json!({ "ok": true, "mode": "restart" }))
+}
+
+/// Checks GitHub Releases (`windows-latest`) in the background so the "🔄 Обновить" button appears automatically!
+pub fn start_update_checker(ctx: Arc<AppContext>) {
+    tokio::spawn(async move {
+        let exe_mtime_sec = std::env::current_exe()
+            .ok()
+            .and_then(|p| fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+        loop {
+            let api_url = "https://api.github.com/repos/kirillagut666/soundbridge-sc/releases/tags/windows-latest";
+            if let Ok(resp) = ctx
+                .sc
+                .http()
+                .get(api_url)
+                .header(header::USER_AGENT, "SoundBridge-Updater")
+                .header(header::ACCEPT, "application/vnd.github+json")
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(rel) = resp.json::<Value>().await {
+                        if let Some(assets) = rel.get("assets").and_then(|a| a.as_array()) {
+                            let setup_asset = assets.iter().find(|a| {
+                                a.get("name").and_then(|n| n.as_str()) == Some("SoundBridge-Setup.exe")
+                            });
+                            if let Some(asset) = setup_asset {
+                                let dl_url = asset
+                                    .get("browser_download_url")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let updated_at = asset
+                                    .get("updated_at")
+                                    .or_else(|| rel.get("published_at"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+
+                                if !dl_url.is_empty() && !updated_at.is_empty() {
+                                    let already_applied = ctx
+                                        .saved_settings
+                                        .lock()
+                                        .unwrap()
+                                        .last_release_tag_ts
+                                        == updated_at;
+                                    let rel_epoch = parse_iso8601_utc(&updated_at).unwrap_or(0);
+                                    // Trigger update button if GitHub release is >2 min newer than local exe & not already applied
+                                    if !already_applied && rel_epoch > exe_mtime_sec.saturating_add(120) {
+                                        let became_avail = {
+                                            let mut st = ctx.state.lock().unwrap();
+                                            let was = st.update_available.available;
+                                            st.update_available = UpdateInfo {
+                                                available: true,
+                                                needs_restart: true,
+                                                detected_at: std::time::SystemTime::now()
+                                                    .duration_since(std::time::UNIX_EPOCH)
+                                                    .map(|d| d.as_millis() as u64)
+                                                    .unwrap_or(0),
+                                                download_url: dl_url,
+                                                release_ts: updated_at,
+                                            };
+                                            !was
+                                        };
+                                        if became_avail {
+                                            ctx.broadcast_state(Some(json!({ "kind": "update_available" })));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(15 * 60)).await;
+        }
+    });
+}
+
+fn parse_iso8601_utc(s: &str) -> Option<u64> {
+    // Parses "YYYY-MM-DDTHH:MM:SSZ" cleanly without extra crates
+    let b = s.as_bytes();
+    if b.len() < 19 {
+        return None;
+    }
+    let y: i64 = s.get(0..4)?.parse().ok()?;
+    let m: i64 = s.get(5..7)?.parse().ok()?;
+    let d: i64 = s.get(8..10)?.parse().ok()?;
+    let hh: i64 = s.get(11..13)?.parse().ok()?;
+    let mm: i64 = s.get(14..16)?.parse().ok()?;
+    let ss: i64 = s.get(17..19)?.parse().ok()?;
+    // Civil date to days since 1970-01-01 (Howard Hinnant algorithm)
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = (y_adj - era * 400) as u64;
+    let m_adj = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * m_adj + 2) / 5 + (d as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + (doe as i64) - 719468;
+    let secs = days * 86400 + hh * 3600 + mm * 60 + ss;
+    u64::try_from(secs).ok()
 }
 
 // ---------- Local / Phone Uploads ----------
@@ -1498,6 +1744,61 @@ async fn api_library_delete(State(ctx): State<Arc<AppContext>>, Path(filename): 
     let full = ctx.uploads_dir.join(&filename);
     if full.exists() {
         let _ = fs::remove_file(full);
+    }
+    // Remove stale metadata entry from uploads/library.json
+    let meta_path = ctx.uploads_dir.join("library.json");
+    if let Ok(text) = fs::read_to_string(&meta_path) {
+        if let Ok(mut meta) = serde_json::from_str::<HashMap<String, Value>>(&text) {
+            if meta.remove(&filename).is_some() {
+                if let Ok(s) = serde_json::to_string_pretty(&meta) {
+                    let _ = fs::write(&meta_path, s);
+                }
+            }
+        }
+    }
+    // Remove deleted local track from live queue if present
+    let mut stop_cmd = false;
+    let mut load_cmd = false;
+    let mut autoplay = false;
+    let mut queue_changed = false;
+    {
+        let mut st = ctx.state.lock().unwrap();
+        let mut i = 0;
+        while i < st.queue.len() {
+            if st.queue[i].filename.as_deref() == Some(filename.as_str()) {
+                let rem_cur = (i as i32) == st.current_index;
+                st.queue.remove(i);
+                queue_changed = true;
+                if st.queue.is_empty() {
+                    st.current_index = -1;
+                    st.is_playing = false;
+                    st.position = 0.0;
+                    st.duration = 0.0;
+                    stop_cmd = true;
+                } else if (i as i32) < st.current_index {
+                    st.current_index -= 1;
+                } else if rem_cur {
+                    if (st.current_index as usize) >= st.queue.len() {
+                        st.current_index = 0;
+                    }
+                    st.position = 0.0;
+                    st.play_nonce += 1;
+                    autoplay = st.is_playing;
+                    load_cmd = true;
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+    if queue_changed {
+        ctx.persist_last_session();
+        ctx.broadcast_state(None);
+        if stop_cmd {
+            ctx.broadcast_command("stop", json!({}));
+        } else if load_cmd {
+            ctx.broadcast_command("load_current", json!({ "autoplay": autoplay }));
+        }
     }
     Json(json!({ "ok": true })).into_response()
 }
@@ -1592,6 +1893,7 @@ pub fn build_router(ctx: Arc<AppContext>) -> Router {
         .route("/api/widget/toggle", post(api_widget_toggle))
         .route("/api/widget/drag", post(api_widget_drag))
         .route("/api/open-external", post(api_open_external))
+        .route("/api/app/focus", post(api_app_focus))
         .route("/api/app/update", post(api_app_update))
         .route("/api/library", get(api_library))
         .route("/api/upload", post(api_upload).layer(DefaultBodyLimit::max(150 * 1024 * 1024)))

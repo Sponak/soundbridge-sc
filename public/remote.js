@@ -62,7 +62,9 @@
         $('rMute').textContent = state.muted || state.volume === 0 ? '🔇' : '🔊';
         if (state.eq) {
           document.querySelectorAll('[data-req]').forEach(c => {
-            const active = state.eq.enabled && state.eq.preset === c.dataset.req;
+            const active = c.dataset.req === 'flat'
+              ? !state.eq.enabled
+              : (state.eq.enabled && state.eq.preset === c.dataset.req);
             c.style.borderColor = active ? 'var(--sc)' : '';
             c.style.color = active ? '#fff' : '';
             c.style.background = active ? 'var(--sc-soft)' : '';
@@ -148,7 +150,9 @@
     $('rMute').textContent = state.muted || state.volume === 0 ? '🔇' : '🔊';
     if (state.eq) {
       document.querySelectorAll('[data-req]').forEach(c => {
-        const active = state.eq.enabled && state.eq.preset === c.dataset.req;
+        const active = c.dataset.req === 'flat'
+          ? !state.eq.enabled
+          : (state.eq.enabled && state.eq.preset === c.dataset.req);
         c.style.borderColor = active ? 'var(--sc)' : '';
         c.style.color = active ? '#fff' : '';
         c.style.background = active ? 'var(--sc-soft)' : '';

@@ -41,6 +41,10 @@
           if (msg.event.liked) likedIds.add(idStr);
           else likedIds.delete(idStr);
         }
+        if (msg.event?.kind === 'auth') {
+          if (state.scUser) refreshLikedSet();
+          else likedIds.clear();
+        }
         render();
       } else if (msg.type === 'meta' && state) {
         state.volume = msg.volume;

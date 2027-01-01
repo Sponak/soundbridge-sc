@@ -484,6 +484,14 @@
     if (!document.hidden) startVisualizerLoop();
   });
 
+  // Keep Auto-AI spectral equalizer adapting even when minimized to System Tray or behind games!
+  setInterval(() => {
+    if (document.hidden && !audioEl.paused && eqState.enabled && eqState.preset === 'auto' && analyser && freqData) {
+      analyser.getByteFrequencyData(freqData);
+      updateAutoAiFromSpectrum();
+    }
+  }, 950);
+
   // ---------- WebSocket Sync ----------
   function sendWs(obj) {
     if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
@@ -528,7 +536,7 @@
           syncLikedHeartsInDom(msg.event.trackId, Boolean(msg.event.liked));
         }
         if (msg.event?.kind === 'offline_changed') {
-          loadOfflineList();
+          if (!batchOfflineRunning) scheduleOfflineListReload();
         }
         if (state.sinkId && state.sinkId !== appliedSinkId) {
           applySavedSink(state.sinkId);
@@ -911,14 +919,31 @@
     const cur = state.queue[state.currentIndex];
     if (!cur) return;
     const key = `${cur.uid}:${state.playNonce}`;
-    if (key !== lastLoadKey) loadCurrentTrack(state.isPlaying);
+    if (key !== lastLoadKey) {
+      // On fresh startup with a restored paused track, show track & timestamp without auto-playing!
+      if (!lastLoadKey && !state.isPlaying) {
+        const dur = state.duration > 0 ? state.duration : ((cur.durationMs || 0) / 1000);
+        const pos = Math.max(0, Math.min(dur || state.position || 0, state.position || 0));
+        $('curTime').textContent = fmtTime(pos);
+        $('durTime').textContent = fmtTime(dur);
+        $('seekBar').max = dur || 100;
+        $('seekBar').value = pos;
+        return;
+      }
+      loadCurrentTrack(state.isPlaying);
+    }
   }
 
   function handleCommand(msg) {
     if (msg.cmd === 'load_current') loadCurrentTrack(Boolean(msg.autoplay));
     else if (msg.cmd === 'play') {
-      if (usingWidget && scWidget) { try { scWidget.play(); } catch {} }
-      else safePlay();
+      if (!lastLoadKey && state?.currentIndex >= 0 && state.queue[state.currentIndex]) {
+        loadCurrentTrack(true, true);
+      } else if (usingWidget && scWidget) {
+        try { scWidget.play(); } catch {}
+      } else {
+        safePlay();
+      }
     } else if (msg.cmd === 'pause') {
       if (usingWidget && scWidget) { try { scWidget.pause(); } catch {} }
       else audioEl.pause();
@@ -1448,6 +1473,8 @@
       const data = await res.json();
       if (data.mode === 'reload') {
         location.reload();
+      } else if (data.mode === 'installer') {
+        toast('⬇ Скачиваю и запускаю установщик обновления SoundBridge...', 'ok');
       } else {
         toast('Перезапускаю SoundBridge с обновлением...', 'ok');
       }
@@ -2077,6 +2104,15 @@
     } catch {}
   }
 
+  let offlineReloadTimer = null;
+  function scheduleOfflineListReload() {
+    if (offlineReloadTimer) clearTimeout(offlineReloadTimer);
+    offlineReloadTimer = setTimeout(() => {
+      offlineReloadTimer = null;
+      loadOfflineList();
+    }, 350);
+  }
+
   async function downloadSingleOffline(track, silent = false) {
     const sid = String(track.scId);
     downloadingIds.add(sid);
@@ -2092,8 +2128,12 @@
       if (!res.ok || !data.ok) throw new Error(data.error || 'Ошибка скачивания');
       offlineIds.add(sid);
       downloadingIds.delete(sid);
-      await loadOfflineList();
-      if (!silent) toast(`✓ Сохранено офлайн: ${track.title}`, 'ok');
+      if (Number.isFinite(data.totalBytes)) offlineTotalBytes = data.totalBytes;
+      syncOfflineButtonsInDom();
+      if (!silent) {
+        scheduleOfflineListReload();
+        toast(`✓ Сохранено офлайн: ${track.title}`, 'ok');
+      }
       return { ok: true };
     } catch (err) {
       downloadingIds.delete(sid);
@@ -2183,6 +2223,7 @@
 
     batchOfflineRunning = false;
     setBatchBarsVisible(false);
+    await loadOfflineList();
     toast(batchOfflineCancel
       ? `Скачивание «${label}» остановлено: сохранено ${okCnt} трек.`
       : `«${label}» скачано офлайн! Сохранено: ${okCnt}${skipCnt ? `, пропущено DRM/недоступных: ${skipCnt}` : ''}`, 'ok');
@@ -2312,6 +2353,36 @@
       e.preventDefault();
     }
   });
+
+  // Mouse side buttons (Back = button 3 -> Prev track, Forward = button 4 -> Next track)
+  function handleMouseNav(e) {
+    if (e.button === 3) {
+      e.preventDefault();
+      e.stopPropagation();
+      consecutiveSkipCount = 0;
+      control('prev', { fromMediaKey: true });
+    } else if (e.button === 4) {
+      e.preventDefault();
+      e.stopPropagation();
+      consecutiveSkipCount = 0;
+      control('next', { fromMediaKey: true });
+    }
+  }
+  window.addEventListener('mousedown', (e) => {
+    if (e.button === 3 || e.button === 4) e.preventDefault();
+  }, true);
+  window.addEventListener('mouseup', handleMouseNav, true);
+  window.addEventListener('auxclick', (e) => {
+    if (e.button === 3 || e.button === 4) e.preventDefault();
+  }, true);
+  try {
+    history.pushState({ sb: 1 }, '', location.href);
+    window.addEventListener('popstate', () => {
+      history.pushState({ sb: 1 }, '', location.href);
+      consecutiveSkipCount = 0;
+      control('prev', { fromMediaKey: true });
+    });
+  } catch {}
 
   // Windows SMTC / MediaSession (media overlay + hardware media keys)
   let lastMsKey = '';

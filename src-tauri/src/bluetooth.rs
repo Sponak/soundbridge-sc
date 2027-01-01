@@ -37,6 +37,39 @@ impl BluetoothManager {
         *self.on_change.lock().await = Some(cb);
     }
 
+    /// Periodic A2DP status monitor: keeps bt-worker.ps1 checking connection health & auto-reopen
+    pub fn start_status_monitor(self: &Arc<Self>) {
+        let bt = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                let connected = {
+                    let st = bt.state.lock().await;
+                    st.status == "connected"
+                };
+                if !connected {
+                    continue;
+                }
+                if let Ok(res) = bt.send_cmd(json!({ "cmd": "status" })).await {
+                    let st_str = res.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                    if st_str == "disconnected" {
+                        let mut st = bt.state.lock().await;
+                        if st.status != "disconnected" {
+                            st.status = "disconnected".to_string();
+                            st.device_id = None;
+                            st.device_name = None;
+                            let snap = st.clone();
+                            drop(st);
+                            if let Some(cb) = bt.on_change.lock().await.clone() {
+                                cb(snap);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     pub async fn get_state(&self) -> BluetoothState {
         self.state.lock().await.clone()
     }

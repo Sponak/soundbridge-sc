@@ -110,6 +110,7 @@ fn resolve_paths(app: &AppHandle) -> (PathBuf, PathBuf, PathBuf) {
 
 fn create_or_show_widget(app: &AppHandle, ctx: &Arc<AppContext>) {
     if let Some(w) = app.get_webview_window("widget") {
+        let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_always_on_top(true);
         assert_window_topmost(&w);
@@ -119,9 +120,36 @@ fn create_or_show_widget(app: &AppHandle, ctx: &Arc<AppContext>) {
     ALLOW_WIDGET_CLOSE.store(false, Ordering::SeqCst);
     let url = Url::parse(&format!("http://127.0.0.1:{}/widget", PORT)).unwrap();
 
-    let mut builder = WebviewWindowBuilder::new(app, "widget", WebviewUrl::External(url))
+    // Compute safe LOGICAL coordinates clamped inside primary monitor (fixes DPI scaling off-screen bug!)
+    let (scale, work_w, work_h) = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| {
+            let sf = m.scale_factor();
+            let sz = m.size();
+            (sf, (sz.width as f64) / sf, (sz.height as f64) / sf)
+        })
+        .unwrap_or((1.0, 1920.0, 1080.0));
+
+    let w_logical = 368.0;
+    let h_logical = 132.0;
+    let mut lx = (work_w - w_logical - 20.0).max(20.0);
+    let mut ly = 20.0;
+
+    if let Some(pos) = ctx.get_widget_pos() {
+        let cand_x = (pos.x as f64) / scale;
+        let cand_y = (pos.y as f64) / scale;
+        if cand_x >= -40.0 && cand_y >= 0.0 && cand_x <= (work_w - 60.0) && cand_y <= (work_h - 60.0) {
+            lx = cand_x;
+            ly = cand_y;
+        }
+    }
+
+    let builder = WebviewWindowBuilder::new(app, "widget", WebviewUrl::External(url))
         .title("SoundBridge Widget")
-        .inner_size(368.0, 132.0)
+        .inner_size(w_logical, h_logical)
+        .position(lx, ly)
         .resizable(false)
         .decorations(false)
         .transparent(true)
@@ -132,49 +160,50 @@ fn create_or_show_widget(app: &AppHandle, ctx: &Arc<AppContext>) {
         .focused(false)
         .additional_browser_args(WEBVIEW_ARGS);
 
-    if let Some(pos) = ctx.get_widget_pos() {
-        if pos.x > -200 && pos.y > -100 && pos.x < 7000 && pos.y < 4000 {
-            builder = builder.position(pos.x as f64, pos.y as f64);
+    match builder.build() {
+        Ok(win) => {
+            let _ = win.show();
+            let _ = win.set_always_on_top(true);
+            assert_window_topmost(&win);
+
+            let ctx_ev = ctx.clone();
+            let win_ev = win.clone();
+            win.on_window_event(move |event| match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    if !IS_QUITTING.load(Ordering::SeqCst)
+                        && !ALLOW_WIDGET_CLOSE.load(Ordering::SeqCst)
+                    {
+                        api.prevent_close();
+                    }
+                }
+                WindowEvent::Moved(PhysicalPosition { x, y }) => {
+                    ctx_ev.set_widget_pos(*x, *y);
+                }
+                WindowEvent::Focused(false) => {
+                    let _ = win_ev.set_always_on_top(true);
+                    assert_window_topmost(&win_ev);
+                }
+                _ => {}
+            });
+
+            // Re-assert topmost gently so other windows never cover it
+            let app_timer = app.clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+                    let Some(w) = app_timer.get_webview_window("widget") else {
+                        break;
+                    };
+                    if w.is_visible().unwrap_or(false) {
+                        let _ = w.set_always_on_top(true);
+                        assert_window_topmost(&w);
+                    }
+                }
+            });
         }
-    }
-
-    if let Ok(win) = builder.build() {
-        let _ = win.set_always_on_top(true);
-        assert_window_topmost(&win);
-
-        let ctx_ev = ctx.clone();
-        let win_ev = win.clone();
-        win.on_window_event(move |event| match event {
-            WindowEvent::CloseRequested { api, .. } => {
-                if !IS_QUITTING.load(Ordering::SeqCst) && !ALLOW_WIDGET_CLOSE.load(Ordering::SeqCst)
-                {
-                    api.prevent_close();
-                }
-            }
-            WindowEvent::Moved(PhysicalPosition { x, y }) => {
-                ctx_ev.set_widget_pos(*x, *y);
-            }
-            WindowEvent::Focused(false) => {
-                let _ = win_ev.set_always_on_top(true);
-                assert_window_topmost(&win_ev);
-            }
-            _ => {}
-        });
-
-        // Re-assert topmost gently so other windows never cover it
-        let app_timer = app.clone();
-        tauri::async_runtime::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
-                let Some(w) = app_timer.get_webview_window("widget") else {
-                    break;
-                };
-                if w.is_visible().unwrap_or(false) {
-                    let _ = w.set_always_on_top(true);
-                    assert_window_topmost(&w);
-                }
-            }
-        });
+        Err(e) => {
+            let _ = std::fs::write(ctx.data_dir.join("widget-error.log"), format!("{:?}", e));
+        }
     }
 }
 
@@ -193,7 +222,8 @@ fn open_soundcloud_login(app: &AppHandle, ctx: Arc<AppContext>) {
         return;
     }
 
-    let auth_dir = ctx.data_dir.join("sc-auth-webview");
+    let gen = ctx.get_auth_profile_gen();
+    let auth_dir = ctx.data_dir.join(format!("sc-auth-webview-{}", gen));
     let _ = std::fs::create_dir_all(&auth_dir);
     let signin_url = Url::parse("https://soundcloud.com/signin").unwrap();
 
@@ -262,15 +292,57 @@ fn open_soundcloud_login(app: &AppHandle, ctx: Arc<AppContext>) {
     });
 }
 
+fn focus_existing_instance_if_running() -> bool {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    let addr: SocketAddr = ([127, 0, 0, 1], PORT).into();
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(250))
+    else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(400)));
+    let req = format!(
+        "POST /api/app/focus HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        PORT
+    );
+    if stream.write_all(req.as_bytes()).is_ok() {
+        let mut buf = [0u8; 64];
+        if let Ok(n) = stream.read(&mut buf) {
+            if n > 0 && String::from_utf8_lossy(&buf[..n]).contains("200") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn cleanup_old_auth_dirs(data_dir: &PathBuf, current_gen: u64) {
+    let keep = format!("sc-auth-webview-{}", current_gen);
+    if let Ok(rd) = std::fs::read_dir(data_dir) {
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name.starts_with("sc-auth-webview") && name != keep {
+                let _ = std::fs::remove_dir_all(ent.path());
+            }
+        }
+    }
+}
+
 fn main() {
+    // Single-instance guard: if SoundBridge is already running, focus its window and exit!
+    if focus_existing_instance_if_running() {
+        return;
+    }
+
     tauri::Builder::default()
         .setup(|app| {
             let handle = app.handle().clone();
             let (data_dir, uploads_dir, bt_script) = resolve_paths(&handle);
             let (tauri_tx, mut tauri_rx) = tokio::sync::mpsc::unbounded_channel::<TauriAction>();
-            let ctx = AppContext::new(data_dir, uploads_dir, bt_script, tauri_tx);
+            let ctx = AppContext::new(data_dir.clone(), uploads_dir, bt_script, tauri_tx);
+            cleanup_old_auth_dirs(&data_dir, ctx.get_auth_profile_gen());
 
-            // Hook Bluetooth state updates into WebSocket broadcasts
+            // Hook Bluetooth state updates + periodic A2DP status monitor
             {
                 let ctx_bt = ctx.clone();
                 tauri::async_runtime::spawn(async move {
@@ -282,8 +354,12 @@ fn main() {
                             c.broadcast_state(None);
                         }))
                         .await;
+                    ctx_bt.bt.start_status_monitor();
                 });
             }
+
+            // Check GitHub Releases for updates in background
+            server::start_update_checker(ctx.clone());
 
             // Start embedded Axum HTTP + WebSocket server on 0.0.0.0:3456 BEFORE opening UI!
             let router = build_router(ctx.clone());
@@ -375,6 +451,8 @@ fn main() {
                     "quit" => {
                         IS_QUITTING.store(true, Ordering::SeqCst);
                         ALLOW_WIDGET_CLOSE.store(true, Ordering::SeqCst);
+                        ctx_tray.persist_settings();
+                        ctx_tray.persist_last_session();
                         let c = ctx_tray.clone();
                         tauri::async_runtime::spawn(async move { c.bt.shutdown().await; });
                         app.exit(0);
@@ -439,6 +517,16 @@ fn main() {
             tauri::async_runtime::spawn(async move {
                 while let Some(action) = tauri_rx.recv().await {
                     match action {
+                        TauriAction::FocusMain => {
+                            let ah = app_actions.clone();
+                            let _ = app_actions.run_on_main_thread(move || {
+                                if let Some(w) = ah.get_webview_window("main") {
+                                    let _ = w.unminimize();
+                                    let _ = w.show();
+                                    let _ = w.set_focus();
+                                }
+                            });
+                        }
                         TauriAction::OpenLogin => {
                             let ah = app_actions.clone();
                             let c = ctx_actions.clone();
@@ -447,8 +535,8 @@ fn main() {
                             });
                         }
                         TauriAction::Logout => {
-                            let auth_dir = ctx_actions.data_dir.join("sc-auth-webview");
-                            let _ = std::fs::remove_dir_all(auth_dir);
+                            let new_gen = ctx_actions.bump_auth_profile_gen();
+                            cleanup_old_auth_dirs(&ctx_actions.data_dir, new_gen);
                         }
                         TauriAction::ToggleWidget(en) => {
                             let ah = app_actions.clone();
@@ -465,9 +553,35 @@ fn main() {
                         TauriAction::OpenExternal(url) => {
                             let _ = open::that(url);
                         }
+                        TauriAction::ApplyUpdate { download_url, release_ts } => {
+                            let c = ctx_actions.clone();
+                            let ah = app_actions.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let tmp_setup = std::env::temp_dir().join("SoundBridge-Setup-Update.exe");
+                                if let Ok(resp) = c.sc.http().get(&download_url).send().await {
+                                    if resp.status().is_success() {
+                                        if let Ok(bytes) = resp.bytes().await {
+                                            if bytes.len() > 500_000 && std::fs::write(&tmp_setup, &bytes).is_ok() {
+                                                c.set_applied_release_ts(release_ts);
+                                                c.persist_last_session();
+                                                IS_QUITTING.store(true, Ordering::SeqCst);
+                                                ALLOW_WIDGET_CLOSE.store(true, Ordering::SeqCst);
+                                                let _ = std::process::Command::new(&tmp_setup).spawn();
+                                                c.bt.shutdown().await;
+                                                ah.exit(0);
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                                // Fallback: open release page in browser if download failed
+                                let _ = open::that("https://github.com/kirillagut666/soundbridge-sc/releases/tag/windows-latest");
+                            });
+                        }
                         TauriAction::RestartApp => {
                             IS_QUITTING.store(true, Ordering::SeqCst);
                             ALLOW_WIDGET_CLOSE.store(true, Ordering::SeqCst);
+                            ctx_actions.persist_last_session();
                             app_actions.restart();
                         }
                     }
