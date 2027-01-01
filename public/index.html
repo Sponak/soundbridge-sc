@@ -116,7 +116,37 @@
 
           <div id="homeQuickLogged" class="hidden" style="margin-bottom:18px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
             <button class="btn btn-sc" id="homeShuffleAllLikesBtn" style="padding:10px 18px;">🔀 Перемешать ВСЕ любимые</button>
-            <button class="btn btn-wave" id="homeMyWaveBtn" style="padding:10px 18px;" title="Персональная волна по твоим любимым — при каждом нажатии новые треки!">🌊 Моя волна</button>
+            <div class="wave-btn-wrap" id="homeMyWaveWrap">
+              <button class="btn btn-wave" id="homeMyWaveBtn" style="padding:10px 18px;" title="Нажми для запуска или наведи для настройки «Моей волны»">
+                <span id="homeMyWaveLabel">🌊 Моя волна</span>
+                <span class="wave-btn-badge hidden" id="homeMyWaveBadge"></span>
+                <span class="wave-btn-caret" aria-hidden="true">▾</span>
+              </button>
+              <div class="wave-popover hidden" id="homeMyWavePopover" role="dialog" aria-label="Настройка Моей волны">
+                <div class="wave-pop-head">
+                  <span>🌊 Настройка «Моей волны»</span>
+                </div>
+                <div class="wave-pop-group">
+                  <div class="wave-pop-label">Режим подбора</div>
+                  <div class="wave-pop-grid wave-pop-grid-2" id="wavePopModeGrid">
+                    <button type="button" class="wave-pop-chip active" data-wave-mode="discovery">✨ Только новые</button>
+                    <button type="button" class="wave-pop-chip" data-wave-mode="mix">🔀 Микс + любимые</button>
+                  </div>
+                </div>
+                <div class="wave-pop-group">
+                  <div class="wave-pop-label">Настроение / жанр</div>
+                  <div class="wave-pop-grid wave-pop-grid-2" id="wavePopMoodGrid">
+                    <button type="button" class="wave-pop-chip active" data-wave-mood="all">🌊 Любой вайб</button>
+                    <button type="button" class="wave-pop-chip" data-wave-mood="chill">🌙 Чилл / Lo-Fi</button>
+                    <button type="button" class="wave-pop-chip" data-wave-mood="energy">⚡ Энергия / Phonk</button>
+                    <button type="button" class="wave-pop-chip" data-wave-mood="night">🚗 Ночной драйв</button>
+                    <button type="button" class="wave-pop-chip" data-wave-mood="rap">🎤 Рэп / Trap</button>
+                    <button type="button" class="wave-pop-chip" data-wave-mood="rock">🎸 Рок / Инди</button>
+                  </div>
+                </div>
+                <button type="button" class="btn btn-wave btn-sm wave-pop-launch" id="wavePopoverStartBtn">🌊 Запустить волну</button>
+              </div>
+            </div>
             <button class="btn" id="homeRefreshRecsBtn">↻ Обновить реки</button>
             <span id="homeShuffleHint" style="font-size:12.5px;color:var(--text-muted);"></span>
           </div>

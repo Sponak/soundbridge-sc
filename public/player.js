@@ -1970,8 +1970,11 @@
     if ($('settingsCrossfadeVal')) $('settingsCrossfadeVal').textContent = xf > 0 ? `${xf} сек` : 'Выкл';
 
     if ($('settingsNormalizeCheck')) $('settingsNormalizeCheck').checked = Boolean(state.normalizeVolume);
-    if ($('settingsWaveMode')) $('settingsWaveMode').value = state.waveMode || 'discovery';
-    if ($('settingsWaveMood')) $('settingsWaveMood').value = state.waveMood || 'all';
+    const waveMode = state.waveMode || 'discovery';
+    const waveMood = state.waveMood || 'all';
+    if ($('settingsWaveMode')) $('settingsWaveMode').value = waveMode;
+    if ($('settingsWaveMood')) $('settingsWaveMood').value = waveMood;
+    syncWavePopoverUi(waveMode, waveMood);
     if ($('settingsAutoStartCheck')) $('settingsAutoStartCheck').checked = Boolean(state.autoStart);
     if ($('settingsStartMinCheck')) {
       $('settingsStartMinCheck').checked = Boolean(state.startMinimized);
@@ -2020,12 +2023,121 @@
     const v = $('settingsNormalizeCheck').checked;
     savePreferences({ normalizeVolume: v }, v ? 'Нормализация громкости включена' : 'Нормализация громкости выключена');
   });
+  const WAVE_MOOD_SHORT_LABELS = {
+    all: '',
+    chill: '🌙 Чилл',
+    energy: '⚡ Энергия',
+    night: '🚗 Драйв',
+    rap: '🎤 Рэп',
+    rock: '🎸 Рок',
+  };
+
+  function syncWavePopoverUi(mode, mood) {
+    const m = mode || 'discovery';
+    const v = mood || 'all';
+    document.querySelectorAll('#wavePopModeGrid .wave-pop-chip').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.waveMode === m);
+    });
+    document.querySelectorAll('#wavePopMoodGrid .wave-pop-chip').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.waveMood === v);
+    });
+    const badge = $('homeMyWaveBadge');
+    if (badge) {
+      const parts = [];
+      if (m === 'mix') parts.push('Микс');
+      if (WAVE_MOOD_SHORT_LABELS[v]) parts.push(WAVE_MOOD_SHORT_LABELS[v]);
+      if (parts.length) {
+        badge.textContent = parts.join(' · ');
+        badge.classList.remove('hidden');
+      } else {
+        badge.textContent = '';
+        badge.classList.add('hidden');
+      }
+    }
+  }
+
+  let wavePopCloseTimer = null;
+  function openWavePopover() {
+    if (wavePopCloseTimer) {
+      clearTimeout(wavePopCloseTimer);
+      wavePopCloseTimer = null;
+    }
+    const wrap = $('homeMyWaveWrap');
+    const pop = $('homeMyWavePopover');
+    if (!wrap || !pop) return;
+    pop.style.left = '0px';
+    pop.style.right = 'auto';
+    pop.classList.remove('hidden');
+    wrap.classList.add('open');
+    const rect = pop.getBoundingClientRect();
+    if (rect.right > window.innerWidth - 14) {
+      const shift = Math.min(rect.right - (window.innerWidth - 14), rect.left - 14);
+      if (shift > 0) pop.style.left = `${-Math.round(shift)}px`;
+    }
+  }
+
+  function closeWavePopover(immediate = false) {
+    if (wavePopCloseTimer) {
+      clearTimeout(wavePopCloseTimer);
+      wavePopCloseTimer = null;
+    }
+    const doClose = () => {
+      $('homeMyWavePopover')?.classList.add('hidden');
+      $('homeMyWaveWrap')?.classList.remove('open');
+    };
+    if (immediate) doClose();
+    else wavePopCloseTimer = setTimeout(doClose, 200);
+  }
+
+  $('homeMyWaveWrap')?.addEventListener('mouseenter', openWavePopover);
+  $('homeMyWaveWrap')?.addEventListener('mouseleave', () => closeWavePopover(false));
+  $('homeMyWavePopover')?.addEventListener('mouseenter', openWavePopover);
+  $('homeMyWavePopover')?.addEventListener('mouseleave', () => closeWavePopover(false));
+  document.addEventListener('click', (e) => {
+    const wrap = $('homeMyWaveWrap');
+    if (wrap && !wrap.contains(e.target)) closeWavePopover(true);
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeWavePopover(true);
+  });
+
+  let pendingWavePrefSave = Promise.resolve();
+
+  $('wavePopModeGrid')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('.wave-pop-chip[data-wave-mode]');
+    if (!btn) return;
+    const v = btn.dataset.waveMode;
+    if (state) state.waveMode = v;
+    if ($('settingsWaveMode')) $('settingsWaveMode').value = v;
+    syncWavePopoverUi(v, state?.waveMood || $('settingsWaveMood')?.value || 'all');
+    pendingWavePrefSave = savePreferences({ waveMode: v }, v === 'mix' ? 'Волна: микс новых + любимых' : 'Волна: только новые открытия');
+  });
+
+  $('wavePopMoodGrid')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('.wave-pop-chip[data-wave-mood]');
+    if (!btn) return;
+    const v = btn.dataset.waveMood;
+    if (state) state.waveMood = v;
+    if ($('settingsWaveMood')) $('settingsWaveMood').value = v;
+    syncWavePopoverUi(state?.waveMode || $('settingsWaveMode')?.value || 'discovery', v);
+    pendingWavePrefSave = savePreferences({ waveMood: v }, 'Вайб «Моей волны» обновлён!');
+  });
+
+  $('wavePopoverStartBtn')?.addEventListener('click', () => {
+    closeWavePopover(true);
+    startMyWave();
+  });
+
   $('settingsWaveMode')?.addEventListener('change', () => {
     const v = $('settingsWaveMode').value;
+    if (state) state.waveMode = v;
+    syncWavePopoverUi(v, state?.waveMood || $('settingsWaveMood')?.value || 'all');
     savePreferences({ waveMode: v }, v === 'mix' ? 'Волна: микс новых + любимых' : 'Волна: только новые открытия');
   });
   $('settingsWaveMood')?.addEventListener('change', () => {
     const v = $('settingsWaveMood').value;
+    if (state) state.waveMood = v;
+    syncWavePopoverUi(state?.waveMode || $('settingsWaveMode')?.value || 'discovery', v);
     savePreferences({ waveMood: v }, 'Вайб «Моей волны» обновлён — нажми «🌊 Моя волна»!');
   });
   $('settingsAutoStartCheck')?.addEventListener('change', () => {
@@ -3149,13 +3261,14 @@
       return triggerLogin();
     }
     if (myWaveLoading) return;
+    closeWavePopover(true);
     myWaveLoading = true;
     const btn = $('homeMyWaveBtn');
-    if (btn) {
-      btn.disabled = true;
-      btn.textContent = '🌊 Собираю волну...';
-    }
+    const lbl = $('homeMyWaveLabel');
+    if (btn) btn.disabled = true;
+    if (lbl) lbl.textContent = '🌊 Собираю волну...';
     try {
+      await pendingWavePrefSave;
       const res = await fetch('/api/sc/my-wave', { method: 'POST' });
       const data = await res.json();
       if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось собрать волну');
@@ -3180,10 +3293,8 @@
       toast(err.message, 'err');
     } finally {
       myWaveLoading = false;
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = '🌊 Моя волна';
-      }
+      if (btn) btn.disabled = false;
+      if (lbl) lbl.textContent = '🌊 Моя волна';
     }
   }
 
