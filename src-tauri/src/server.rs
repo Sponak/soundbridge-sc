@@ -1550,7 +1550,7 @@ async fn api_app_update(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
 
 /// Checks GitHub Releases (`windows-latest`) in the background so the "🔄 Обновить" button appears automatically!
 pub fn start_update_checker(ctx: Arc<AppContext>) {
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         let exe_mtime_sec = std::env::current_exe()
             .ok()
             .and_then(|p| fs::metadata(p).ok())
