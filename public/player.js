@@ -1224,7 +1224,13 @@
 
     // Account & Profile Dropdown UI
     const u = state.scUser;
-    $('appUpdateBtn')?.classList.toggle('hidden', !state.updateAvailable?.available);
+    const hasUpdate = Boolean(state.updateAvailable?.available);
+    $('appUpdateBtn')?.classList.toggle('hidden', !hasUpdate);
+    $('settingsApplyUpdateBtn')?.classList.toggle('hidden', !hasUpdate);
+    if (hasUpdate && $('settingsUpdateStatus')) {
+      $('settingsUpdateStatus').textContent = '✨ Доступно обновление!';
+      $('settingsUpdateStatus').style.color = '#4ade80';
+    }
     if (state.accentColor && state.accentColor.toLowerCase() !== currentAccentHex.toLowerCase()) {
       applyAccentColor(state.accentColor);
     }
@@ -2613,8 +2619,9 @@
     openDrawer('drawer-eq');
   });
 
-  $('appUpdateBtn')?.addEventListener('click', async () => {
-    const btn = $('appUpdateBtn');
+  async function triggerAppUpdate(btn) {
+    if (!btn) return;
+    const origText = btn.textContent;
     btn.disabled = true;
     btn.textContent = '⏳ Обновляю...';
     try {
@@ -2632,7 +2639,53 @@
         toast('Перезапускаю SoundBridge с обновлением...', 'ok');
       }
     } catch {
+      btn.disabled = false;
+      btn.textContent = origText;
       location.reload();
+    }
+  }
+
+  $('appUpdateBtn')?.addEventListener('click', () => triggerAppUpdate($('appUpdateBtn')));
+  $('settingsApplyUpdateBtn')?.addEventListener('click', () => triggerAppUpdate($('settingsApplyUpdateBtn')));
+
+  $('settingsCheckUpdateBtn')?.addEventListener('click', async () => {
+    const btn = $('settingsCheckUpdateBtn');
+    const stEl = $('settingsUpdateStatus');
+    if (!btn) return;
+    btn.disabled = true;
+    btn.textContent = '⏳ Проверяю...';
+    if (stEl) {
+      stEl.textContent = 'Проверяю GitHub...';
+      stEl.style.color = 'var(--text-muted)';
+    }
+    try {
+      const res = await fetch('/api/app/check-update', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось проверить обновления');
+      if (data.available) {
+        if (stEl) {
+          stEl.textContent = '✨ Доступно обновление!';
+          stEl.style.color = '#4ade80';
+        }
+        $('settingsApplyUpdateBtn')?.classList.remove('hidden');
+        $('appUpdateBtn')?.classList.remove('hidden');
+        toast('✨ Найдено свежее обновление SoundBridge! Нажми «Установить» или «🔄 Обновить».', 'ok');
+      } else {
+        if (stEl) {
+          stEl.textContent = '✓ Последняя версия';
+          stEl.style.color = '#86efac';
+        }
+        toast('✓ У тебя уже установлена самая свежая версия SoundBridge!', 'ok');
+      }
+    } catch (err) {
+      if (stEl) {
+        stEl.textContent = 'Ошибка проверки';
+        stEl.style.color = '#fca5a5';
+      }
+      toast(err.message, 'err');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '🔍 Проверить обновления';
     }
   });
 

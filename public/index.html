@@ -524,6 +524,16 @@
             <option value="quit">Закрывать приложение полностью</option>
           </select>
         </div>
+        <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:7px;">
+            <span style="font-size:12px;font-weight:700;color:var(--text);">🔄 Обновления SoundBridge</span>
+            <span id="settingsUpdateStatus" style="font-size:11.5px;color:var(--text-muted);">Не проверялось</span>
+          </div>
+          <div class="oauth-btn-row">
+            <button type="button" class="btn btn-sm" id="settingsCheckUpdateBtn" style="flex:1;justify-content:center;">🔍 Проверить обновления</button>
+            <button type="button" class="btn btn-sc btn-sm hidden" id="settingsApplyUpdateBtn" style="flex:1;justify-content:center;">🔄 Установить</button>
+          </div>
+        </div>
       </div>
 
       <div class="settings-section">

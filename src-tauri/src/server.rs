@@ -2840,83 +2840,118 @@ async fn api_app_update(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
     Json(json!({ "ok": true, "mode": "restart" }))
 }
 
+async fn check_github_update_now(ctx: &Arc<AppContext>, notify_ws: bool) -> Result<(bool, String), String> {
+    let exe_mtime_sec = std::env::current_exe()
+        .ok()
+        .and_then(|p| fs::metadata(p).ok())
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let api_url = "https://api.github.com/repos/kirillagut666/soundbridge-sc/releases/tags/windows-latest";
+    let resp = ctx
+        .sc
+        .http()
+        .get(api_url)
+        .header(header::USER_AGENT, "SoundBridge-Updater")
+        .header(header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|_| "Не удалось связаться с GitHub (проверь интернет)".to_string())?;
+
+    if !resp.status().is_success() {
+        return Err(format!("GitHub вернул статус {}", resp.status().as_u16()));
+    }
+
+    let rel = resp
+        .json::<Value>()
+        .await
+        .map_err(|_| "Не удалось разобрать ответ GitHub Releases".to_string())?;
+
+    let assets = rel
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .ok_or_else(|| "В релизе пока нет установочных файлов".to_string())?;
+
+    let setup_asset = assets
+        .iter()
+        .find(|a| a.get("name").and_then(|n| n.as_str()) == Some("SoundBridge-Setup.exe"))
+        .ok_or_else(|| "Файл SoundBridge-Setup.exe ещё собирается на GitHub".to_string())?;
+
+    let dl_url = setup_asset
+        .get("browser_download_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let updated_at = setup_asset
+        .get("updated_at")
+        .or_else(|| rel.get("published_at"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    if dl_url.is_empty() || updated_at.is_empty() {
+        return Err("Некорректные данные релиза GitHub".to_string());
+    }
+
+    let already_applied = ctx
+        .saved_settings
+        .lock()
+        .unwrap()
+        .last_release_tag_ts
+        == updated_at;
+    let rel_epoch = parse_iso8601_utc(&updated_at).unwrap_or(0);
+
+    if !already_applied && rel_epoch > exe_mtime_sec.saturating_add(120) {
+        let became_avail = {
+            let mut st = ctx.state.lock().unwrap();
+            let was = st.update_available.available;
+            st.update_available = UpdateInfo {
+                available: true,
+                needs_restart: true,
+                detected_at: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0),
+                download_url: dl_url,
+                release_ts: updated_at.clone(),
+            };
+            !was
+        };
+        if notify_ws && became_avail {
+            ctx.broadcast_state(Some(json!({ "kind": "update_available" })));
+        } else if !notify_ws {
+            ctx.broadcast_state(None);
+        }
+        return Ok((true, updated_at));
+    }
+
+    Ok((false, updated_at))
+}
+
+async fn api_app_check_update(State(ctx): State<Arc<AppContext>>) -> Response {
+    match check_github_update_now(&ctx, false).await {
+        Ok((available, release_ts)) => Json(json!({
+            "ok": true,
+            "available": available,
+            "releaseTs": release_ts
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
 /// Checks GitHub Releases (`windows-latest`) in the background so the "🔄 Обновить" button appears automatically!
 pub fn start_update_checker(ctx: Arc<AppContext>) {
     tauri::async_runtime::spawn(async move {
-        let exe_mtime_sec = std::env::current_exe()
-            .ok()
-            .and_then(|p| fs::metadata(p).ok())
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-
         tokio::time::sleep(std::time::Duration::from_secs(6)).await;
         loop {
-            let api_url = "https://api.github.com/repos/kirillagut666/soundbridge-sc/releases/tags/windows-latest";
-            if let Ok(resp) = ctx
-                .sc
-                .http()
-                .get(api_url)
-                .header(header::USER_AGENT, "SoundBridge-Updater")
-                .header(header::ACCEPT, "application/vnd.github+json")
-                .send()
-                .await
-            {
-                if resp.status().is_success() {
-                    if let Ok(rel) = resp.json::<Value>().await {
-                        if let Some(assets) = rel.get("assets").and_then(|a| a.as_array()) {
-                            let setup_asset = assets.iter().find(|a| {
-                                a.get("name").and_then(|n| n.as_str()) == Some("SoundBridge-Setup.exe")
-                            });
-                            if let Some(asset) = setup_asset {
-                                let dl_url = asset
-                                    .get("browser_download_url")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                let updated_at = asset
-                                    .get("updated_at")
-                                    .or_else(|| rel.get("published_at"))
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-
-                                if !dl_url.is_empty() && !updated_at.is_empty() {
-                                    let already_applied = ctx
-                                        .saved_settings
-                                        .lock()
-                                        .unwrap()
-                                        .last_release_tag_ts
-                                        == updated_at;
-                                    let rel_epoch = parse_iso8601_utc(&updated_at).unwrap_or(0);
-                                    // Trigger update button if GitHub release is >2 min newer than local exe & not already applied
-                                    if !already_applied && rel_epoch > exe_mtime_sec.saturating_add(120) {
-                                        let became_avail = {
-                                            let mut st = ctx.state.lock().unwrap();
-                                            let was = st.update_available.available;
-                                            st.update_available = UpdateInfo {
-                                                available: true,
-                                                needs_restart: true,
-                                                detected_at: std::time::SystemTime::now()
-                                                    .duration_since(std::time::UNIX_EPOCH)
-                                                    .map(|d| d.as_millis() as u64)
-                                                    .unwrap_or(0),
-                                                download_url: dl_url,
-                                                release_ts: updated_at,
-                                            };
-                                            !was
-                                        };
-                                        if became_avail {
-                                            ctx.broadcast_state(Some(json!({ "kind": "update_available" })));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            let _ = check_github_update_now(&ctx, true).await;
             tokio::time::sleep(std::time::Duration::from_secs(15 * 60)).await;
         }
     });
@@ -3207,6 +3242,7 @@ pub fn build_router(ctx: Arc<AppContext>) -> Router {
         .route("/api/bug-report", post(api_bug_report).layer(DefaultBodyLimit::max(60 * 1024 * 1024)))
         .route("/api/bug-report/open-folder", post(api_bug_report_open_folder))
         .route("/api/app/focus", post(api_app_focus))
+        .route("/api/app/check-update", post(api_app_check_update))
         .route("/api/app/update", post(api_app_update))
         .route("/api/library", get(api_library))
         .route("/api/upload", post(api_upload).layer(DefaultBodyLimit::max(150 * 1024 * 1024)))
