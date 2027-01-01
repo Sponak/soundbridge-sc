@@ -1,5 +1,5 @@
 use crate::bluetooth::BluetoothManager;
-use crate::models::{EqState, LastSession, PlayerState, SavedSettings, Track, UpdateInfo, WidgetPos};
+use crate::models::{CustomEqPreset, EqState, LastSession, PlayerState, SavedSettings, Track, UpdateInfo, WidgetPos};
 use crate::offline::OfflineManager;
 use crate::shuffle::SmartShuffleManager;
 use crate::soundcloud::{SoundCloudClient, UA};
@@ -46,6 +46,7 @@ pub enum TauriAction {
     OpenSoundCloudTrack { url: String, title: String },
     Logout,
     ToggleWidget(bool),
+    UpdateWidgetTopmost(bool),
     DragWidget,
     OpenExternal(String),
     ApplyUpdate { download_url: String, release_ts: String },
@@ -72,6 +73,7 @@ pub struct AppContext {
     pub clients: Mutex<HashMap<u64, String>>, // client_id -> role
     pub client_seq: AtomicU64,
     pub wave_extending: AtomicBool,
+    pub sleep_timer_seq: AtomicU64,
     pub tauri_tx: tokio::sync::mpsc::UnboundedSender<TauriAction>,
 }
 
@@ -128,7 +130,12 @@ impl AppContext {
 
         let sc = Arc::new(SoundCloudClient::new(&data_dir));
         let shuffle = Arc::new(SmartShuffleManager::new(&data_dir));
-        let offline = Arc::new(OfflineManager::new(&data_dir));
+        let resolved_offline_dir = if !saved.offline_dir.trim().is_empty() {
+            PathBuf::from(saved.offline_dir.trim())
+        } else {
+            data_dir.join("offline")
+        };
+        let offline = Arc::new(OfflineManager::new_with_dir(resolved_offline_dir.clone()));
         let bt = Arc::new(BluetoothManager::new(bt_script));
 
         let (init_q, init_ctx_title, init_idx, init_pos, init_dur) = if let Some(s) = restored {
@@ -155,7 +162,27 @@ impl AppContext {
             },
             sink_id: saved.sink_id.clone(),
             widget_enabled: saved.widget_enabled,
+            widget_opacity: saved.widget_opacity.clamp(40, 100),
+            widget_always_on_top: saved.widget_always_on_top,
             accent_color: sanitize_hex_color(&saved.accent_color),
+            auto_start: saved.auto_start,
+            start_minimized: saved.start_minimized,
+            close_to_tray: saved.close_to_tray,
+            crossfade_sec: saved.crossfade_sec.min(6),
+            normalize_volume: saved.normalize_volume,
+            wave_mode: if saved.wave_mode == "mix" {
+                "mix".to_string()
+            } else {
+                "discovery".to_string()
+            },
+            wave_mood: if ["all", "chill", "energy", "night", "rap", "rock"].contains(&saved.wave_mood.as_str()) {
+                saved.wave_mood.clone()
+            } else {
+                "all".to_string()
+            },
+            offline_dir: resolved_offline_dir.to_string_lossy().to_string(),
+            sleep_timer_end_ms: 0,
+            custom_eq_presets: saved.custom_eq_presets.clone(),
             bass_boost: 0,
             eq,
             pc_connected: false,
@@ -190,6 +217,7 @@ impl AppContext {
             clients: Mutex::new(HashMap::new()),
             client_seq: AtomicU64::new(1),
             wave_extending: AtomicBool::new(false),
+            sleep_timer_seq: AtomicU64::new(0),
             tauri_tx,
         })
     }
@@ -204,10 +232,29 @@ impl AppContext {
         sv.repeat = st.repeat.clone();
         sv.sink_id = st.sink_id.clone();
         sv.widget_enabled = st.widget_enabled;
+        sv.widget_opacity = st.widget_opacity.clamp(40, 100);
+        sv.widget_always_on_top = st.widget_always_on_top;
         sv.accent_color = st.accent_color.clone();
+        sv.auto_start = st.auto_start;
+        sv.start_minimized = st.start_minimized;
+        sv.close_to_tray = st.close_to_tray;
+        sv.crossfade_sec = st.crossfade_sec.min(6);
+        sv.normalize_volume = st.normalize_volume;
+        sv.wave_mode = st.wave_mode.clone();
+        sv.wave_mood = st.wave_mood.clone();
+        sv.offline_dir = st.offline_dir.clone();
+        sv.custom_eq_presets = st.custom_eq_presets.clone();
         if let Ok(json) = serde_json::to_string_pretty(&*sv) {
             let _ = fs::write(&self.settings_file, json);
         }
+    }
+
+    pub fn get_close_to_tray(&self) -> bool {
+        self.state.lock().unwrap().close_to_tray
+    }
+
+    pub fn get_widget_always_on_top(&self) -> bool {
+        self.state.lock().unwrap().widget_always_on_top
     }
 
     pub fn set_widget_pos(&self, x: i32, y: i32) {
@@ -510,7 +557,11 @@ impl AppContext {
         }
         let ctx = self.clone();
         tauri::async_runtime::spawn(async move {
-            let res = ctx.sc.generate_my_wave().await;
+            let (w_mode, w_mood) = {
+                let st = ctx.state.lock().unwrap();
+                (st.wave_mode.clone(), st.wave_mood.clone())
+            };
+            let res = ctx.sc.generate_my_wave(&w_mode, &w_mood).await;
             ctx.wave_extending.store(false, Ordering::SeqCst);
             let Ok((new_tracks, _)) = res else {
                 return;
@@ -1320,7 +1371,11 @@ async fn api_sc_recs(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
 }
 
 async fn api_sc_my_wave(State(ctx): State<Arc<AppContext>>) -> Response {
-    match ctx.sc.generate_my_wave().await {
+    let (w_mode, w_mood) = {
+        let st = ctx.state.lock().unwrap();
+        (st.wave_mode.clone(), st.wave_mood.clone())
+    };
+    match ctx.sc.generate_my_wave(&w_mode, &w_mood).await {
         Ok((tracks, seed_artists)) => {
             let cnt = tracks.len();
             ctx.replace_queue_and_play(
@@ -1858,6 +1913,318 @@ async fn api_settings_theme(State(ctx): State<Arc<AppContext>>, Json(body): Json
     ctx.persist_settings();
     ctx.broadcast_state(Some(json!({ "kind": "theme_changed", "accentColor": color })));
     Json(json!({ "ok": true, "accentColor": color }))
+}
+
+#[cfg(windows)]
+fn apply_windows_autostart(enabled: bool, minimized: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    if enabled {
+        let exe = std::env::current_exe()
+            .map_err(|e| e.to_string())?
+            .to_string_lossy()
+            .to_string();
+        let val = if minimized {
+            format!("\"{}\" --minimized", exe)
+        } else {
+            format!("\"{}\"", exe)
+        };
+        let status = std::process::Command::new("reg.exe")
+            .args(["add", key, "/v", "SoundBridge", "/t", "REG_SZ", "/d", &val, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err("Не удалось записать автозапуск в реестр Windows".to_string());
+        }
+    } else {
+        let _ = std::process::Command::new("reg.exe")
+            .args(["delete", key, "/v", "SoundBridge", "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn apply_windows_autostart(_enabled: bool, _minimized: bool) -> Result<(), String> {
+    Ok(())
+}
+
+async fn api_settings_preferences(
+    State(ctx): State<Arc<AppContext>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let mut autostart_changed = false;
+    let mut topmost_changed: Option<bool> = None;
+    let (auto_start_val, start_min_val) = {
+        let mut st = ctx.state.lock().unwrap();
+        if let Some(v) = body.get("autoStart").and_then(|x| x.as_bool()) {
+            st.auto_start = v;
+            autostart_changed = true;
+        }
+        if let Some(v) = body.get("startMinimized").and_then(|x| x.as_bool()) {
+            st.start_minimized = v;
+            autostart_changed = true;
+        }
+        if let Some(v) = body.get("closeToTray").and_then(|x| x.as_bool()) {
+            st.close_to_tray = v;
+        }
+        if let Some(v) = body.get("widgetOpacity").and_then(|x| x.as_u64()) {
+            st.widget_opacity = (v as u8).clamp(40, 100);
+        }
+        if let Some(v) = body.get("widgetAlwaysOnTop").and_then(|x| x.as_bool()) {
+            st.widget_always_on_top = v;
+            topmost_changed = Some(v);
+        }
+        if let Some(v) = body.get("crossfadeSec").and_then(|x| x.as_u64()) {
+            st.crossfade_sec = (v as u8).min(6);
+        }
+        if let Some(v) = body.get("normalizeVolume").and_then(|x| x.as_bool()) {
+            st.normalize_volume = v;
+        }
+        if let Some(v) = body.get("waveMode").and_then(|x| x.as_str()) {
+            if v == "discovery" || v == "mix" {
+                st.wave_mode = v.to_string();
+            }
+        }
+        if let Some(v) = body.get("waveMood").and_then(|x| x.as_str()) {
+            if ["all", "chill", "energy", "night", "rap", "rock"].contains(&v) {
+                st.wave_mood = v.to_string();
+            }
+        }
+        (st.auto_start, st.start_minimized)
+    };
+
+    if autostart_changed {
+        if let Err(e) = apply_windows_autostart(auto_start_val, start_min_val) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response();
+        }
+    }
+    if let Some(tm) = topmost_changed {
+        let _ = ctx.tauri_tx.send(TauriAction::UpdateWidgetTopmost(tm));
+    }
+    ctx.persist_settings();
+    ctx.broadcast_state(Some(json!({ "kind": "settings_changed" })));
+    Json(json!({ "ok": true })).into_response()
+}
+
+fn dir_size_bytes(dir: &PathBuf) -> u64 {
+    let mut sum = 0u64;
+    if let Ok(rd) = fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                sum = sum.saturating_add(dir_size_bytes(&p));
+            } else if let Ok(md) = ent.metadata() {
+                sum = sum.saturating_add(md.len());
+            }
+        }
+    }
+    sum
+}
+
+async fn api_settings_storage(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
+    let (_, offline_bytes, ids) = ctx.offline.list_tracks();
+    let default_dir = ctx.data_dir.join("offline").to_string_lossy().to_string();
+    let cur_dir = ctx.offline.get_dir().to_string_lossy().to_string();
+    let bug_bytes = dir_size_bytes(&ctx.data_dir.join("bug-reports"));
+    let ram_cache_bytes = ctx.sc.proxy_cache_bytes() as u64;
+    Json(json!({
+        "offlineDir": cur_dir,
+        "defaultOfflineDir": default_dir,
+        "offlineCount": ids.len(),
+        "offlineBytes": offline_bytes,
+        "cacheBytes": ram_cache_bytes.saturating_add(bug_bytes),
+    }))
+}
+
+#[cfg(windows)]
+fn pick_folder_dialog_windows(initial_dir: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let safe_init = initial_dir.replace('\'', "''");
+    let script = format!(
+        "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Выбери папку для офлайн-треков SoundBridge'; $d.SelectedPath = '{}'; if ($d.ShowDialog() -eq 'OK') {{ [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $d.SelectedPath }}",
+        safe_init
+    );
+    let out = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-STA", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if picked.is_empty() { None } else { Some(picked) }
+}
+
+#[cfg(not(windows))]
+fn pick_folder_dialog_windows(_initial_dir: &str) -> Option<String> {
+    None
+}
+
+async fn api_settings_offline_dir(
+    State(ctx): State<Arc<AppContext>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let target_dir = if body.get("reset").and_then(|v| v.as_bool()).unwrap_or(false) {
+        ctx.data_dir.join("offline")
+    } else if body.get("pick").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let cur = ctx.offline.get_dir().to_string_lossy().to_string();
+        let picked = tokio::task::spawn_blocking(move || pick_folder_dialog_windows(&cur))
+            .await
+            .ok()
+            .flatten();
+        let Some(p) = picked else {
+            return Json(json!({ "ok": false, "canceled": true })).into_response();
+        };
+        PathBuf::from(p)
+    } else {
+        let raw = body.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if raw.is_empty() {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "Укажи путь к папке" }))).into_response();
+        }
+        PathBuf::from(raw)
+    };
+
+    match ctx.offline.set_dir(target_dir.clone()) {
+        Ok(cnt) => {
+            let dir_str = target_dir.to_string_lossy().to_string();
+            {
+                let mut st = ctx.state.lock().unwrap();
+                st.offline_dir = dir_str.clone();
+                st.offline_count = cnt;
+            }
+            ctx.persist_settings();
+            ctx.broadcast_state(Some(json!({ "kind": "offline_changed" })));
+            Json(json!({ "ok": true, "offlineDir": dir_str, "offlineCount": cnt })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn api_settings_open_offline_dir(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
+    let dir = ctx.offline.get_dir();
+    let _ = fs::create_dir_all(&dir);
+    let _ = open::that(dir);
+    Json(json!({ "ok": true }))
+}
+
+async fn api_settings_clear_cache(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
+    let mut freed = ctx.sc.clear_runtime_caches() as u64;
+    let bug_dir = ctx.data_dir.join("bug-reports");
+    if bug_dir.exists() {
+        freed = freed.saturating_add(dir_size_bytes(&bug_dir));
+        let _ = fs::remove_dir_all(&bug_dir);
+    }
+    Json(json!({ "ok": true, "freedBytes": freed }))
+}
+
+async fn api_sleep_timer(
+    State(ctx): State<Arc<AppContext>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let minutes = body.get("minutes").and_then(|v| v.as_u64()).unwrap_or(0).min(240);
+    let seq = ctx.sleep_timer_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let end_ms = if minutes == 0 {
+        0
+    } else {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+            .saturating_add(minutes * 60 * 1000)
+    };
+    ctx.state.lock().unwrap().sleep_timer_end_ms = end_ms;
+    ctx.broadcast_state(Some(json!({ "kind": "sleep_timer_changed", "endMs": end_ms })));
+
+    if minutes > 0 {
+        let c = ctx.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(minutes * 60)).await;
+            if c.sleep_timer_seq.load(Ordering::SeqCst) != seq {
+                return;
+            }
+            {
+                let mut st = c.state.lock().unwrap();
+                st.sleep_timer_end_ms = 0;
+                st.is_playing = false;
+            }
+            c.broadcast_state(Some(json!({ "kind": "sleep_timer_fired" })));
+            c.broadcast_command("pause", json!({}));
+        });
+    }
+
+    Json(json!({ "ok": true, "endMs": end_ms }))
+}
+
+async fn api_eq_preset_save(
+    State(ctx): State<Arc<AppContext>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let name = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(28)
+        .collect::<String>();
+    if name.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "Введи название пресета" }))).into_response();
+    }
+    let Some(arr) = body.get("bands").and_then(|v| v.as_array()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "Нужны 10 полос эквалайзера" }))).into_response();
+    };
+    if arr.len() != 10 {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "Нужны 10 полос эквалайзера" }))).into_response();
+    }
+    let bands: Vec<f64> = arr
+        .iter()
+        .map(|x| x.as_f64().unwrap_or(0.0).clamp(-12.0, 12.0))
+        .collect();
+    let id = body
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| format!("usr-{:08x}", rand::random::<u32>()));
+
+    let preset = CustomEqPreset {
+        id: id.clone(),
+        name,
+        bands,
+    };
+
+    let list = {
+        let mut st = ctx.state.lock().unwrap();
+        if let Some(existing) = st.custom_eq_presets.iter_mut().find(|p| p.id == id) {
+            *existing = preset.clone();
+        } else {
+            if st.custom_eq_presets.len() >= 16 {
+                st.custom_eq_presets.remove(0);
+            }
+            st.custom_eq_presets.push(preset.clone());
+        }
+        st.custom_eq_presets.clone()
+    };
+    ctx.persist_settings();
+    ctx.broadcast_state(Some(json!({ "kind": "eq_presets_changed" })));
+    Json(json!({ "ok": true, "preset": preset, "presets": list })).into_response()
+}
+
+async fn api_eq_preset_delete(
+    State(ctx): State<Arc<AppContext>>,
+    Path(id): Path<String>,
+) -> Json<Value> {
+    let list = {
+        let mut st = ctx.state.lock().unwrap();
+        st.custom_eq_presets.retain(|p| p.id != id);
+        st.custom_eq_presets.clone()
+    };
+    ctx.persist_settings();
+    ctx.broadcast_state(Some(json!({ "kind": "eq_presets_changed" })));
+    Json(json!({ "ok": true, "presets": list }))
 }
 
 async fn api_widget_toggle(State(ctx): State<Arc<AppContext>>, body: Option<Json<Value>>) -> Json<Value> {
@@ -2418,6 +2785,14 @@ pub fn build_router(ctx: Arc<AppContext>) -> Router {
         .route("/api/offline/artwork/:id", get(api_offline_artwork))
         .route("/api/settings/sink", post(api_settings_sink))
         .route("/api/settings/theme", post(api_settings_theme))
+        .route("/api/settings/preferences", post(api_settings_preferences))
+        .route("/api/settings/storage", get(api_settings_storage))
+        .route("/api/settings/offline-dir", post(api_settings_offline_dir))
+        .route("/api/settings/open-offline-dir", post(api_settings_open_offline_dir))
+        .route("/api/settings/clear-cache", post(api_settings_clear_cache))
+        .route("/api/sleep-timer", post(api_sleep_timer))
+        .route("/api/settings/eq-presets", post(api_eq_preset_save))
+        .route("/api/settings/eq-presets/:id", delete(api_eq_preset_delete))
         .route("/api/widget/toggle", post(api_widget_toggle))
         .route("/api/widget/drag", post(api_widget_drag))
         .route("/api/open-external", post(api_open_external))

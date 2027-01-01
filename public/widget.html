@@ -22,20 +22,22 @@
     }
     .widget-card {
       position: relative;
-      width: calc(100% - 10px);
-      height: calc(100% - 10px);
-      margin: 5px;
+      width: 100%;
+      height: 100%;
+      margin: 0;
       padding: 10px 13px 11px;
       border-radius: 14px;
       background: rgba(16, 16, 20, 0.94);
-      border: 1px solid rgba(var(--sc-rgb), 0.48);
-      box-shadow: 0 8px 22px rgba(0, 0, 0, 0.65);
+      border: 1px solid rgba(var(--sc-rgb), 0.52);
+      box-shadow: none;
+      opacity: var(--w-opacity, 0.95);
       display: flex;
       flex-direction: column;
       justify-content: space-between;
       gap: 6px;
       overflow: hidden;
       -webkit-app-region: drag;
+      transition: opacity 0.14s ease;
     }
     .top-row {
       display: flex;
@@ -234,7 +236,7 @@
       background: var(--sc);
       color: #fff;
       font-size: 14px;
-      box-shadow: 0 2px 12px var(--sc-glow);
+      box-shadow: none;
     }
     .cbtn.play:hover { background: var(--sc-hover); }
     .vol-wrap {

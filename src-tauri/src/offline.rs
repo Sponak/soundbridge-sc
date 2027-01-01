@@ -36,8 +36,7 @@ pub struct OfflineEntry {
 }
 
 pub struct OfflineManager {
-    offline_dir: PathBuf,
-    index_file: PathBuf,
+    offline_dir: Mutex<PathBuf>,
     entries: Mutex<HashMap<String, OfflineEntry>>,
 }
 
@@ -48,40 +47,57 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-impl OfflineManager {
-    pub fn new(data_dir: &PathBuf) -> Self {
-        let offline_dir = data_dir.join("offline");
-        let _ = fs::create_dir_all(&offline_dir);
-        let index_file = offline_dir.join("index.json");
-        let mut entries = HashMap::new();
-
-        if let Ok(text) = fs::read_to_string(&index_file) {
-            if let Ok(map) = serde_json::from_str::<HashMap<String, OfflineEntry>>(&text) {
-                for (k, v) in map {
-                    if offline_dir.join(&v.audio_file).exists() {
-                        entries.insert(k, v);
-                    }
+fn load_entries_from_dir(dir: &PathBuf) -> HashMap<String, OfflineEntry> {
+    let _ = fs::create_dir_all(dir);
+    let index_file = dir.join("index.json");
+    let mut entries = HashMap::new();
+    if let Ok(text) = fs::read_to_string(&index_file) {
+        if let Ok(map) = serde_json::from_str::<HashMap<String, OfflineEntry>>(&text) {
+            for (k, v) in map {
+                if dir.join(&v.audio_file).exists() {
+                    entries.insert(k, v);
                 }
             }
         }
+    }
+    entries
+}
 
+impl OfflineManager {
+    pub fn new_with_dir(offline_dir: PathBuf) -> Self {
+        let entries = load_entries_from_dir(&offline_dir);
         Self {
-            offline_dir,
-            index_file,
+            offline_dir: Mutex::new(offline_dir),
             entries: Mutex::new(entries),
         }
     }
 
+    pub fn get_dir(&self) -> PathBuf {
+        self.offline_dir.lock().unwrap().clone()
+    }
+
+    pub fn set_dir(&self, new_dir: PathBuf) -> Result<usize, String> {
+        fs::create_dir_all(&new_dir)
+            .map_err(|e| format!("Не удалось открыть или создать папку: {}", e))?;
+        let new_entries = load_entries_from_dir(&new_dir);
+        let cnt = new_entries.len();
+        *self.offline_dir.lock().unwrap() = new_dir;
+        *self.entries.lock().unwrap() = new_entries;
+        Ok(cnt)
+    }
+
     fn save_locked(&self, map: &HashMap<String, OfflineEntry>) {
+        let dir = self.offline_dir.lock().unwrap().clone();
         if let Ok(s) = serde_json::to_string_pretty(map) {
-            let _ = fs::write(&self.index_file, s);
+            let _ = fs::write(dir.join("index.json"), s);
         }
     }
 
     pub fn get_entry(&self, sc_id: &str) -> Option<OfflineEntry> {
+        let dir = self.offline_dir.lock().unwrap().clone();
         let map = self.entries.lock().unwrap();
         let e = map.get(sc_id)?.clone();
-        if self.offline_dir.join(&e.audio_file).exists() {
+        if dir.join(&e.audio_file).exists() {
             Some(e)
         } else {
             None
@@ -89,23 +105,26 @@ impl OfflineManager {
     }
 
     pub fn get_audio_path(&self, sc_id: &str) -> Option<PathBuf> {
+        let dir = self.offline_dir.lock().unwrap().clone();
         let e = self.get_entry(sc_id)?;
-        Some(self.offline_dir.join(e.audio_file))
+        Some(dir.join(e.audio_file))
     }
 
     pub fn get_artwork_path(&self, sc_id: &str) -> Option<PathBuf> {
+        let dir = self.offline_dir.lock().unwrap().clone();
         let e = self.get_entry(sc_id)?;
         let f = e.artwork_file?;
-        let full = self.offline_dir.join(f);
+        let full = dir.join(f);
         if full.exists() { Some(full) } else { None }
     }
 
     pub fn list_tracks(&self) -> (Vec<Track>, u64, Vec<String>) {
+        let dir = self.offline_dir.lock().unwrap().clone();
         let map = self.entries.lock().unwrap();
         let mut tracks = Vec::new();
         let mut total_bytes = 0u64;
         for e in map.values() {
-            if !self.offline_dir.join(&e.audio_file).exists() {
+            if !dir.join(&e.audio_file).exists() {
                 continue;
             }
             total_bytes += e.size_bytes;
@@ -145,13 +164,14 @@ impl OfflineManager {
     }
 
     pub fn remove_track(&self, sc_id: &str) -> bool {
+        let dir = self.offline_dir.lock().unwrap().clone();
         let mut map = self.entries.lock().unwrap();
         let Some(e) = map.remove(sc_id) else {
             return false;
         };
-        let _ = fs::remove_file(self.offline_dir.join(&e.audio_file));
+        let _ = fs::remove_file(dir.join(&e.audio_file));
         if let Some(ref art) = e.artwork_file {
-            let _ = fs::remove_file(self.offline_dir.join(art));
+            let _ = fs::remove_file(dir.join(art));
         }
         self.save_locked(&map);
         true
@@ -275,8 +295,10 @@ impl OfflineManager {
             return Err("Пустой аудиофайл".to_string());
         }
 
+        let dir = self.offline_dir.lock().unwrap().clone();
+        let _ = fs::create_dir_all(&dir);
         let audio_file = format!("sc_{}.{}", sc_id, ext);
-        fs::write(self.offline_dir.join(&audio_file), &audio_bytes)
+        fs::write(dir.join(&audio_file), &audio_bytes)
             .map_err(|e| format!("Ошибка записи на диск: {}", e))?;
 
         let mut artwork_file = None;
@@ -287,7 +309,7 @@ impl OfflineManager {
                         if let Ok(b) = r.bytes().await {
                             if b.len() > 200 {
                                 let af = format!("art_{}.jpg", sc_id);
-                                if fs::write(self.offline_dir.join(&af), &b).is_ok() {
+                                if fs::write(dir.join(&af), &b).is_ok() {
                                     artwork_file = Some(af);
                                 }
                             }

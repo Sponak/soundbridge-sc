@@ -69,9 +69,14 @@
   let audioCtx = null;
   let sourceNode = null;
   let eqFilters = [];
+  let normGain = null;
+  let xfadeGain = null;
   let compressor = null;
   let analyser = null;
   let freqData = null;
+  let timeData = null;
+  let normSmoothedRms = 0.19;
+  let crossfadeOutTriggeredKey = '';
 
   // Local Auto-AI EQ state (OFF by default for everyone)
   let eqState = {
@@ -167,6 +172,12 @@
     });
 
     // Soft mastering limiter prevents distortion/clipping when user boosts bass or highs
+    normGain = audioCtx.createGain();
+    normGain.gain.value = 1.0;
+
+    xfadeGain = audioCtx.createGain();
+    xfadeGain.gain.value = 1.0;
+
     compressor = audioCtx.createDynamicsCompressor();
     compressor.threshold.value = -4;
     compressor.knee.value = 18;
@@ -178,17 +189,55 @@
     analyser.fftSize = 256;
     analyser.smoothingTimeConstant = 0.8;
     freqData = new Uint8Array(analyser.frequencyBinCount);
+    timeData = new Uint8Array(analyser.fftSize);
 
     let node = sourceNode;
     for (const f of eqFilters) {
       node.connect(f);
       node = f;
     }
-    node.connect(compressor);
+    node.connect(normGain);
+    normGain.connect(xfadeGain);
+    xfadeGain.connect(compressor);
     compressor.connect(analyser);
     analyser.connect(audioCtx.destination);
 
     applyEqToFilters(true);
+  }
+
+  function updateVolumeNormalization() {
+    if (!normGain || !audioCtx || !analyser || !timeData) return;
+    const now = audioCtx.currentTime;
+    if (!state?.normalizeVolume || audioEl.paused) {
+      normGain.gain.setTargetAtTime(1.0, now, 0.25);
+      return;
+    }
+    analyser.getByteTimeDomainData(timeData);
+    let sumSq = 0;
+    for (let i = 0; i < timeData.length; i++) {
+      const v = (timeData[i] - 128) / 128;
+      sumSq += v * v;
+    }
+    const rms = Math.sqrt(sumSq / timeData.length);
+    if (rms < 0.015) return; // Ignore silence / intros
+    normSmoothedRms = normSmoothedRms * 0.92 + rms * 0.08;
+    const targetRms = 0.19;
+    const desiredGain = Math.max(0.55, Math.min(1.85, targetRms / Math.max(0.04, normSmoothedRms)));
+    normGain.gain.setTargetAtTime(desiredGain, now, 0.45);
+  }
+
+  function triggerCrossfadeIn() {
+    if (!xfadeGain || !audioCtx) return;
+    const sec = Math.max(0, Math.min(6, Number(state?.crossfadeSec) || 0));
+    const now = audioCtx.currentTime;
+    xfadeGain.gain.cancelScheduledValues(now);
+    if (sec <= 0) {
+      xfadeGain.gain.setValueAtTime(1.0, now);
+      return;
+    }
+    const fadeInDur = Math.min(sec, 2.5);
+    xfadeGain.gain.setValueAtTime(0.02, now);
+    xfadeGain.gain.linearRampToValueAtTime(1.0, now + fadeInDur);
   }
 
   function applyEqToFilters(instant = false) {
@@ -519,6 +568,7 @@
     if (!analyser || !freqData) return;
     analyser.getByteFrequencyData(freqData);
     updateAutoAiFromSpectrum();
+    updateVolumeNormalization();
     emitWidgetVizBars(ts);
     const bars = 36;
     const gap = 3;
@@ -556,14 +606,16 @@
     if (!document.hidden) startVisualizerLoop();
   });
 
-  // Keep Auto-AI spectral equalizer & floating widget visualizer alive even when main window is in System Tray!
+  // Keep Auto-AI spectral equalizer, normalization & floating widget visualizer alive even when main window is in System Tray!
   setInterval(() => {
     if (!document.hidden || audioEl.paused || !analyser || !freqData) return;
     const needAi = eqState.enabled && eqState.preset === 'auto';
+    const needNorm = Boolean(state?.normalizeVolume);
     const needWidget = Boolean(state?.widgetEnabled);
-    if (!needAi && !needWidget) return;
+    if (!needAi && !needNorm && !needWidget) return;
     analyser.getByteFrequencyData(freqData);
     if (needAi) updateAutoAiFromSpectrum();
+    if (needNorm) updateVolumeNormalization();
     if (needWidget) emitWidgetVizBars(performance.now());
   }, 150);
 
@@ -626,6 +678,13 @@
         }
         if (msg.event?.kind === 'theme_changed' && msg.event.accentColor) {
           applyAccentColor(msg.event.accentColor);
+          drawEqCurveCanvas();
+        }
+        if (msg.event?.kind === 'sleep_timer_fired') {
+          toast('🌙 Таймер сна сработал — музыка остановлена', 'ok');
+        }
+        if (msg.event?.kind === 'eq_presets_changed') {
+          renderCustomEqPresets();
         }
         if (state.sinkId && state.sinkId !== appliedSinkId) {
           applySavedSink(state.sinkId);
@@ -910,6 +969,9 @@
       }
 
       if (autoplay || state?.isPlaying) {
+        crossfadeOutTriggeredKey = '';
+        normSmoothedRms = 0.19;
+        triggerCrossfadeIn();
         await safePlay(mySeq);
       }
     } catch (err) {
@@ -1074,6 +1136,26 @@
       sendWs({ type: 'pc_progress', position: pos, duration: dur, isPlaying: !audioEl.paused });
       updateActiveRowWaveform(dur > 0 ? pos / dur : 0);
     }
+
+    // Smooth crossfade out near end of track when Crossfade (1..6s) is enabled
+    const xfadeSec = Math.max(0, Math.min(6, Number(state?.crossfadeSec) || 0));
+    if (xfadeSec > 0 && dur > xfadeSec + 4 && !audioEl.paused && state?.repeat !== 'one') {
+      const rem = dur - pos;
+      const curKey = `${state?.queue[state?.currentIndex]?.uid || ''}:${state?.playNonce || 0}`;
+      if (rem <= xfadeSec && rem > 0.2 && crossfadeOutTriggeredKey !== curKey) {
+        crossfadeOutTriggeredKey = curKey;
+        if (xfadeGain && audioCtx) {
+          const t0 = audioCtx.currentTime;
+          xfadeGain.gain.cancelScheduledValues(t0);
+          xfadeGain.gain.setValueAtTime(Math.max(0.05, xfadeGain.gain.value), t0);
+          xfadeGain.gain.linearRampToValueAtTime(0.02, t0 + Math.max(0.25, rem - 0.15));
+        }
+      }
+      if (rem <= 0.35 && crossfadeOutTriggeredKey === curKey) {
+        crossfadeOutTriggeredKey = curKey + ':sent';
+        sendWs({ type: 'pc_ended' });
+      }
+    }
   });
 
   audioEl.addEventListener('ended', () => sendWs({ type: 'pc_ended' }));
@@ -1105,6 +1187,7 @@
       wBadge.classList.toggle('on', wOn);
     }
     if ($('settingsWidgetCheck')) $('settingsWidgetCheck').checked = wOn;
+    syncSettingsControlsFromState();
 
     $('scLoginBtn').classList.toggle('hidden', Boolean(u));
     $('scLogoutBtn')?.classList.toggle('hidden', !u);
@@ -1626,9 +1709,197 @@
     $(id).classList.remove('hidden');
     if (id === 'drawer-bt') loadBtDevices();
     if (id === 'drawer-remote') loadServerInfo();
-    if (id === 'drawer-settings') loadOAuthStatus();
+    if (id === 'drawer-settings') { loadOAuthStatus(); loadStorageInfo(); syncSettingsControlsFromState(); }
+    if (id === 'drawer-eq') { renderEqUi(); renderCustomEqPresets(); drawEqCurveCanvas(); }
     if (id === 'drawer-queue') setTimeout(() => $('activeQueueRow')?.scrollIntoView({ block: 'center' }), 30);
   }
+
+  // ---------- Extended Settings Controls (All 8 Settings!) ----------
+  async function savePreferences(patch, toastMsg = '') {
+    try {
+      const res = await fetch('/api/settings/preferences', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось сохранить настройку');
+      if (state) Object.assign(state, patch);
+      if (toastMsg) toast(toastMsg, 'ok');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  }
+
+  function formatSleepRemaining(endMs) {
+    if (!endMs) return 'Выкл';
+    const remSec = Math.max(0, Math.ceil((endMs - Date.now()) / 1000));
+    if (remSec <= 0) return 'Выкл';
+    const m = Math.floor(remSec / 60);
+    const s = remSec % 60;
+    return `${m}:${s < 10 ? '0' : ''}${s}`;
+  }
+
+  function syncSettingsControlsFromState() {
+    if (!state) return;
+    if ($('settingsWidgetTopmostCheck')) $('settingsWidgetTopmostCheck').checked = state.widgetAlwaysOnTop !== false;
+    const wOp = Number.isFinite(Number(state.widgetOpacity)) ? Number(state.widgetOpacity) : 95;
+    if ($('settingsWidgetOpacity')) $('settingsWidgetOpacity').value = String(wOp);
+    if ($('settingsWidgetOpacityVal')) $('settingsWidgetOpacityVal').textContent = `${wOp}%`;
+
+    const xf = Number.isFinite(Number(state.crossfadeSec)) ? Number(state.crossfadeSec) : 0;
+    if ($('settingsCrossfade')) $('settingsCrossfade').value = String(xf);
+    if ($('settingsCrossfadeVal')) $('settingsCrossfadeVal').textContent = xf > 0 ? `${xf} сек` : 'Выкл';
+
+    if ($('settingsNormalizeCheck')) $('settingsNormalizeCheck').checked = Boolean(state.normalizeVolume);
+    if ($('settingsWaveMode')) $('settingsWaveMode').value = state.waveMode || 'discovery';
+    if ($('settingsWaveMood')) $('settingsWaveMood').value = state.waveMood || 'all';
+    if ($('settingsAutoStartCheck')) $('settingsAutoStartCheck').checked = Boolean(state.autoStart);
+    if ($('settingsStartMinCheck')) {
+      $('settingsStartMinCheck').checked = Boolean(state.startMinimized);
+      $('settingsStartMinCheck').disabled = !state.autoStart;
+    }
+    if ($('settingsCloseAction')) $('settingsCloseAction').value = state.closeToTray !== false ? 'tray' : 'quit';
+    if ($('settingsOfflineDirText') && state.offlineDir) $('settingsOfflineDirText').textContent = state.offlineDir;
+
+    const sleepEnd = Number(state.sleepTimerEndMs) || 0;
+    if ($('sleepTimerStatus')) $('sleepTimerStatus').textContent = formatSleepRemaining(sleepEnd);
+    document.querySelectorAll('#sleepTimerChips .sleep-chip').forEach(b => {
+      const m = Number(b.dataset.sleepMin);
+      b.classList.toggle('active', sleepEnd === 0 ? m === 0 : false);
+    });
+  }
+
+  // Update sleep timer countdown once a second only when active!
+  setInterval(() => {
+    const sleepEnd = Number(state?.sleepTimerEndMs) || 0;
+    if (sleepEnd > 0 && $('sleepTimerStatus')) {
+      $('sleepTimerStatus').textContent = formatSleepRemaining(sleepEnd);
+    }
+  }, 1000);
+
+  let wOpTimer = null;
+  $('settingsWidgetOpacity')?.addEventListener('input', () => {
+    const v = Number($('settingsWidgetOpacity').value);
+    if ($('settingsWidgetOpacityVal')) $('settingsWidgetOpacityVal').textContent = `${v}%`;
+    if (wOpTimer) clearTimeout(wOpTimer);
+    wOpTimer = setTimeout(() => savePreferences({ widgetOpacity: v }), 90);
+  });
+  $('settingsWidgetTopmostCheck')?.addEventListener('change', () => {
+    const v = $('settingsWidgetTopmostCheck').checked;
+    savePreferences({ widgetAlwaysOnTop: v }, v ? 'Виджет закреплён поверх всех окон' : 'Виджет больше не перекрывает другие окна');
+  });
+  $('settingsCrossfade')?.addEventListener('input', () => {
+    const v = Number($('settingsCrossfade').value);
+    if ($('settingsCrossfadeVal')) $('settingsCrossfadeVal').textContent = v > 0 ? `${v} сек` : 'Выкл';
+  });
+  $('settingsCrossfade')?.addEventListener('change', () => {
+    const v = Number($('settingsCrossfade').value);
+    savePreferences({ crossfadeSec: v }, v > 0 ? `Кроссфейд: ${v} сек` : 'Кроссфейд выключен');
+  });
+  $('settingsNormalizeCheck')?.addEventListener('change', () => {
+    const v = $('settingsNormalizeCheck').checked;
+    savePreferences({ normalizeVolume: v }, v ? 'Нормализация громкости включена' : 'Нормализация громкости выключена');
+  });
+  $('settingsWaveMode')?.addEventListener('change', () => {
+    const v = $('settingsWaveMode').value;
+    savePreferences({ waveMode: v }, v === 'mix' ? 'Волна: микс новых + любимых' : 'Волна: только новые открытия');
+  });
+  $('settingsWaveMood')?.addEventListener('change', () => {
+    const v = $('settingsWaveMood').value;
+    savePreferences({ waveMood: v }, 'Вайб «Моей волны» обновлён — нажми «🌊 Моя волна»!');
+  });
+  $('settingsAutoStartCheck')?.addEventListener('change', () => {
+    const v = $('settingsAutoStartCheck').checked;
+    if ($('settingsStartMinCheck')) $('settingsStartMinCheck').disabled = !v;
+    savePreferences({ autoStart: v, startMinimized: Boolean($('settingsStartMinCheck')?.checked) }, v ? 'Автозапуск с Windows включён' : 'Автозапуск с Windows выключен');
+  });
+  $('settingsStartMinCheck')?.addEventListener('change', () => {
+    const v = $('settingsStartMinCheck').checked;
+    savePreferences({ autoStart: Boolean($('settingsAutoStartCheck')?.checked), startMinimized: v }, v ? 'При автозапуске окно свернётся в трей' : 'При автозапуске откроется главное окно');
+  });
+  $('settingsCloseAction')?.addEventListener('change', () => {
+    const toTray = $('settingsCloseAction').value === 'tray';
+    savePreferences({ closeToTray: toTray }, toTray ? 'Крестик (✕) сворачивает в трей' : 'Крестик (✕) закрывает приложение полностью');
+  });
+
+  $('sleepTimerChips')?.addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-sleep-min]');
+    if (!b) return;
+    const mins = Number(b.dataset.sleepMin);
+    try {
+      const res = await fetch('/api/sleep-timer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ minutes: mins }),
+      });
+      const data = await res.json();
+      if (state) state.sleepTimerEndMs = data.endMs || 0;
+      document.querySelectorAll('#sleepTimerChips .sleep-chip').forEach(x => x.classList.toggle('active', x === b));
+      if ($('sleepTimerStatus')) $('sleepTimerStatus').textContent = formatSleepRemaining(data.endMs || 0);
+      toast(mins > 0 ? `🌙 Таймер сна установлен на ${mins} мин` : 'Таймер сна отключён', 'ok');
+    } catch {}
+  });
+
+  async function loadStorageInfo() {
+    try {
+      const res = await fetch('/api/settings/storage');
+      const d = await res.json();
+      if ($('settingsOfflineDirText')) $('settingsOfflineDirText').textContent = d.offlineDir || '';
+      const offMb = ((d.offlineBytes || 0) / (1024 * 1024)).toFixed(1);
+      const cacheMb = ((d.cacheBytes || 0) / (1024 * 1024)).toFixed(1);
+      if ($('settingsStorageMeta')) {
+        $('settingsStorageMeta').textContent = `Офлайн: ${d.offlineCount || 0} треков (${offMb} МБ) · Кэш: ${cacheMb} МБ`;
+      }
+    } catch {}
+  }
+
+  $('settingsPickOfflineDirBtn')?.addEventListener('click', async () => {
+    const btn = $('settingsPickOfflineDirBtn');
+    btn.disabled = true;
+    btn.textContent = '📂 Выбери папку...';
+    try {
+      const res = await fetch('/api/settings/offline-dir', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pick: true }),
+      });
+      const d = await res.json();
+      if (d.canceled) return;
+      if (!res.ok || !d.ok) throw new Error(d.error || 'Не удалось сменить папку');
+      toast(`Папка офлайн-треков изменена! Найдено треков: ${d.offlineCount}`, 'ok');
+      loadStorageInfo();
+      loadOfflineList();
+    } catch (err) {
+      toast(err.message, 'err');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '📂 Выбрать папку';
+    }
+  });
+  $('settingsOpenOfflineDirBtn')?.addEventListener('click', () => {
+    fetch('/api/settings/open-offline-dir', { method: 'POST' }).catch(() => {});
+  });
+  $('settingsResetOfflineDirBtn')?.addEventListener('click', async () => {
+    const res = await fetch('/api/settings/offline-dir', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reset: true }),
+    });
+    const d = await res.json();
+    if (d.ok) {
+      toast('Папка офлайн-треков сброшена по умолчанию', 'ok');
+      loadStorageInfo();
+      loadOfflineList();
+    }
+  });
+  $('settingsClearCacheBtn')?.addEventListener('click', async () => {
+    const res = await fetch('/api/settings/clear-cache', { method: 'POST' });
+    const d = await res.json();
+    const mb = ((d.freedBytes || 0) / (1024 * 1024)).toFixed(1);
+    toast(`🧹 Кэш очищен (освобождено ${mb} МБ)`, 'ok');
+    loadStorageInfo();
+  });
 
   function openOAuthSettings() {
     if (activeDrawerId !== 'drawer-settings') openDrawer('drawer-settings');
@@ -2031,7 +2302,204 @@
       if (sl) sl.value = val;
       if (lbl) lbl.textContent = val > 0 ? `+${val}` : String(val);
     }
+    drawEqCurveCanvas();
   }
+
+  // ---------- Interactive Drawable EQ Curve Canvas + Custom Saved Lines ----------
+  function drawEqCurveCanvas() {
+    const cv = $('eqCurveCanvas');
+    if (!cv) return;
+    const c = cv.getContext('2d');
+    if (!c) return;
+    const w = cv.width;
+    const h = cv.height;
+    const padX = 18;
+    const padY = 12;
+    const usableW = w - padX * 2;
+    const usableH = h - padY * 2;
+    c.clearRect(0, 0, w, h);
+
+    // Subtle dB grid (+12, +6, 0, -6, -12)
+    c.lineWidth = 1;
+    [-12, -6, 0, 6, 12].forEach(db => {
+      const y = padY + ((12 - db) / 24) * usableH;
+      c.strokeStyle = db === 0 ? 'rgba(148,163,184,0.34)' : 'rgba(148,163,184,0.12)';
+      c.beginPath();
+      c.moveTo(padX, y);
+      c.lineTo(w - padX, y);
+      c.stroke();
+    });
+
+    const pts = [];
+    for (let i = 0; i < 10; i++) {
+      const val = eqState.enabled ? Math.max(-12, Math.min(12, Number(eqState.bands[i]) || 0)) : 0;
+      const x = padX + (i / 9) * usableW;
+      const y = padY + ((12 - val) / 24) * usableH;
+      pts.push({ x, y, val });
+    }
+
+    // Build smooth spline path
+    const traceCurve = () => {
+      c.beginPath();
+      c.moveTo(pts[0].x, pts[0].y);
+      for (let i = 0; i < pts.length - 1; i++) {
+        const p0 = pts[Math.max(0, i - 1)];
+        const p1 = pts[i];
+        const p2 = pts[i + 1];
+        const p3 = pts[Math.min(pts.length - 1, i + 2)];
+        const cp1x = p1.x + (p2.x - p0.x) / 6;
+        const cp1y = Math.max(padY - 4, Math.min(h - padY + 4, p1.y + (p2.y - p0.y) / 6));
+        const cp2x = p2.x - (p3.x - p1.x) / 6;
+        const cp2y = Math.max(padY - 4, Math.min(h - padY + 4, p2.y - (p3.y - p1.y) / 6));
+        c.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, p2.x, p2.y);
+      }
+    };
+
+    // Gradient fill under the EQ curve
+    const zeroY = padY + usableH / 2;
+    traceCurve();
+    c.lineTo(pts[9].x, zeroY);
+    c.lineTo(pts[0].x, zeroY);
+    c.closePath();
+    const parsed = parseHexRgb(currentAccentHex);
+    const grad = c.createLinearGradient(0, padY, 0, h - padY);
+    grad.addColorStop(0, `rgba(${parsed.r},${parsed.g},${parsed.b},0.34)`);
+    grad.addColorStop(0.5, `rgba(${parsed.r},${parsed.g},${parsed.b},0.10)`);
+    grad.addColorStop(1, `rgba(${parsed.r},${parsed.g},${parsed.b},0.28)`);
+    c.fillStyle = eqState.enabled ? grad : 'rgba(148,163,184,0.08)';
+    c.fill();
+
+    // Glowing main spline stroke
+    traceCurve();
+    c.strokeStyle = eqState.enabled ? currentAccentHex : '#64748b';
+    c.lineWidth = 2.6;
+    c.stroke();
+
+    // Control dots for all 10 bands
+    for (const p of pts) {
+      c.beginPath();
+      c.arc(p.x, p.y, 4.2, 0, Math.PI * 2);
+      c.fillStyle = eqState.enabled ? currentAccentHex : '#64748b';
+      c.fill();
+      c.lineWidth = 1.6;
+      c.strokeStyle = '#ffffff';
+      c.stroke();
+    }
+  }
+
+  let isDrawingEqCurve = false;
+  let lastCurveBandIdx = -1;
+  let lastCurveDbVal = 0;
+  function handleEqCurvePointer(e) {
+    const cv = $('eqCurveCanvas');
+    if (!cv) return;
+    const rect = cv.getBoundingClientRect();
+    const padFrac = 18 / cv.width;
+    const padYFrac = 12 / cv.height;
+    const relX = Math.max(0, Math.min(1, ((e.clientX - rect.left) / Math.max(1, rect.width) - padFrac) / (1 - padFrac * 2)));
+    const relY = Math.max(0, Math.min(1, ((e.clientY - rect.top) / Math.max(1, rect.height) - padYFrac) / (1 - padYFrac * 2)));
+    const idx = Math.round(relX * 9);
+    const db = Math.round((12 - relY * 24) * 2) / 2;
+
+    eqState.enabled = true;
+    eqState.preset = 'custom';
+    if (lastCurveBandIdx >= 0 && Math.abs(idx - lastCurveBandIdx) > 1) {
+      const lo = Math.min(lastCurveBandIdx, idx);
+      const hi = Math.max(lastCurveBandIdx, idx);
+      for (let k = lo; k <= hi; k++) {
+        const frac = (k - lastCurveBandIdx) / (idx - lastCurveBandIdx);
+        eqState.bands[k] = Math.round((lastCurveDbVal + (db - lastCurveDbVal) * frac) * 2) / 2;
+      }
+    } else {
+      eqState.bands[idx] = db;
+    }
+    lastCurveBandIdx = idx;
+    lastCurveDbVal = db;
+
+    applyEqToFilters(true);
+    renderEqUi();
+    if (eqSendTimer) clearTimeout(eqSendTimer);
+    eqSendTimer = setTimeout(() => {
+      control('eq', { enabled: true, preset: 'custom', bands: eqState.bands });
+    }, 80);
+  }
+
+  $('eqCurveCanvas')?.addEventListener('pointerdown', (e) => {
+    isDrawingEqCurve = true;
+    lastCurveBandIdx = -1;
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    handleEqCurvePointer(e);
+  });
+  $('eqCurveCanvas')?.addEventListener('pointermove', (e) => {
+    if (!isDrawingEqCurve) return;
+    handleEqCurvePointer(e);
+  });
+  window.addEventListener('pointerup', () => {
+    isDrawingEqCurve = false;
+    lastCurveBandIdx = -1;
+  });
+
+  function renderCustomEqPresets() {
+    const grid = $('eqCustomPresetsGrid');
+    if (!grid) return;
+    const list = state?.customEqPresets || [];
+    if (!list.length) {
+      grid.innerHTML = '<div style="font-size:11.5px;color:var(--text-dim);">Сохрани свою нарисованную линию, чтобы включать её в 1 клик.</div>';
+      return;
+    }
+    grid.innerHTML = list.map(p => `
+      <div class="eq-custom-chip" data-custom-eq-id="${escHtml(p.id)}">
+        <span>✏️ ${escHtml(p.name)}</span>
+        <button type="button" class="eq-custom-del" data-del-custom-eq="${escHtml(p.id)}" title="Удалить">✕</button>
+      </div>
+    `).join('');
+  }
+
+  $('eqSavePresetBtn')?.addEventListener('click', async () => {
+    const inp = $('eqSavePresetName');
+    const name = (inp?.value || '').trim();
+    if (!name) return toast('Введи название для своей линии эквалайзера', 'err');
+    try {
+      const res = await fetch('/api/settings/eq-presets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, bands: eqState.bands }),
+      });
+      const d = await res.json();
+      if (!res.ok || !d.ok) throw new Error(d.error || 'Не удалось сохранить');
+      if (state) state.customEqPresets = d.presets || [];
+      if (inp) inp.value = '';
+      renderCustomEqPresets();
+      toast(`💾 Линия «${name}» сохранена!`, 'ok');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  $('eqCustomPresetsGrid')?.addEventListener('click', async (e) => {
+    const delBtn = e.target.closest('[data-del-custom-eq]');
+    if (delBtn) {
+      e.stopPropagation();
+      const id = delBtn.dataset.delCustomEq;
+      const res = await fetch(`/api/settings/eq-presets/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      const d = await res.json();
+      if (state) state.customEqPresets = d.presets || [];
+      renderCustomEqPresets();
+      toast('Пресет удалён');
+      return;
+    }
+    const chip = e.target.closest('[data-custom-eq-id]');
+    if (!chip) return;
+    const p = (state?.customEqPresets || []).find(x => x.id === chip.dataset.customEqId);
+    if (!p || !Array.isArray(p.bands) || p.bands.length !== 10) return;
+    eqState.enabled = true;
+    eqState.preset = 'custom';
+    eqState.bands = [...p.bands];
+    applyEqToFilters(false);
+    renderEqUi();
+    control('eq', { enabled: true, preset: 'custom', bands: eqState.bands });
+    toast(`🎚 Включена линия «${p.name}»`, 'ok');
+  });
 
   function renderEqUi() {
     updateEqButtonLabel();

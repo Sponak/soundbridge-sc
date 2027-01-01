@@ -93,6 +93,14 @@ pub struct WidgetPos {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CustomEqPreset {
+    pub id: String,
+    pub name: String,
+    pub bands: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SavedSettings {
     #[serde(default = "default_volume")]
     pub volume: u8,
@@ -110,15 +118,40 @@ pub struct SavedSettings {
     pub widget_enabled: bool,
     #[serde(default)]
     pub widget_pos: Option<WidgetPos>,
+    #[serde(default = "default_widget_opacity")]
+    pub widget_opacity: u8,
+    #[serde(default = "default_true")]
+    pub widget_always_on_top: bool,
     #[serde(default)]
     pub auth_profile_gen: u64,
     #[serde(default)]
     pub last_release_tag_ts: String,
     #[serde(default = "default_accent_color")]
     pub accent_color: String,
+    #[serde(default)]
+    pub auto_start: bool,
+    #[serde(default)]
+    pub start_minimized: bool,
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    #[serde(default)]
+    pub crossfade_sec: u8,
+    #[serde(default)]
+    pub normalize_volume: bool,
+    #[serde(default = "default_wave_mode")]
+    pub wave_mode: String,
+    #[serde(default = "default_wave_mood")]
+    pub wave_mood: String,
+    #[serde(default)]
+    pub offline_dir: String,
+    #[serde(default)]
+    pub custom_eq_presets: Vec<CustomEqPreset>,
 }
 
 fn default_accent_color() -> String { "#ff5500".to_string() }
+fn default_widget_opacity() -> u8 { 95 }
+fn default_wave_mode() -> String { "discovery".to_string() }
+fn default_wave_mood() -> String { "all".to_string() }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -153,9 +186,20 @@ impl Default for SavedSettings {
             sink_id: String::new(),
             widget_enabled: false,
             widget_pos: None,
+            widget_opacity: 95,
+            widget_always_on_top: true,
             auth_profile_gen: 0,
             last_release_tag_ts: String::new(),
             accent_color: default_accent_color(),
+            auto_start: false,
+            start_minimized: false,
+            close_to_tray: true,
+            crossfade_sec: 0,
+            normalize_volume: false,
+            wave_mode: default_wave_mode(),
+            wave_mood: default_wave_mood(),
+            offline_dir: String::new(),
+            custom_eq_presets: Vec::new(),
         }
     }
 }
@@ -229,7 +273,19 @@ pub struct PlayerState {
     pub repeat: String,
     pub sink_id: String,
     pub widget_enabled: bool,
+    pub widget_opacity: u8,
+    pub widget_always_on_top: bool,
     pub accent_color: String,
+    pub auto_start: bool,
+    pub start_minimized: bool,
+    pub close_to_tray: bool,
+    pub crossfade_sec: u8,
+    pub normalize_volume: bool,
+    pub wave_mode: String,
+    pub wave_mood: String,
+    pub offline_dir: String,
+    pub sleep_timer_end_ms: u64,
+    pub custom_eq_presets: Vec<CustomEqPreset>,
     pub bass_boost: i32,
     pub eq: EqState,
     pub pc_connected: bool,

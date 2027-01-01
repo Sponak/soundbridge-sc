@@ -88,6 +88,10 @@
       if (msg.type === 'state') {
         state = msg.state;
         if (state.accentColor) applyAccentColor(state.accentColor);
+        if (Number.isFinite(Number(state.widgetOpacity))) {
+          const op = Math.max(40, Math.min(100, Number(state.widgetOpacity))) / 100;
+          document.documentElement.style.setProperty('--w-opacity', String(op));
+        }
         if (msg.event?.kind === 'like_changed' && msg.event.trackId) {
           const idStr = String(msg.event.trackId);
           if (msg.event.liked) likedIds.add(idStr);

@@ -371,22 +371,118 @@
       </div>
 
       <div class="settings-section">
-        <div class="settings-section-title">🎧 Устройство вывода (наушники)</div>
-        <select id="sinkSelect" class="sink-select settings-sink-select" title="Выбор наушников">
-          <option value="">🎧 Наушники ПК (по умолчанию)</option>
-        </select>
+        <div class="settings-section-title">📌 Мини-виджет</div>
+        <label class="settings-toggle-row" style="cursor:pointer;">
+          <span>Включить мини-виджет</span>
+          <input type="checkbox" id="settingsWidgetCheck" style="width:17px;height:17px;accent-color:var(--sc);cursor:pointer;" />
+        </label>
+        <label class="settings-toggle-row" style="cursor:pointer;">
+          <span>Закреплять поверх всех окон</span>
+          <input type="checkbox" id="settingsWidgetTopmostCheck" checked style="width:17px;height:17px;accent-color:var(--sc);cursor:pointer;" />
+        </label>
+        <div class="settings-slider-row">
+          <div class="settings-slider-head">
+            <span>Прозрачность виджета</span>
+            <span class="settings-val" id="settingsWidgetOpacityVal">95%</span>
+          </div>
+          <input type="range" id="settingsWidgetOpacity" min="40" max="100" step="1" value="95" />
+        </div>
       </div>
 
       <div class="settings-section">
-        <div class="settings-section-title">🧩 Быстрое управление</div>
-        <label class="settings-toggle-row" style="cursor:pointer;">
-          <span>📌 Мини-виджет поверх всех окон</span>
-          <input type="checkbox" id="settingsWidgetCheck" style="width:17px;height:17px;accent-color:var(--sc);cursor:pointer;" />
+        <div class="settings-section-title">🔊 Звук и воспроизведение</div>
+        <div style="margin-bottom:10px;">
+          <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:4px;">Устройство вывода (наушники)</div>
+          <select id="sinkSelect" class="sink-select settings-sink-select" title="Выбор наушников">
+            <option value="">🎧 Наушники ПК (по умолчанию)</option>
+          </select>
+        </div>
+        <div class="settings-slider-row">
+          <div class="settings-slider-head">
+            <span>Кроссфейд между треками</span>
+            <span class="settings-val" id="settingsCrossfadeVal">Выкл</span>
+          </div>
+          <input type="range" id="settingsCrossfade" min="0" max="6" step="1" value="0" />
+        </div>
+        <label class="settings-toggle-row" style="cursor:pointer;margin-top:8px;">
+          <span>Нормализация громкости (ровный звук)</span>
+          <input type="checkbox" id="settingsNormalizeCheck" style="width:17px;height:17px;accent-color:var(--sc);cursor:pointer;" />
         </label>
-        <div class="settings-toggle-row">
-          <span>🎚 Эквалайзер и Авто ИИ</span>
+        <div class="settings-toggle-row" style="margin-top:6px;">
+          <span>🎚 Эквалайзер, кривая и Авто ИИ</span>
           <button class="btn btn-sm" id="settingsOpenEqBtn">Открыть EQ</button>
         </div>
+      </div>
+
+      <div class="settings-section">
+        <div class="settings-section-title">🌊 Настройка «Моей волны»</div>
+        <div class="settings-field-col">
+          <label class="oauth-label">
+            <span>Режим подбора</span>
+            <select id="settingsWaveMode" class="sink-select settings-sink-select">
+              <option value="discovery">✨ Только новые открытия</option>
+              <option value="mix">🔀 Микс новых + любимых</option>
+            </select>
+          </label>
+          <label class="oauth-label">
+            <span>Настроение / жанр</span>
+            <select id="settingsWaveMood" class="sink-select settings-sink-select">
+              <option value="all">🌊 Любой вайб (по лайкам)</option>
+              <option value="chill">🌙 Чилл / Lo-Fi</option>
+              <option value="energy">⚡ Энергия / Phonk / DnB</option>
+              <option value="night">🚗 Ночной драйв / Synth</option>
+              <option value="rap">🎤 Рэп / Хип-хоп / Trap</option>
+              <option value="rock">🎸 Рок / Инди</option>
+            </select>
+          </label>
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <div class="settings-section-title">
+          <span>🌙 Таймер сна</span>
+          <span class="settings-val" id="sleepTimerStatus">Выкл</span>
+        </div>
+        <div class="sleep-chips" id="sleepTimerChips">
+          <button type="button" class="btn btn-sm sleep-chip active" data-sleep-min="0">Выкл</button>
+          <button type="button" class="btn btn-sm sleep-chip" data-sleep-min="15">15 мин</button>
+          <button type="button" class="btn btn-sm sleep-chip" data-sleep-min="30">30 мин</button>
+          <button type="button" class="btn btn-sm sleep-chip" data-sleep-min="45">45 мин</button>
+          <button type="button" class="btn btn-sm sleep-chip" data-sleep-min="60">60 мин</button>
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <div class="settings-section-title">💻 Система и запуск</div>
+        <label class="settings-toggle-row" style="cursor:pointer;">
+          <span>Автозапуск с Windows</span>
+          <input type="checkbox" id="settingsAutoStartCheck" style="width:17px;height:17px;accent-color:var(--sc);cursor:pointer;" />
+        </label>
+        <label class="settings-toggle-row" style="cursor:pointer;">
+          <span>Запускать сразу свёрнутым в трей</span>
+          <input type="checkbox" id="settingsStartMinCheck" style="width:17px;height:17px;accent-color:var(--sc);cursor:pointer;" />
+        </label>
+        <div style="margin-top:8px;">
+          <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:4px;">При нажатии на крестик (✕)</div>
+          <select id="settingsCloseAction" class="sink-select settings-sink-select">
+            <option value="tray">Сворачивать в трей (играет в фоне)</option>
+            <option value="quit">Закрывать приложение полностью</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <div class="settings-section-title">💾 Папка офлайн-треков и кэш</div>
+        <div class="oauth-redirect-box" style="margin-bottom:8px;">
+          <code id="settingsOfflineDirText" title="Папка хранения скачанных треков">...</code>
+        </div>
+        <div id="settingsStorageMeta" style="font-size:11.5px;color:var(--text-muted);margin-bottom:8px;">Офлайн: — · Кэш: —</div>
+        <div class="oauth-btn-row">
+          <button type="button" class="btn btn-sm" id="settingsPickOfflineDirBtn">📂 Выбрать папку</button>
+          <button type="button" class="btn btn-sm" id="settingsOpenOfflineDirBtn">Открыть</button>
+          <button type="button" class="btn btn-sm" id="settingsResetOfflineDirBtn">По умолчанию</button>
+        </div>
+        <button type="button" class="btn btn-sm" id="settingsClearCacheBtn" style="width:100%;margin-top:8px;">🧹 Очистить временный кэш</button>
       </div>
 
       <div class="settings-section" id="oauthSettingsSection">
@@ -528,8 +624,24 @@
 
       <div class="eq-presets" id="eqPresetsGrid"></div>
 
+      <div class="eq-curve-card">
+        <div class="eq-curve-head">
+          <span>✏️ Нарисуй свою линию эквалайзера</span>
+          <span style="font-size:11px;color:var(--text-dim);">Зажми мышь и проведи</span>
+        </div>
+        <canvas id="eqCurveCanvas" width="400" height="118"></canvas>
+      </div>
+
       <div class="eq-sliders-card">
         <div class="eq-sliders-grid" id="eqSlidersGrid"></div>
+      </div>
+
+      <div class="eq-custom-save-box">
+        <div class="eq-custom-save-row">
+          <input type="text" id="eqSavePresetName" class="oauth-input" maxlength="28" placeholder="Название своей линии (напр. Мой бас)..." />
+          <button type="button" class="btn btn-sc btn-sm" id="eqSavePresetBtn">💾 Сохранить</button>
+        </div>
+        <div id="eqCustomPresetsGrid" class="eq-custom-list"></div>
       </div>
 
       <div style="font-size:11.5px;color:var(--text-dim);margin-top:10px;text-align:center;">

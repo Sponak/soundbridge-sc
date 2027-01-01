@@ -147,6 +147,7 @@ fn create_or_show_widget(app: &AppHandle, ctx: &Arc<AppContext>) {
         }
     }
 
+    let is_topmost = ctx.get_widget_always_on_top();
     let builder = WebviewWindowBuilder::new(app, "widget", WebviewUrl::External(url))
         .title("SoundBridge Widget")
         .inner_size(w_logical, h_logical)
@@ -154,7 +155,7 @@ fn create_or_show_widget(app: &AppHandle, ctx: &Arc<AppContext>) {
         .resizable(false)
         .decorations(false)
         .transparent(true)
-        .always_on_top(true)
+        .always_on_top(is_topmost)
         .skip_taskbar(true)
         .shadow(false)
         .visible(true)
@@ -164,8 +165,10 @@ fn create_or_show_widget(app: &AppHandle, ctx: &Arc<AppContext>) {
     match builder.build() {
         Ok(win) => {
             let _ = win.show();
-            let _ = win.set_always_on_top(true);
-            assert_window_topmost(&win);
+            let _ = win.set_always_on_top(is_topmost);
+            if is_topmost {
+                assert_window_topmost(&win);
+            }
 
             let ctx_ev = ctx.clone();
             let win_ev = win.clone();
@@ -181,21 +184,24 @@ fn create_or_show_widget(app: &AppHandle, ctx: &Arc<AppContext>) {
                     ctx_ev.set_widget_pos(*x, *y);
                 }
                 WindowEvent::Focused(false) => {
-                    let _ = win_ev.set_always_on_top(true);
-                    assert_window_topmost(&win_ev);
+                    if ctx_ev.get_widget_always_on_top() {
+                        let _ = win_ev.set_always_on_top(true);
+                        assert_window_topmost(&win_ev);
+                    }
                 }
                 _ => {}
             });
 
-            // Re-assert topmost gently so other windows never cover it
+            // Re-assert topmost gently so other windows never cover it (when enabled in Settings)
             let app_timer = app.clone();
+            let ctx_timer = ctx.clone();
             tauri::async_runtime::spawn(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
                     let Some(w) = app_timer.get_webview_window("widget") else {
                         break;
                     };
-                    if w.is_visible().unwrap_or(false) {
+                    if w.is_visible().unwrap_or(false) && ctx_timer.get_widget_always_on_top() {
                         let _ = w.set_always_on_top(true);
                         assert_window_topmost(&w);
                     }
@@ -415,23 +421,37 @@ fn main() {
             });
 
             // Create Main Window (native Rust Tauri shell + low-RAM WebView2)
+            let launched_minimized = std::env::args().any(|a| a == "--minimized");
             let main_url = Url::parse(&format!("http://127.0.0.1:{}/?tauri=1", PORT)).unwrap();
             let main_win = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(main_url))
                 .title("SoundBridge — SoundCloud Desktop (by Krigan)")
                 .inner_size(1360.0, 860.0)
                 .min_inner_size(980.0, 650.0)
                 .center()
+                .visible(!launched_minimized)
                 .additional_browser_args(WEBVIEW_ARGS)
                 .build()?;
 
-            // Hide to tray instead of quitting when closing main window, and trim RAM
+            // Respect user's close_to_tray setting when clicking X
             let main_ref = main_win.clone();
+            let ctx_close = ctx.clone();
+            let app_close = handle.clone();
             main_win.on_window_event(move |event| {
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     if !IS_QUITTING.load(Ordering::SeqCst) {
-                        api.prevent_close();
-                        let _ = main_ref.hide();
-                        trim_process_memory();
+                        if ctx_close.get_close_to_tray() {
+                            api.prevent_close();
+                            let _ = main_ref.hide();
+                            trim_process_memory();
+                        } else {
+                            IS_QUITTING.store(true, Ordering::SeqCst);
+                            ALLOW_WIDGET_CLOSE.store(true, Ordering::SeqCst);
+                            ctx_close.persist_settings();
+                            ctx_close.persist_last_session();
+                            let c = ctx_close.clone();
+                            tauri::async_runtime::spawn(async move { c.bt.shutdown().await; });
+                            app_close.exit(0);
+                        }
                     }
                 }
             });
@@ -584,6 +604,17 @@ fn main() {
                             let c = ctx_actions.clone();
                             let _ = app_actions.run_on_main_thread(move || {
                                 set_widget_visible(&ah, &c, en);
+                            });
+                        }
+                        TauriAction::UpdateWidgetTopmost(topmost) => {
+                            let ah = app_actions.clone();
+                            let _ = app_actions.run_on_main_thread(move || {
+                                if let Some(w) = ah.get_webview_window("widget") {
+                                    let _ = w.set_always_on_top(topmost);
+                                    if topmost {
+                                        assert_window_topmost(&w);
+                                    }
+                                }
                             });
                         }
                         TauriAction::DragWidget => {

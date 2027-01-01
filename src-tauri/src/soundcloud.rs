@@ -291,6 +291,25 @@ impl SoundCloudClient {
         self.proxy_cache.lock().unwrap().insert(url, content_type, body);
     }
 
+    pub fn clear_runtime_caches(&self) -> usize {
+        let freed = {
+            let mut pc = self.proxy_cache.lock().unwrap();
+            let b = pc.total_bytes;
+            pc.map.clear();
+            pc.order.clear();
+            pc.total_bytes = 0;
+            b
+        };
+        self.stream_cache.lock().unwrap().clear();
+        self.cached_likes.lock().unwrap().fetched_at = None;
+        self.recent_wave_tracks.lock().unwrap().clear();
+        freed
+    }
+
+    pub fn proxy_cache_bytes(&self) -> usize {
+        self.proxy_cache.lock().unwrap().total_bytes
+    }
+
     /// Pre-resolves track stream URL + prefetches its HLS manifest, init map, and first 2 audio segments
     /// into RAM so switching to the next track is practically instant (< 100 ms)!
     pub async fn prefetch_track(&self, sc_id: &str) {
@@ -1214,16 +1233,28 @@ impl SoundCloudClient {
         })
     }
 
-    pub async fn generate_my_wave(&self) -> Result<(Vec<Track>, Vec<String>), String> {
+    pub async fn generate_my_wave(
+        &self,
+        mode: &str,
+        mood: &str,
+    ) -> Result<(Vec<Track>, Vec<String>), String> {
         let likes = self.get_my_likes(false).await?;
-        if likes.is_empty() {
+        if likes.is_empty() && mood == "all" {
             return Err("В твоих любимых пока нет треков — поставь пару лайков для «Моей волны»!".to_string());
         }
 
         let liked_ids: HashSet<String> = likes.iter().filter_map(|t| t.sc_id.clone()).collect();
+        let mood_query: Option<&str> = match mood {
+            "chill" => Some("lofi chill ambient beats"),
+            "energy" => Some("phonk drum and bass hype electronic"),
+            "night" => Some("night drive synthwave dark trap"),
+            "rap" => Some("hip hop rap trap 2026"),
+            "rock" => Some("indie rock alt rock post punk"),
+            _ => None,
+        };
 
         // Pick 5 fresh random seed tracks from user's likes, avoiding seeds used in previous waves
-        let seeds: Vec<Track> = {
+        let seeds: Vec<Track> = if !likes.is_empty() {
             let mut used = self.recent_wave_seeds.lock().unwrap();
             let mut fresh: Vec<Track> = likes
                 .iter()
@@ -1243,6 +1274,8 @@ impl SoundCloudClient {
                 }
             }
             picked
+        } else {
+            Vec::new()
         };
 
         let mut seed_artists: Vec<String> = Vec::new();
@@ -1252,12 +1285,30 @@ impl SoundCloudClient {
             }
         }
 
-        // Fetch related tracks for all 5 seeds in parallel for instant wave generation!
+        // Fetch related tracks for all seeds in parallel for instant wave generation!
         let futs = seeds.iter().filter_map(|s| s.sc_id.clone()).map(|sid| async move {
             self.api_get(&format!("/tracks/{}/related", sid), &[("limit", "15".to_string())])
                 .await
         });
-        let results = join_all(futs).await;
+        let mut results = join_all(futs).await;
+
+        // If user chose a specific mood/genre vibe, also blend fresh tracks matching that vibe!
+        if let Some(mq) = mood_query {
+            let offset = (rand::random::<u32>() % 40).to_string();
+            if let Ok(sr) = self
+                .api_get(
+                    "/search/tracks",
+                    &[
+                        ("q", mq.to_string()),
+                        ("limit", "30".to_string()),
+                        ("offset", offset),
+                    ],
+                )
+                .await
+            {
+                results.push(Ok(sr));
+            }
+        }
 
         let mut raw_candidates: Vec<Track> = Vec::new();
         let mut seen_cand: HashSet<String> = HashSet::new();
@@ -1293,7 +1344,7 @@ impl SoundCloudClient {
             }
         }
 
-        if raw_candidates.is_empty() {
+        if raw_candidates.is_empty() && likes.is_empty() {
             return Err("Не удалось подобрать похожие треки — попробуй нажать ещё раз".to_string());
         }
 
@@ -1321,12 +1372,11 @@ impl SoundCloudClient {
                 }
                 *cnt += 1;
                 wave.push(t.clone());
-                if wave.len() >= 40 {
+                if wave.len() >= 36 {
                     break;
                 }
             }
 
-            // If almost everything was in recent_tracks, clear history and refill so every click stays rich!
             if wave.len() < 12 {
                 recent_tracks.clear();
                 let mut picked_ids: HashSet<String> = wave.iter().filter_map(|t| t.sc_id.clone()).collect();
@@ -1334,11 +1384,29 @@ impl SoundCloudClient {
                     let Some(ref tid) = t.sc_id else { continue };
                     if picked_ids.insert(tid.clone()) {
                         wave.push(t.clone());
-                        if wave.len() >= 36 {
+                        if wave.len() >= 32 {
                             break;
                         }
                     }
                 }
+            }
+
+            // If user selected "mix" mode (discoveries + familiar favorites), weave ~30% random likes in!
+            if mode == "mix" && !likes.is_empty() {
+                let mut fav_pool = likes.clone();
+                fav_pool.shuffle(&mut rng);
+                let mut used_ids: HashSet<String> = wave.iter().filter_map(|t| t.sc_id.clone()).collect();
+                let mix_count = (wave.len() / 3).clamp(4, 12);
+                for fav in fav_pool.into_iter() {
+                    let Some(ref tid) = fav.sc_id else { continue };
+                    if used_ids.insert(tid.clone()) {
+                        wave.push(fav);
+                        if wave.len() >= 32 + mix_count {
+                            break;
+                        }
+                    }
+                }
+                wave.shuffle(&mut rng);
             }
 
             for t in &wave {
