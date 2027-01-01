@@ -471,6 +471,49 @@ body.desktop-app .app-frame {
 .dev-project-url { font-size: 12.5px; color: #7dd3fc; margin-top: 2px; }
 .dev-project-go { font-size: 12px; font-weight: 700; color: #ffb085; flex-shrink: 0; }
 
+/* Bug Report Drawer */
+.bug-field { margin-bottom: 12px; }
+.bug-counter { font-size: 11.5px; font-weight: 700; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.bug-counter.warn { color: #fbbf24; }
+.bug-counter.max { color: #f87171; }
+.bug-textarea {
+  width: 100%;
+  resize: vertical;
+  min-height: 105px;
+  background: #101014;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 9px 11px;
+  color: #fff;
+  font: inherit;
+  font-size: 13px;
+  outline: none;
+}
+.bug-textarea:focus { border-color: var(--sc); }
+.bug-attach-box {
+  padding: 13px 12px;
+  border: 1.5px dashed var(--border-bright);
+  border-radius: 10px;
+  text-align: center;
+  background: rgba(255, 255, 255, 0.02);
+  transition: border-color 0.14s, background 0.14s;
+}
+.bug-attach-box.drag { border-color: var(--sc); background: var(--sc-soft); }
+.bug-attach-list {
+  display: flex; flex-direction: column; gap: 6px; margin-top: 8px;
+}
+.bug-attach-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 9px; border-radius: 7px;
+  background: var(--bg-card); border: 1px solid var(--border);
+  font-size: 12px;
+}
+.bug-attach-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+.bug-success-box {
+  margin-top: 14px; padding: 12px; border-radius: 10px;
+  background: rgba(34, 197, 94, 0.1); border: 1px solid rgba(34, 197, 94, 0.45);
+}
+
 .sc-dur { font-size: 12px; color: var(--text-dim); font-variant-numeric: tabular-nums; min-width: 38px; text-align: right; }
 
 /* SoundCloud Sticky Bottom Player Bar */

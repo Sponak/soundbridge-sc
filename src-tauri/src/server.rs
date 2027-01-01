@@ -71,7 +71,6 @@ pub struct AppContext {
     pub clients: Mutex<HashMap<u64, String>>, // client_id -> role
     pub client_seq: AtomicU64,
     pub tauri_tx: tokio::sync::mpsc::UnboundedSender<TauriAction>,
-    pub login_waiter: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
 }
 
 fn load_last_session(path: &PathBuf) -> Option<LastSession> {
@@ -188,7 +187,6 @@ impl AppContext {
             clients: Mutex::new(HashMap::new()),
             client_seq: AtomicU64::new(1),
             tauri_tx,
-            login_waiter: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -1127,19 +1125,9 @@ async fn api_sc_login(
         }
     }
 
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    *ctx.login_waiter.lock().await = Some(tx);
+    // Non-blocking: open SoundCloud login window and return immediately so HTTP/UI never hangs!
     let _ = ctx.tauri_tx.send(TauriAction::OpenLogin);
-
-    let logged_in = rx.await.unwrap_or(false);
-    if logged_in {
-        let user = ctx.sc.get_me(true).await.ok().flatten();
-        ctx.state.lock().unwrap().sc_user = user.clone();
-        ctx.broadcast_state(Some(json!({ "kind": "auth" })));
-        Json(json!({ "ok": user.is_some(), "user": user, "loggedIn": true })).into_response()
-    } else {
-        Json(json!({ "ok": false, "canceled": true })).into_response()
-    }
+    Json(json!({ "ok": true, "opened": true })).into_response()
 }
 
 async fn api_sc_logout(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
@@ -1530,6 +1518,167 @@ async fn api_open_external(State(ctx): State<Arc<AppContext>>, Json(body): Json<
     Json(json!({ "ok": false }))
 }
 
+// ---------- Bug Report API (max 500 chars + up to 5 attachments + safe diagnostics) ----------
+
+async fn api_bug_report(State(ctx): State<Arc<AppContext>>, mut mp: Multipart) -> Response {
+    let mut raw_text = String::new();
+    let mut include_diag = true;
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+
+    while let Ok(Some(field)) = mp.next_field().await {
+        let name = field.name().unwrap_or("").to_string();
+        if name == "text" {
+            if let Ok(t) = field.text().await {
+                raw_text = t;
+            }
+        } else if name == "includeDiag" {
+            if let Ok(t) = field.text().await {
+                include_diag = t != "false";
+            }
+        } else if name == "files" && files.len() < 5 {
+            let orig = field.file_name().unwrap_or("attachment.bin").to_string();
+            // Sanitize filename safely
+            let safe: String = orig
+                .chars()
+                .map(|c| {
+                    if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let safe = safe.trim().trim_start_matches('.').to_string();
+            let final_name = if safe.is_empty() {
+                format!("file_{}.bin", files.len() + 1)
+            } else {
+                safe
+            };
+            if let Ok(data) = field.bytes().await {
+                if !data.is_empty() && data.len() <= 10 * 1024 * 1024 {
+                    files.push((final_name, data.to_vec()));
+                }
+            }
+        }
+    }
+
+    let trimmed = raw_text.trim().to_string();
+    let char_count = trimmed.chars().count();
+    if char_count == 0 {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "Опиши ошибку (до 500 символов)" }))).into_response();
+    }
+    if char_count > 500 {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "Текст ошибки не должен превышать 500 символов" }))).into_response();
+    }
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let folder_name = format!("bug-{}", ts);
+    let report_dir = ctx.data_dir.join("bug-reports").join(&folder_name);
+    if fs::create_dir_all(&report_dir).is_err() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": "Не удалось создать папку для отчёта" }))).into_response();
+    }
+
+    let mut saved_files = Vec::new();
+    for (idx, (fname, data)) in files.into_iter().enumerate() {
+        let unique = format!("{}_{}", idx + 1, fname);
+        if fs::write(report_dir.join(&unique), &data).is_ok() {
+            saved_files.push(unique);
+        }
+    }
+
+    // Safe diagnostics (NEVER includes OAuth tokens or secrets!)
+    let diag = if include_diag {
+        let st = ctx.state.lock().unwrap();
+        Some(json!({
+            "appVersion": env!("CARGO_PKG_VERSION"),
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "loggedIn": st.sc_user.is_some(),
+            "queueLen": st.queue.len(),
+            "currentIndex": st.current_index,
+            "isPlaying": st.is_playing,
+            "offlineCount": st.offline_count,
+            "eqEnabled": st.eq.enabled,
+            "eqPreset": st.eq.preset,
+            "widgetEnabled": st.widget_enabled,
+            "btStatus": st.bluetooth.status,
+            "attachmentsCount": saved_files.len()
+        }))
+    } else {
+        None
+    };
+
+    let report_json = json!({
+        "timestamp": ts,
+        "text": trimmed,
+        "attachments": saved_files,
+        "diagnostics": diag,
+    });
+    let _ = fs::write(
+        report_dir.join("report.json"),
+        serde_json::to_string_pretty(&report_json).unwrap_or_default(),
+    );
+
+    let mut body_md = format!("### Описание ошибки\n{}\n", trimmed);
+    if !saved_files.is_empty() {
+        body_md.push_str(&format!(
+            "\n### Вложения\nПрикреплено файлов: {} ({})\n*(Перетащите файлы из открытой папки отчёта прямо сюда)*\n",
+            saved_files.len(),
+            saved_files.join(", ")
+        ));
+    }
+    if let Some(ref d) = diag {
+        body_md.push_str(&format!(
+            "\n### Диагностика SoundBridge\n```json\n{}\n```\n",
+            serde_json::to_string_pretty(d).unwrap_or_default()
+        ));
+    }
+    let _ = fs::write(report_dir.join("report.txt"), &body_md);
+
+    let short_title: String = trimmed.chars().take(60).collect();
+    let title = format!("[Bug] {}", short_title.replace('\n', " "));
+    let github_issue_url = format!(
+        "https://github.com/kirillagut666/soundbridge-sc/issues/new?title={}&body={}",
+        urlencoding::encode(&title),
+        urlencoding::encode(&body_md)
+    );
+    let mailto_url = format!(
+        "mailto:kirillagutin1@gmail.com?subject={}&body={}",
+        urlencoding::encode(&title),
+        urlencoding::encode(&body_md)
+    );
+
+    Json(json!({
+        "ok": true,
+        "folderName": folder_name,
+        "folderPath": report_dir.to_string_lossy().to_string(),
+        "savedFiles": saved_files,
+        "githubIssueUrl": github_issue_url,
+        "mailtoUrl": mailto_url,
+        "summaryText": body_md
+    }))
+    .into_response()
+}
+
+async fn api_bug_report_open_folder(
+    State(ctx): State<Arc<AppContext>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    if let Some(fname) = body.get("folderName").and_then(|v| v.as_str()) {
+        if !fname.is_empty() && !fname.contains("..") && !fname.contains('/') && !fname.contains('\\') {
+            let dir = ctx.data_dir.join("bug-reports").join(fname);
+            if dir.exists() {
+                let _ = open::that(dir);
+                return Json(json!({ "ok": true }));
+            }
+        }
+    }
+    Json(json!({ "ok": false }))
+}
+
 async fn api_app_focus(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
     let _ = ctx.tauri_tx.send(TauriAction::FocusMain);
     Json(json!({ "ok": true }))
@@ -1893,6 +2042,8 @@ pub fn build_router(ctx: Arc<AppContext>) -> Router {
         .route("/api/widget/toggle", post(api_widget_toggle))
         .route("/api/widget/drag", post(api_widget_drag))
         .route("/api/open-external", post(api_open_external))
+        .route("/api/bug-report", post(api_bug_report).layer(DefaultBodyLimit::max(60 * 1024 * 1024)))
+        .route("/api/bug-report/open-folder", post(api_bug_report_open_folder))
         .route("/api/app/focus", post(api_app_focus))
         .route("/api/app/update", post(api_app_update))
         .route("/api/library", get(api_library))

@@ -58,6 +58,10 @@
           <option value="">🎧 Наушники ПК</option>
         </select>
 
+        <button class="nav-pill" id="openBugBtn" title="Сообщить об ошибке">
+          🐛
+        </button>
+
         <button class="nav-pill" id="openDevBtn" title="О разработчике">
           👤
         </button>
@@ -448,6 +452,55 @@
           </div>
           <span class="dev-project-go">Открыть ↗</span>
         </a>
+      </div>
+
+      <button class="btn" id="devToBugBtn" style="width:100%;margin-top:14px;">🐛 Сообщить об ошибке</button>
+    </div>
+  </aside>
+
+  <!-- Drawer: Bug Report (max 500 chars + attachments) -->
+  <aside class="drawer hidden" id="drawer-bug">
+    <div class="drawer-head">
+      <h3>🐛 Сообщить об ошибке</h3>
+      <button class="btn btn-sm" data-close-drawer>✕</button>
+    </div>
+    <div class="drawer-body">
+      <p style="font-size:12.5px;color:var(--text-muted);margin-bottom:10px;">
+        Опиши проблему (до 500 символов) и при желании прикрепи скриншоты или файлы. Можно также вставить скриншот через <strong>Ctrl+V</strong>.
+      </p>
+
+      <div class="bug-field">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
+          <label for="bugTextInput" style="font-size:12.5px;font-weight:700;">Что случилось?</label>
+          <span id="bugCharCount" class="bug-counter">0 / 500</span>
+        </div>
+        <textarea id="bugTextInput" class="bug-textarea" maxlength="500" rows="5" placeholder="Например: нажал включить трек, не запустился, потом открыл вход..."></textarea>
+      </div>
+
+      <div class="bug-attach-box" id="bugDropzone">
+        <div style="font-weight:700;font-size:13px;">📎 Прикрепить вложения (до 5 файлов)</div>
+        <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">Скриншоты PNG/JPG, логи TXT/LOG/JSON или ZIP (до 10 МБ каждый)</div>
+        <button class="btn btn-sm" id="bugPickFilesBtn" type="button" style="margin-top:8px;">Выбрать файлы</button>
+        <input type="file" id="bugFileInput" multiple accept="image/*,.txt,.log,.json,.zip" class="hidden" />
+      </div>
+
+      <div id="bugAttachmentsList" class="bug-attach-list"></div>
+
+      <label style="display:flex;align-items:center;gap:7px;font-size:12px;color:var(--text-muted);margin:10px 0 12px;cursor:pointer;">
+        <input type="checkbox" id="bugIncludeDiagCheck" checked />
+        Приложить техническую диагностику (без токенов и паролей)
+      </label>
+
+      <button class="btn btn-sc" id="bugSubmitBtn" style="width:100%;padding:10px;">📨 Сохранить и отправить отчёт</button>
+
+      <div id="bugSuccessBox" class="bug-success-box hidden">
+        <div style="font-weight:800;color:#4ade80;margin-bottom:6px;">✓ Отчёт сохранён!</div>
+        <div id="bugSuccessHint" style="font-size:12px;color:var(--text-muted);margin-bottom:10px;"></div>
+        <div style="display:flex;flex-direction:column;gap:7px;">
+          <button class="btn btn-sc btn-sm" id="bugOpenGithubBtn">🐙 Отправить в GitHub Issues</button>
+          <button class="btn btn-sm" id="bugOpenFolderBtn">📂 Открыть папку с вложениями</button>
+          <button class="btn btn-sm" id="bugOpenMailBtn">✉️ Отправить на почту</button>
+        </div>
       </div>
     </div>
   </aside>

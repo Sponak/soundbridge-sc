@@ -626,13 +626,13 @@
     const iframe = $('scFallbackFrame');
     let widgetStarted = false;
 
-    // Watchdog: standard Electron lacks Widevine CDM, so DRM-only tracks can stall silently at 0:00.
-    // If SC.Widget hasn't advanced playback within 4.5s, notify clearly and auto-skip cleanly!
+    // Watchdog: standard WebView2/Electron lacks Widevine CDM, so DRM-only tracks stall at 0:00.
+    // Skip quickly (2.5s) instead of freezing playback!
     if (widgetWatchdogTimer) clearTimeout(widgetWatchdogTimer);
     widgetWatchdogTimer = setTimeout(() => {
       if (expectedSeq !== loadSeq || !usingWidget || widgetStarted || !state?.isPlaying) return;
       skipUnplayableTrack(trackTitle, 'защищён DRM (Widevine) на SoundCloud', expectedSeq);
-    }, 4500);
+    }, 2500);
 
     if (iframe && window.SC && window.SC.Widget) {
       const w = window.SC.Widget(iframe);
@@ -1432,7 +1432,7 @@
     }
     closeDrawers();
     activeDrawerId = id;
-    const needsBackdrop = (id === 'drawer-bt' || id === 'drawer-remote' || id === 'drawer-dev');
+    const needsBackdrop = (id === 'drawer-bt' || id === 'drawer-remote' || id === 'drawer-dev' || id === 'drawer-bug');
     $('drawerBackdrop').classList.toggle('hidden', !needsBackdrop);
     $(id).classList.remove('hidden');
     if (id === 'drawer-bt') loadBtDevices();
@@ -1449,10 +1449,153 @@
   $('openBtBtn').addEventListener('click', () => openDrawer('drawer-bt'));
   $('heroBtBtn').addEventListener('click', () => openDrawer('drawer-bt'));
   $('openRemoteBtn').addEventListener('click', () => openDrawer('drawer-remote'));
+  $('openBugBtn')?.addEventListener('click', () => openDrawer('drawer-bug'));
+  $('devToBugBtn')?.addEventListener('click', () => openDrawer('drawer-bug'));
   $('openDevBtn')?.addEventListener('click', () => openDrawer('drawer-dev'));
   $('copyDevEmailBtn')?.addEventListener('click', () => {
     const mail = $('devEmailText')?.textContent?.trim();
     if (mail) navigator.clipboard?.writeText(mail).then(() => toast('Почта скопирована!', 'ok')).catch(() => {});
+  });
+
+  // ---------- Bug Report Drawer (max 500 chars + up to 5 attachments + Ctrl+V screenshot) ----------
+  let bugFiles = [];
+  let lastBugResult = null;
+
+  function openExternalSafe(url) {
+    if (!url) return;
+    if (isTauriApp) {
+      fetch('/api/open-external', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url }),
+      }).catch(() => {});
+    } else {
+      window.open(url, '_blank', 'noopener');
+    }
+  }
+
+  function updateBugCounter() {
+    const inp = $('bugTextInput');
+    const cnt = $('bugCharCount');
+    if (!inp || !cnt) return;
+    if (inp.value.length > 500) inp.value = inp.value.slice(0, 500);
+    const len = inp.value.length;
+    cnt.textContent = `${len} / 500`;
+    cnt.classList.toggle('warn', len >= 420 && len < 500);
+    cnt.classList.toggle('max', len >= 500);
+  }
+
+  function renderBugAttachments() {
+    const list = $('bugAttachmentsList');
+    if (!list) return;
+    if (!bugFiles.length) {
+      list.innerHTML = '';
+      return;
+    }
+    list.innerHTML = bugFiles.map((f, idx) => `
+      <div class="bug-attach-item">
+        <span class="bug-attach-name">📄 ${escHtml(f.name)} (${(f.size / 1024).toFixed(0)} КБ)</span>
+        <button class="btn btn-sm" data-bug-rm="${idx}" title="Убрать">✕</button>
+      </div>
+    `).join('');
+  }
+
+  function addBugFiles(fileList) {
+    for (const f of Array.from(fileList || [])) {
+      if (bugFiles.length >= 5) {
+        toast('Максимум 5 вложений на один отчёт', 'err');
+        break;
+      }
+      if (f.size > 10 * 1024 * 1024) {
+        toast(`Файл «${f.name}» больше 10 МБ — пропущен`, 'err');
+        continue;
+      }
+      bugFiles.push(f);
+    }
+    renderBugAttachments();
+  }
+
+  $('bugTextInput')?.addEventListener('input', updateBugCounter);
+  $('bugTextInput')?.addEventListener('paste', (e) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const pastedFiles = [];
+    for (const it of items) {
+      if (it.kind === 'file') {
+        const f = it.getAsFile();
+        if (f) pastedFiles.push(f);
+      }
+    }
+    if (pastedFiles.length) addBugFiles(pastedFiles);
+  });
+  $('bugPickFilesBtn')?.addEventListener('click', () => $('bugFileInput')?.click());
+  $('bugFileInput')?.addEventListener('change', () => {
+    addBugFiles($('bugFileInput').files);
+    $('bugFileInput').value = '';
+  });
+  $('bugDropzone')?.addEventListener('dragover', (e) => { e.preventDefault(); $('bugDropzone').classList.add('drag'); });
+  $('bugDropzone')?.addEventListener('dragleave', () => $('bugDropzone').classList.remove('drag'));
+  $('bugDropzone')?.addEventListener('drop', (e) => {
+    e.preventDefault();
+    $('bugDropzone').classList.remove('drag');
+    addBugFiles(e.dataTransfer.files);
+  });
+  $('bugAttachmentsList')?.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-bug-rm]');
+    if (!b) return;
+    bugFiles.splice(Number(b.dataset.bugRm), 1);
+    renderBugAttachments();
+  });
+
+  $('bugSubmitBtn')?.addEventListener('click', async () => {
+    const text = ($('bugTextInput')?.value || '').trim();
+    if (!text) return toast('Напиши краткое описание ошибки (до 500 символов)', 'err');
+    if (text.length > 500) return toast('Максимум 500 символов', 'err');
+
+    const btn = $('bugSubmitBtn');
+    btn.disabled = true;
+    btn.textContent = '⏳ Сохраняю отчёт...';
+    try {
+      const fd = new FormData();
+      fd.append('text', text);
+      fd.append('includeDiag', $('bugIncludeDiagCheck')?.checked ? 'true' : 'false');
+      for (const f of bugFiles) fd.append('files', f, f.name);
+
+      const res = await fetch('/api/bug-report', { method: 'POST', body: fd });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Ошибка отправки отчёта');
+
+      lastBugResult = data;
+      $('bugSuccessBox')?.classList.remove('hidden');
+      $('bugSuccessHint').textContent = data.savedFiles?.length
+        ? `Сохранено вложений: ${data.savedFiles.length}. Нажми кнопку ниже, чтобы отправить разработчику в GitHub Issues или на почту.`
+        : 'Текст и диагностика готовы! Нажми кнопку ниже, чтобы отправить разработчику.';
+      $('bugTextInput').value = '';
+      bugFiles = [];
+      updateBugCounter();
+      renderBugAttachments();
+      toast('✓ Отчёт об ошибке сформирован!', 'ok');
+    } catch (err) {
+      toast(err.message, 'err');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '📨 Сохранить и отправить отчёт';
+    }
+  });
+
+  $('bugOpenGithubBtn')?.addEventListener('click', () => {
+    if (lastBugResult?.githubIssueUrl) openExternalSafe(lastBugResult.githubIssueUrl);
+  });
+  $('bugOpenMailBtn')?.addEventListener('click', () => {
+    if (lastBugResult?.mailtoUrl) openExternalSafe(lastBugResult.mailtoUrl);
+  });
+  $('bugOpenFolderBtn')?.addEventListener('click', () => {
+    if (!lastBugResult?.folderName) return;
+    fetch('/api/bug-report/open-folder', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ folderName: lastBugResult.folderName }),
+    }).catch(() => {});
   });
   $('openQueueBtn').addEventListener('click', () => openDrawer('drawer-queue'));
   $('openEqBtn').addEventListener('click', () => {
@@ -1608,6 +1751,8 @@
       const data = await res.json();
       if (data.ok && data.user) {
         toast(`Добро пожаловать, ${data.user.username}! Загружаю твои треки и реки ☁️`, 'ok');
+      } else if (data.opened) {
+        toast('Окно входа SoundCloud открыто — после входа оно закроется само', 'ok');
       } else if (data.canceled) {
         toast('Вход отменён');
       } else if (data.error) {

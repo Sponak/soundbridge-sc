@@ -21,9 +21,10 @@ use url::Url;
 static IS_QUITTING: AtomicBool = AtomicBool::new(false);
 static ALLOW_WIDGET_CLOSE: AtomicBool = AtomicBool::new(false);
 
-// Shared across BOTH main & widget windows so WebView2 shares ONE single lightweight renderer process
-// and never fails to create the second window due to mismatched browser args!
-const WEBVIEW_ARGS: &str = "--autoplay-policy=no-user-gesture-required --renderer-process-limit=1 --js-flags=--max-old-space-size=96 --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,BackForwardCache,MediaRouter,OptimizationHints";
+// Shared across BOTH main & widget windows.
+// IMPORTANT: Never force --renderer-process-limit=1 or --max-old-space-size=96, as that starves V8 GC
+// and freezes WebView2 when hls.js + SoundCloud pages run simultaneously!
+const WEBVIEW_ARGS: &str = "--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,BackForwardCache,MediaRouter,OptimizationHints";
 
 #[cfg(windows)]
 fn trim_process_memory() {
@@ -234,39 +235,25 @@ fn open_soundcloud_login(app: &AppHandle, ctx: Arc<AppContext>) {
         .data_directory(auth_dir)
         .build()
     else {
-        let ctx_fail = ctx.clone();
-        tauri::async_runtime::spawn(async move {
-            if let Some(tx) = ctx_fail.login_waiter.lock().await.take() {
-                let _ = tx.send(false);
-            }
-        });
         return;
     };
 
     let settled = Arc::new(AtomicBool::new(false));
     let settled_close = settled.clone();
-    let ctx_close = ctx.clone();
     win.on_window_event(move |ev| {
         if let WindowEvent::Destroyed = ev {
-            if !settled_close.swap(true, Ordering::SeqCst) {
-                let c = ctx_close.clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Some(tx) = c.login_waiter.lock().await.take() {
-                        let _ = tx.send(false);
-                    }
-                });
-            }
+            settled_close.store(true, Ordering::SeqCst);
         }
     });
 
-    // Poll SoundCloud HTTP-only cookies natively via Tauri v2 WebviewWindow::cookies_for_url!
+    // Poll SoundCloud HTTP-only cookies gently (every 2.2s) so COM/UI thread is NEVER starved!
     let app_poll = app.clone();
     let ctx_poll = ctx.clone();
     let settled_poll = settled.clone();
     tauri::async_runtime::spawn(async move {
         let sc_url = Url::parse("https://soundcloud.com").unwrap();
         loop {
-            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
             if settled_poll.load(Ordering::SeqCst) {
                 break;
             }
@@ -281,9 +268,9 @@ fn open_soundcloud_login(app: &AppHandle, ctx: Arc<AppContext>) {
                     if !settled_poll.swap(true, Ordering::SeqCst) {
                         ctx_poll.sc.save_auth(Some(c.value().to_string()), None);
                         let _ = w.destroy();
-                        if let Some(tx) = ctx_poll.login_waiter.lock().await.take() {
-                            let _ = tx.send(true);
-                        }
+                        let user = ctx_poll.sc.get_me(true).await.ok().flatten();
+                        ctx_poll.state.lock().unwrap().sc_user = user;
+                        ctx_poll.broadcast_state(Some(json!({ "kind": "auth" })));
                     }
                     break;
                 }
