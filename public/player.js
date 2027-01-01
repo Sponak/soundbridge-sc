@@ -774,6 +774,7 @@
     hideWidgetFallback();
     destroyHls();
     audioEl.pause();
+    audioEl.autoplay = Boolean(autoplay || state?.isPlaying);
     audioEl.removeAttribute('src');
     try { audioEl.load(); } catch {}
 
@@ -820,12 +821,13 @@
         const isHls = String(data.protocol || '').toLowerCase().includes('hls');
         if (isHls && window.Hls && window.Hls.isSupported()) {
           const hlsInst = new window.Hls({
-            enableWorker: true,
+            enableWorker: false,
+            startFragPrefetch: true,
             lowLatencyMode: false,
             startPosition: targetSeekSec > 0 ? targetSeekSec : 0,
-            maxBufferLength: 15,
-            maxMaxBufferLength: 30,
-            backBufferLength: 10,
+            maxBufferLength: 12,
+            maxMaxBufferLength: 24,
+            backBufferLength: 6,
           });
           hls = hlsInst;
 
@@ -931,6 +933,7 @@
         done = true;
         audioEl.removeEventListener('canplay', onReady);
         audioEl.removeEventListener('loadeddata', onReady);
+        audioEl.removeEventListener('loadedmetadata', onReady);
         clearTimeout(t1);
         clearTimeout(t2);
         resolve();
@@ -940,8 +943,9 @@
       };
       audioEl.addEventListener('canplay', onReady);
       audioEl.addEventListener('loadeddata', onReady);
-      const t1 = setTimeout(onReady, 350);
-      const t2 = setTimeout(async () => { await attempt(); finish(); }, 1500);
+      audioEl.addEventListener('loadedmetadata', onReady);
+      const t1 = setTimeout(onReady, 100);
+      const t2 = setTimeout(async () => { await attempt(); finish(); }, 900);
     });
   }
 

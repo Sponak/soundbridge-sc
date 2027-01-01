@@ -372,8 +372,35 @@ impl AppContext {
         }
     }
 
+    pub fn prefetch_upcoming(self: &Arc<Self>) {
+        let upcoming_ids: Vec<String> = {
+            let st = self.state.lock().unwrap();
+            if st.current_index < 0 {
+                Vec::new()
+            } else {
+                let start = (st.current_index as usize) + 1;
+                let end = (start + 2).min(st.queue.len());
+                st.queue[start..end]
+                    .iter()
+                    .filter(|t| t.source == "soundcloud")
+                    .filter_map(|t| t.sc_id.clone())
+                    .filter(|id| self.offline.get_entry(id).is_none())
+                    .collect()
+            }
+        };
+        if upcoming_ids.is_empty() {
+            return;
+        }
+        for sid in upcoming_ids {
+            let sc = self.sc.clone();
+            tauri::async_runtime::spawn(async move {
+                sc.prefetch_track(&sid).await;
+            });
+        }
+    }
+
     pub fn replace_queue_and_play(
-        &self,
+        self: &Arc<Self>,
         tracks: Vec<Track>,
         start_index: usize,
         context_title: String,
@@ -435,6 +462,7 @@ impl AppContext {
         self.persist_last_session();
         self.broadcast_state(None);
         self.broadcast_command("load_current", json!({ "autoplay": true }));
+        self.prefetch_upcoming();
     }
 
     pub fn enqueue_tracks(&self, tracks: Vec<Track>, play_now: bool) {
@@ -614,6 +642,7 @@ impl AppContext {
                 } else {
                     self.persist_last_session();
                     self.broadcast_command("load_current", json!({ "autoplay": true }));
+                    self.prefetch_upcoming();
                 }
                 // Infinite My Wave: automatically prefetch & append fresh tracks when <= 5 left
                 self.maybe_extend_my_wave(stopped);
@@ -762,6 +791,7 @@ impl AppContext {
                         self.persist_last_session();
                         self.broadcast_state(None);
                         self.broadcast_command("load_current", json!({ "autoplay": true }));
+                        self.prefetch_upcoming();
                         self.maybe_extend_my_wave(false);
                     }
                 }
@@ -1578,6 +1608,8 @@ async fn api_sc_resolve(State(ctx): State<Arc<AppContext>>, Json(body): Json<Val
 }
 
 async fn api_sc_stream(State(ctx): State<Arc<AppContext>>, Path(id): Path<String>) -> Response {
+    // Warm up the next 2 tracks in queue in the background while current track loads!
+    ctx.prefetch_upcoming();
     if let Some(off) = ctx.offline.get_entry(&id) {
         return Json(json!({
             "offline": true,
@@ -1618,6 +1650,17 @@ async fn api_sc_proxy(
     if !SoundCloudClient::is_allowed_proxy_url(&q.url) {
         return (StatusCode::FORBIDDEN, "Forbidden proxy URL").into_response();
     }
+    // Instant RAM hit (< 1ms) for prefetched HLS manifests, init segments, and first audio segments!
+    if headers.get(header::RANGE).is_none() {
+        if let Some(cached) = ctx.sc.get_cached_proxy(&q.url) {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, cached.content_type)
+                .header(header::CACHE_CONTROL, "no-cache")
+                .body(Body::from(cached.body))
+                .unwrap();
+        }
+    }
     let mut req = ctx.sc.http().get(&q.url).header(header::USER_AGENT, UA);
     if let Some(r) = headers.get(header::RANGE) {
         req = req.header(header::RANGE, r);
@@ -1640,6 +1683,11 @@ async fn api_sc_proxy(
         };
         if text.trim_start().starts_with("#EXTM3U") {
             let rewritten = SoundCloudClient::rewrite_m3u8(&text, &q.url);
+            ctx.sc.put_cached_proxy(
+                q.url.clone(),
+                "application/vnd.apple.mpegurl".to_string(),
+                bytes::Bytes::from(rewritten.clone()),
+            );
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")

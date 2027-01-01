@@ -1,14 +1,15 @@
 use crate::models::{ScUser, Track};
 use base64::Engine;
+use bytes::Bytes;
 use futures_util::future::join_all;
 use rand::seq::SliceRandom;
 use rand::RngCore;
 use regex::Regex;
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -68,6 +69,75 @@ struct CachedLikes {
     tracks: Vec<Track>,
 }
 
+#[derive(Clone)]
+struct CachedStream {
+    fetched_at: Instant,
+    info: StreamInfo,
+}
+
+#[derive(Clone)]
+pub struct CachedProxyItem {
+    pub content_type: String,
+    pub body: Bytes,
+    fetched_at: Instant,
+}
+
+struct ProxyWarmCache {
+    map: HashMap<String, CachedProxyItem>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+}
+
+impl ProxyWarmCache {
+    const MAX_BYTES: usize = 12 * 1024 * 1024; // Hard 12 MB RAM cap for instant track switching
+    const MAX_ENTRIES: usize = 48;
+    const TTL_SECS: u64 = 300; // 5 minutes
+
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<CachedProxyItem> {
+        let item = self.map.get(key)?;
+        if item.fetched_at.elapsed() > Duration::from_secs(Self::TTL_SECS) {
+            return None;
+        }
+        Some(item.clone())
+    }
+
+    fn insert(&mut self, key: String, content_type: String, body: Bytes) {
+        if body.len() > 3 * 1024 * 1024 {
+            return;
+        }
+        if let Some(old) = self.map.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.body.len());
+        }
+        while (self.total_bytes + body.len() > Self::MAX_BYTES || self.map.len() >= Self::MAX_ENTRIES)
+            && !self.order.is_empty()
+        {
+            if let Some(oldest) = self.order.pop_front() {
+                if let Some(rem) = self.map.remove(&oldest) {
+                    self.total_bytes = self.total_bytes.saturating_sub(rem.body.len());
+                }
+            }
+        }
+        self.total_bytes += body.len();
+        self.order.push_back(key.clone());
+        self.map.insert(
+            key,
+            CachedProxyItem {
+                content_type,
+                body,
+                fetched_at: Instant::now(),
+            },
+        );
+    }
+}
+
 pub struct SoundCloudClient {
     http: reqwest::Client,
     auth_file: PathBuf,
@@ -81,6 +151,9 @@ pub struct SoundCloudClient {
     oauth_refresh_lock: tokio::sync::Mutex<()>,
     recent_wave_seeds: Mutex<HashSet<String>>,
     recent_wave_tracks: Mutex<HashSet<String>>,
+    stream_cache: Mutex<HashMap<String, CachedStream>>,
+    proxy_cache: Mutex<ProxyWarmCache>,
+    prefetching_ids: Mutex<HashSet<String>>,
 }
 
 fn now_ms() -> u64 {
@@ -204,7 +277,126 @@ impl SoundCloudClient {
             oauth_refresh_lock: tokio::sync::Mutex::new(()),
             recent_wave_seeds: Mutex::new(HashSet::new()),
             recent_wave_tracks: Mutex::new(HashSet::new()),
+            stream_cache: Mutex::new(HashMap::new()),
+            proxy_cache: Mutex::new(ProxyWarmCache::new()),
+            prefetching_ids: Mutex::new(HashSet::new()),
         }
+    }
+
+    pub fn get_cached_proxy(&self, url: &str) -> Option<CachedProxyItem> {
+        self.proxy_cache.lock().unwrap().get(url)
+    }
+
+    pub fn put_cached_proxy(&self, url: String, content_type: String, body: Bytes) {
+        self.proxy_cache.lock().unwrap().insert(url, content_type, body);
+    }
+
+    /// Pre-resolves track stream URL + prefetches its HLS manifest, init map, and first 2 audio segments
+    /// into RAM so switching to the next track is practically instant (< 100 ms)!
+    pub async fn prefetch_track(&self, sc_id: &str) {
+        let clean = sc_id.trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        {
+            let mut active = self.prefetching_ids.lock().unwrap();
+            if !active.insert(clean.clone()) {
+                return;
+            }
+        }
+        let info_res = self.get_track_stream(&clean).await;
+        if let Ok(info) = info_res {
+            if !info.blocked && !info.drm_only {
+                if let Some(media_url) = info.url {
+                    let is_hls = info.protocol.to_lowercase().contains("hls")
+                        || media_url.contains(".m3u8")
+                        || media_url.contains("/playlist");
+                    if is_hls && self.get_cached_proxy(&media_url).is_none() {
+                        let m3u8_text = if let Ok(resp) = self.http.get(&media_url).header(USER_AGENT, UA).send().await {
+                            if resp.status().is_success() {
+                                if let Ok(raw) = resp.text().await {
+                                    if raw.trim_start().starts_with("#EXTM3U") {
+                                        let rewritten = Self::rewrite_m3u8(&raw, &media_url);
+                                        self.put_cached_proxy(
+                                            media_url.clone(),
+                                            "application/vnd.apple.mpegurl".to_string(),
+                                            Bytes::from(rewritten),
+                                        );
+                                        Some(raw)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+
+                        // Prefetch #EXT-X-MAP init segment + first 2 audio segments in parallel!
+                        if let Some(raw_m3u8) = m3u8_text {
+                            let seg_urls = Self::extract_first_hls_segments(&raw_m3u8, &media_url, 2);
+                            let futs = seg_urls.into_iter().map(|u| async move {
+                                if self.get_cached_proxy(&u).is_some() {
+                                    return;
+                                }
+                                if let Ok(resp) = self.http.get(&u).header(USER_AGENT, UA).send().await {
+                                    if resp.status().is_success() {
+                                        let ct = resp
+                                            .headers()
+                                            .get(CONTENT_TYPE)
+                                            .and_then(|v| v.to_str().ok())
+                                            .unwrap_or("application/octet-stream")
+                                            .to_string();
+                                        if let Ok(b) = resp.bytes().await {
+                                            if b.len() <= 2 * 1024 * 1024 {
+                                                self.put_cached_proxy(u, ct, b);
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                            let _ = join_all(futs).await;
+                        }
+                    }
+                }
+            }
+        }
+        self.prefetching_ids.lock().unwrap().remove(&clean);
+    }
+
+    fn extract_first_hls_segments(raw_m3u8: &str, base_url: &str, max_media_segs: usize) -> Vec<String> {
+        let base = Url::parse(base_url).ok();
+        let re_uri = Regex::new(r#"URI="([^"]+)""#).unwrap();
+        let mut urls = Vec::new();
+        let mut media_cnt = 0usize;
+        for raw_line in raw_m3u8.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with("#EXT-X-MAP:") {
+                if let Some(caps) = re_uri.captures(line) {
+                    if let Some(abs) = base.as_ref().and_then(|b| b.join(&caps[1]).ok()) {
+                        urls.push(abs.to_string());
+                    }
+                }
+            } else if !line.starts_with('#') {
+                if media_cnt < max_media_segs {
+                    if let Some(abs) = base.as_ref().and_then(|b| b.join(line).ok()) {
+                        urls.push(abs.to_string());
+                        media_cnt += 1;
+                    }
+                }
+                if media_cnt >= max_media_segs {
+                    break;
+                }
+            }
+        }
+        urls
     }
 
     fn persist_oauth_file(&self) {
@@ -1073,6 +1265,22 @@ impl SoundCloudClient {
             if let Ok(rel) = res {
                 if let Some(arr) = rel.get("collection").and_then(|c| c.as_array()) {
                     for item in arr {
+                        // Skip geo-blocked or DRM-only tracks immediately so My Wave never stalls!
+                        let policy = item.get("policy").and_then(|v| v.as_str()).unwrap_or("");
+                        if policy == "BLOCK" {
+                            continue;
+                        }
+                        if let Some(trans) = item.pointer("/media/transcodings").and_then(|v| v.as_array()) {
+                            if !trans.is_empty() {
+                                let has_playable = trans.iter().any(|tr| {
+                                    let p = tr.pointer("/format/protocol").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+                                    !p.contains("encrypted")
+                                });
+                                if !has_playable {
+                                    continue;
+                                }
+                            }
+                        }
                         if let Some(t) = normalize_track(item, false, None) {
                             if let Some(ref tid) = t.sc_id {
                                 if !liked_ids.contains(tid) && seen_cand.insert(tid.clone()) {
@@ -1303,6 +1511,16 @@ impl SoundCloudClient {
     }
 
     pub async fn get_track_stream(&self, sc_id: &str) -> Result<StreamInfo, String> {
+        // Fast RAM cache hit (< 1ms) for prefetched or recently played tracks!
+        {
+            let cache = self.stream_cache.lock().unwrap();
+            if let Some(entry) = cache.get(sc_id) {
+                if entry.fetched_at.elapsed() < Duration::from_secs(420) {
+                    return Ok(entry.info.clone());
+                }
+            }
+        }
+
         let data = self.api_get(&format!("/tracks/{}", sc_id), &[]).await?;
         let policy = data.get("policy").and_then(|v| v.as_str()).unwrap_or("");
         let duration_ms = data
@@ -1409,7 +1627,7 @@ impl SoundCloudClient {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
-        Ok(StreamInfo {
+        let info = StreamInfo {
             blocked: false,
             reason: None,
             drm_only: media_url.is_none(),
@@ -1418,7 +1636,23 @@ impl SoundCloudClient {
             mime_type,
             duration_ms,
             permalink_url,
-        })
+        };
+
+        {
+            let mut cache = self.stream_cache.lock().unwrap();
+            if cache.len() > 80 {
+                cache.retain(|_, v| v.fetched_at.elapsed() < Duration::from_secs(300));
+            }
+            cache.insert(
+                sc_id.to_string(),
+                CachedStream {
+                    fetched_at: Instant::now(),
+                    info: info.clone(),
+                },
+            );
+        }
+
+        Ok(info)
     }
 
     pub fn is_allowed_proxy_url(target: &str) -> bool {
