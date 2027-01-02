@@ -384,6 +384,51 @@
   <!-- Slide-Over Drawers -->
   <div class="drawer-backdrop hidden" id="drawerBackdrop"></div>
 
+  <!-- Drawer: SoundCloud Login (Embedded Window + System Browser / Google / Registration Fallback) -->
+  <aside class="drawer hidden" id="drawer-login">
+    <div class="drawer-head">
+      <h3>☁️ Вход в SoundCloud</h3>
+      <button class="btn btn-sm" data-close-drawer>✕</button>
+    </div>
+    <div class="drawer-body">
+      <div class="settings-section">
+        <div class="settings-section-title">
+          <span>1. Быстрый вход в окне приложения</span>
+        </div>
+        <p style="font-size:12px;color:var(--text-muted);line-height:1.45;margin-bottom:10px;">
+          Подходит для входа по <strong>почте</strong>, <strong>Apple</strong> или <strong>Facebook</strong>. После успешного входа окно закроется само.
+        </p>
+        <div class="oauth-btn-row" style="flex-direction:column;">
+          <button type="button" class="btn btn-sc" id="loginOpenWindowBtn" style="width:100%;justify-content:center;padding:10px;">☁️ Открыть окно входа SoundCloud</button>
+          <button type="button" class="btn btn-sm" id="loginCheckWindowBtn" style="width:100%;justify-content:center;">🔄 Я уже вошёл — проверить</button>
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <div class="settings-section-title">
+          <span>2. Вход через Google, регистрация или ошибка проверки</span>
+        </div>
+        <div class="login-info-note">
+          Google запрещает вход через встроенные окна приложений, а SoundCloud иногда пишет <strong>«This request didn't pass our check»</strong> при регистрации или при включённом VPN. В этом случае войди в обычном браузере (Chrome / Edge / Firefox):
+        </div>
+        <button type="button" class="btn" id="loginOpenBrowserBtn" style="width:100%;justify-content:center;margin-bottom:10px;">🌐 Открыть SoundCloud в браузере ↗</button>
+        <ol class="oauth-steps" style="margin-bottom:10px;">
+          <li>Войди через Google / почту или зарегистрируйся на <strong>soundcloud.com</strong> в своём браузере (если мешает проверка — временно отключи VPN).</li>
+          <li>На странице SoundCloud нажми <strong>F12</strong> → <strong>Application</strong> (<em>Приложение / Хранилище</em>) → <strong>Cookies</strong> → <code>https://soundcloud.com</code>.</li>
+          <li>Найди строку <code>oauth_token</code>, скопируй её значение (<em>Value</em>) и вставь сюда:</li>
+        </ol>
+        <div class="login-token-row">
+          <input type="password" id="loginTokenInput" class="oauth-input" placeholder="Вставь oauth_token из браузера..." autocomplete="off" spellcheck="false" />
+          <button type="button" class="btn btn-sm" id="loginTokenToggleBtn" title="Показать / скрыть токен">👁</button>
+        </div>
+        <button type="button" class="btn btn-sc" id="loginTokenSubmitBtn" style="width:100%;justify-content:center;margin-top:8px;padding:9px;">✓ Войти по токену</button>
+        <div style="font-size:11px;color:var(--text-dim);margin-top:8px;line-height:1.4;">
+          🔒 Токен сохраняется только локально на твоём ПК и используется напрямую для запросов к SoundCloud.
+        </div>
+      </div>
+    </div>
+  </aside>
+
   <!-- Drawer: Settings (RGB Accent Color + Audio Output + Widget) -->
   <aside class="drawer hidden" id="drawer-settings">
     <div class="drawer-head">

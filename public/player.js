@@ -2111,7 +2111,7 @@
     }
     closeDrawers();
     activeDrawerId = id;
-    const needsBackdrop = (id === 'drawer-bt' || id === 'drawer-remote' || id === 'drawer-dev' || id === 'drawer-bug' || id === 'drawer-settings' || id === 'drawer-stats');
+    const needsBackdrop = (id === 'drawer-login' || id === 'drawer-bt' || id === 'drawer-remote' || id === 'drawer-dev' || id === 'drawer-bug' || id === 'drawer-settings' || id === 'drawer-stats');
     $('drawerBackdrop').classList.toggle('hidden', !needsBackdrop);
     $(id).classList.remove('hidden');
     if (id === 'drawer-bt') loadBtDevices();
@@ -3754,13 +3754,18 @@
   });
 
   // ---------- SoundCloud Account Login / Logout ----------
-  async function triggerLogin() {
+  function openLoginDrawer() {
+    openDrawer('drawer-login');
+  }
+
+  async function openEmbeddedLoginWindow() {
     toast('Открываю окно входа SoundCloud...');
     try {
       const res = await fetch('/api/sc/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
       const data = await res.json();
       if (data.ok && data.user) {
         toast(`Добро пожаловать, ${data.user.username}! Загружаю твои треки и реки ☁️`, 'ok');
+        if (activeDrawerId === 'drawer-login') closeDrawers();
       } else if (data.opened) {
         toast('Окно входа SoundCloud открыто — после входа оно закроется само', 'ok');
       } else if (data.canceled) {
@@ -3773,8 +3778,87 @@
     }
   }
 
-  $('scLoginBtn').addEventListener('click', triggerLogin);
-  $('heroLoginBtn').addEventListener('click', triggerLogin);
+  async function checkEmbeddedLoginWindow() {
+    const btn = $('loginCheckWindowBtn');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await fetch('/api/sc/login/check', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (data.ok && data.user) {
+        toast(`Добро пожаловать, ${data.user.username}! ☁️`, 'ok');
+        if (activeDrawerId === 'drawer-login') closeDrawers();
+      } else {
+        toast(data.error || 'Вход ещё не завершён', 'err');
+      }
+    } catch (err) {
+      toast('Ошибка проверки входа: ' + err.message, 'err');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function submitBrowserTokenLogin() {
+    const inp = $('loginTokenInput');
+    const btn = $('loginTokenSubmitBtn');
+    if (!inp) return;
+    let tok = (inp.value || '').trim();
+    tok = tok.replace(/^oauth_token\s*=\s*/i, '').replace(/^["']|["']$/g, '').trim();
+    if (tok.length < 10) {
+      toast('Вставь корректный oauth_token из Cookies soundcloud.com', 'err');
+      inp.focus();
+      return;
+    }
+    if (btn) btn.disabled = true;
+    try {
+      const res = await fetch('/api/sc/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ oauthToken: tok }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok && data.user) {
+        inp.value = '';
+        toast(`Добро пожаловать, ${data.user.username}! Загружаю твои треки и реки ☁️`, 'ok');
+        if (activeDrawerId === 'drawer-login') closeDrawers();
+      } else {
+        toast(data.error || 'Токен недействителен — проверь, что скопировал oauth_token полностью', 'err');
+      }
+    } catch (err) {
+      toast('Ошибка входа по токену: ' + err.message, 'err');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  $('scLoginBtn').addEventListener('click', openLoginDrawer);
+  $('heroLoginBtn').addEventListener('click', openLoginDrawer);
+  $('loginOpenWindowBtn')?.addEventListener('click', openEmbeddedLoginWindow);
+  $('loginCheckWindowBtn')?.addEventListener('click', checkEmbeddedLoginWindow);
+  $('loginOpenBrowserBtn')?.addEventListener('click', () => {
+    const url = 'https://soundcloud.com/signin';
+    if (isTauriApp) {
+      fetch('/api/open-external', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url }),
+      }).catch(() => {});
+    } else {
+      window.open(url, '_blank', 'noopener');
+    }
+    toast('Открываю soundcloud.com в твоём браузере 🌐', 'ok');
+  });
+  $('loginTokenToggleBtn')?.addEventListener('click', () => {
+    const inp = $('loginTokenInput');
+    if (!inp) return;
+    inp.type = inp.type === 'password' ? 'text' : 'password';
+  });
+  $('loginTokenSubmitBtn')?.addEventListener('click', submitBrowserTokenLogin);
+  $('loginTokenInput')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitBrowserTokenLogin();
+    }
+  });
   $('scLogoutBtn').addEventListener('click', async () => {
     if (!confirm('Выйти из аккаунта SoundCloud?')) return;
     await fetch('/api/sc/logout', { method: 'POST' });
@@ -3792,6 +3876,8 @@
   function onAuthStateUpdated() {
     loadRecs();
     if (state?.scUser) {
+      if (activeDrawerId === 'drawer-login') closeDrawers();
+      if ($('loginTokenInput')) $('loginTokenInput').value = '';
       loadLikes(false);
       loadFeed();
     } else {

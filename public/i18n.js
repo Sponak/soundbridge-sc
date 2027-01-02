@@ -170,6 +170,16 @@
     '🔗 Подключить': '🔗 Connect',
     '✓ Завершить вход': '✓ Complete Sign-in',
 
+    // Login Drawer
+    '☁️ Вход в SoundCloud': '☁️ Sign in to SoundCloud',
+    '1. Быстрый вход в окне приложения': '1. Quick Sign-In in App Window',
+    '☁️ Открыть окно входа SoundCloud': '☁️ Open SoundCloud Sign-In Window',
+    '🔄 Я уже вошёл — проверить': '🔄 Already signed in — Check',
+    '2. Вход через Google, регистрация или ошибка проверки': '2. Google Sign-In, Sign-Up or Security Check Error',
+    '🌐 Открыть SoundCloud в браузере ↗': '🌐 Open SoundCloud in Browser ↗',
+    '✓ Войти по токену': '✓ Sign In with Token',
+    '🔒 Токен сохраняется только локально на твоём ПК и используется напрямую для запросов к SoundCloud.': '🔒 Token is stored locally on your PC only and used directly for SoundCloud requests.',
+
     // Drawers: BT, Remote, Queue, EQ, FX, Lyrics, Stats, Dev, Bug, Star
     '🔵 Bluetooth-приёмник (Телефон → ПК)': '🔵 Bluetooth Receiver (Phone → PC)',
     'Сопряжённые телефоны': 'Paired Phones',
@@ -281,6 +291,7 @@
     'lastfmSecretInput': 'Last.fm Shared Secret...',
     'oauthClientIdInput': 'Paste app Client ID...',
     'oauthClientSecretInput': 'Paste app Client Secret...',
+    'loginTokenInput': 'Paste oauth_token from browser...',
     'bugTextInput': 'Describe what happened (up to 500 chars)...',
   };
 
@@ -302,6 +313,8 @@
   let currentLang = 'ru';
   let observer = null;
   let scheduled = false;
+  let isTranslating = false;
+  const pendingRoots = new Set();
 
   function resolveLang(pref) {
     if (pref === 'ru' || pref === 'en') return pref;
@@ -319,53 +332,104 @@
     return null;
   }
 
+  function shouldSkipElement(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const id = el.id;
+    if (id === 'curTime' || id === 'durTime' || id === 'visualizer' || id === 'lyricsBody' || id === 'wCur' || id === 'wDur') return true;
+    const tag = el.tagName;
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'CODE' || tag === 'CANVAS') return true;
+    if (el.classList && (el.classList.contains('sc-wave') || el.classList.contains('sc-wave-bar'))) return true;
+    return false;
+  }
+
+  function translateTextNode(node) {
+    const p = node.parentElement;
+    if (!p || shouldSkipElement(p)) return;
+    if (p.closest('#lyricsBody')) return;
+    const raw = node.nodeValue || '';
+    const mapped = translateString(raw);
+    if (mapped !== null && mapped !== raw) {
+      if (!p.dataset.sbOrigText && p.childNodes.length === 1) {
+        p.dataset.sbOrigText = raw;
+      }
+      node.nodeValue = mapped;
+    }
+  }
+
   function translateTreeToEn(root) {
     if (!root) return;
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
-    let node;
-    while ((node = walker.nextNode())) {
-      const p = node.parentElement;
-      if (!p || p.tagName === 'SCRIPT' || p.tagName === 'STYLE' || p.tagName === 'CODE') continue;
-      if (p.closest('#lyricsBody')) continue; // Never translate song lyrics!
-      const raw = node.nodeValue || '';
-      const mapped = translateString(raw);
-      if (mapped !== null && mapped !== raw) {
-        if (!p.dataset.sbOrigText && p.childNodes.length === 1) {
-          p.dataset.sbOrigText = raw;
+    isTranslating = true;
+    try {
+      if (root.nodeType === 3) {
+        translateTextNode(root);
+        return;
+      }
+      if (shouldSkipElement(root)) return;
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+      let node;
+      while ((node = walker.nextNode())) {
+        translateTextNode(node);
+      }
+      if (root === document.body) {
+        for (const [id, ph] of Object.entries(PLACEHOLDER_EN)) {
+          const el = document.getElementById(id);
+          if (el) {
+            if (!el.dataset.sbOrigPh) el.dataset.sbOrigPh = el.placeholder || '';
+            el.placeholder = ph;
+          }
         }
-        node.nodeValue = mapped;
       }
-    }
-    // Placeholders
-    for (const [id, ph] of Object.entries(PLACEHOLDER_EN)) {
-      const el = document.getElementById(id);
-      if (el) {
-        if (!el.dataset.sbOrigPh) el.dataset.sbOrigPh = el.placeholder || '';
-        el.placeholder = ph;
-      }
+    } finally {
+      isTranslating = false;
     }
   }
 
   function restoreTreeToRu(root) {
     if (!root) return;
-    root.querySelectorAll('[data-sb-orig-text]').forEach(el => {
-      if (el.childNodes.length === 1 && el.firstChild.nodeType === Node.TEXT_NODE) {
-        el.firstChild.nodeValue = el.dataset.sbOrigText;
-      }
-      delete el.dataset.sbOrigText;
-    });
-    root.querySelectorAll('[data-sb-orig-ph]').forEach(el => {
-      el.placeholder = el.dataset.sbOrigPh;
-      delete el.dataset.sbOrigPh;
-    });
+    isTranslating = true;
+    try {
+      root.querySelectorAll('[data-sb-orig-text]').forEach(el => {
+        if (el.childNodes.length === 1 && el.firstChild.nodeType === Node.TEXT_NODE) {
+          el.firstChild.nodeValue = el.dataset.sbOrigText;
+        }
+        delete el.dataset.sbOrigText;
+      });
+      root.querySelectorAll('[data-sb-orig-ph]').forEach(el => {
+        el.placeholder = el.dataset.sbOrigPh;
+        delete el.dataset.sbOrigPh;
+      });
+    } finally {
+      isTranslating = false;
+    }
   }
 
-  function scheduleEnPass() {
-    if (scheduled || currentLang !== 'en') return;
+  function scheduleEnPass(mutations) {
+    if (isTranslating || currentLang !== 'en') return;
+    for (const m of mutations) {
+      if (m.type === 'characterData') {
+        if (m.target && m.target.parentElement && !shouldSkipElement(m.target.parentElement)) {
+          pendingRoots.add(m.target);
+        }
+      } else if (m.type === 'childList' && m.addedNodes && m.addedNodes.length) {
+        for (const n of m.addedNodes) {
+          if (n.nodeType === 1 && !shouldSkipElement(n)) pendingRoots.add(n);
+          else if (n.nodeType === 3 && n.parentElement && !shouldSkipElement(n.parentElement)) pendingRoots.add(n);
+        }
+      }
+    }
+    if (!pendingRoots.size || scheduled) return;
     scheduled = true;
     requestAnimationFrame(() => {
       scheduled = false;
-      if (currentLang === 'en') translateTreeToEn(document.body);
+      if (currentLang !== 'en') {
+        pendingRoots.clear();
+        return;
+      }
+      const batch = Array.from(pendingRoots);
+      pendingRoots.clear();
+      for (const r of batch) {
+        if (r.isConnected) translateTreeToEn(r);
+      }
     });
   }
 
@@ -378,7 +442,7 @@
     if (lang === 'en') {
       translateTreeToEn(document.body);
       if (!observer && document.body) {
-        observer = new MutationObserver(() => scheduleEnPass());
+        observer = new MutationObserver((mutations) => scheduleEnPass(mutations));
         observer.observe(document.body, { childList: true, subtree: true, characterData: true });
       }
     } else {
@@ -386,6 +450,7 @@
         observer.disconnect();
         observer = null;
       }
+      pendingRoots.clear();
       if (prev === 'en') {
         restoreTreeToRu(document.body);
       }

@@ -56,10 +56,11 @@ fn open_external_path_or_url<P: AsRef<std::ffi::OsStr>>(_target: P) {}
 
 pub const PORT: u16 = 3456;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum TauriAction {
     FocusMain,
     OpenLogin,
+    CheckLogin(tokio::sync::oneshot::Sender<bool>),
     OpenSoundCloudTrack { url: String, title: String },
     Logout,
     ToggleWidget(bool),
@@ -345,20 +346,6 @@ impl AppContext {
 
     pub fn get_initial_widget_enabled(&self) -> bool {
         self.saved_settings.lock().unwrap().widget_enabled
-    }
-
-    pub fn get_auth_profile_gen(&self) -> u64 {
-        self.saved_settings.lock().unwrap().auth_profile_gen
-    }
-
-    pub fn bump_auth_profile_gen(&self) -> u64 {
-        let next = {
-            let mut sv = self.saved_settings.lock().unwrap();
-            sv.auth_profile_gen = sv.auth_profile_gen.saturating_add(1);
-            sv.auth_profile_gen
-        };
-        self.persist_settings();
-        next
     }
 
     pub fn set_applied_release_ts(&self, ts: String) {
@@ -1778,6 +1765,27 @@ async fn api_sc_login(
     // Non-blocking: open SoundCloud login window and return immediately so HTTP/UI never hangs!
     let _ = ctx.tauri_tx.send(TauriAction::OpenLogin);
     Json(json!({ "ok": true, "opened": true })).into_response()
+}
+
+async fn api_sc_login_check(State(ctx): State<Arc<AppContext>>) -> Response {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if ctx.tauri_tx.send(TauriAction::CheckLogin(tx)).is_err() {
+        return Json(json!({ "ok": false, "error": "Проверка входа доступна только в приложении ПК" })).into_response();
+    }
+    let ok = tokio::time::timeout(std::time::Duration::from_secs(6), rx)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or(false);
+    if ok {
+        let user = ctx.state.lock().unwrap().sc_user.clone();
+        return Json(json!({ "ok": true, "user": user })).into_response();
+    }
+    Json(json!({
+        "ok": false,
+        "error": "Вход ещё не завершён — заверши вход в окне SoundCloud или вставь oauth_token из обычного браузера"
+    }))
+    .into_response()
 }
 
 async fn api_sc_logout(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
@@ -3795,6 +3803,7 @@ pub fn build_router(ctx: Arc<AppContext>) -> Router {
         .route("/api/state", get(api_state))
         .route("/api/sc/me", get(api_sc_me))
         .route("/api/sc/login", post(api_sc_login))
+        .route("/api/sc/login/check", post(api_sc_login_check))
         .route("/api/sc/logout", post(api_sc_logout))
         .route("/api/sc/likes", get(api_sc_likes))
         .route("/api/sc/playlists", get(api_sc_playlists))

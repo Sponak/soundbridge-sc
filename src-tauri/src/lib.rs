@@ -18,7 +18,7 @@ use url::Url;
 mod desktop {
     use super::*;
     use serde_json::json;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use tauri::menu::{MenuBuilder, MenuItemBuilder};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     use tauri::{PhysicalPosition, WindowEvent};
@@ -67,15 +67,53 @@ mod desktop {
     fn assert_window_topmost(_win: &tauri::WebviewWindow) {}
 
     #[cfg(windows)]
-    fn widget_cursor_hit_state(
-        win: &tauri::WebviewWindow,
+    fn ensure_window_topmost_if_needed(hwnd: isize) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, IsWindowVisible, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_TOPMOST,
+        };
+        if hwnd == 0 {
+            return;
+        }
+        unsafe {
+            if IsWindowVisible(hwnd as _) == 0 {
+                return;
+            }
+            let ex = GetWindowLongPtrW(hwnd as _, GWL_EXSTYLE);
+            if (ex & (WS_EX_TOPMOST as isize)) == 0 {
+                SetWindowPos(
+                    hwnd as _,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn ensure_window_topmost_if_needed(_hwnd: isize) {}
+
+    /// Pure Win32 hit-test with ZERO UI-thread dispatches.
+    /// Returns Some((inside_window, in_interactive_region, lbtn_down)), or None if hidden/unavailable.
+    #[cfg(windows)]
+    fn widget_cursor_hit_state_hwnd(
+        hwnd: isize,
+        scale: f64,
         regions: &[models::WidgetHitRect],
-    ) -> Option<(bool, bool)> {
+    ) -> Option<(bool, bool, bool)> {
         use windows_sys::Win32::Foundation::{POINT, RECT};
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
-        use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetCursorPos, GetWindowRect, IsWindowVisible,
+        };
 
-        let hwnd = win.hwnd().ok()?;
+        if hwnd == 0 {
+            return None;
+        }
         let mut pt = POINT { x: 0, y: 0 };
         let mut rect = RECT {
             left: 0,
@@ -84,21 +122,24 @@ mod desktop {
             bottom: 0,
         };
         unsafe {
-            if GetCursorPos(&mut pt) == 0 || GetWindowRect(hwnd.0 as _, &mut rect) == 0 {
+            if IsWindowVisible(hwnd as _) == 0 {
+                return None;
+            }
+            if GetCursorPos(&mut pt) == 0 || GetWindowRect(hwnd as _, &mut rect) == 0 {
                 return None;
             }
             let lbtn_down = (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0;
             let inside_win =
                 pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom;
             if !inside_win {
-                return Some((false, lbtn_down));
+                return Some((false, false, lbtn_down));
             }
             if regions.is_empty() {
-                return Some((true, lbtn_down));
+                return Some((true, true, lbtn_down));
             }
-            let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
-            let lx = (pt.x - rect.left) as f64 / scale;
-            let ly = (pt.y - rect.top) as f64 / scale;
+            let sf = scale.max(0.5);
+            let lx = (pt.x - rect.left) as f64 / sf;
+            let ly = (pt.y - rect.top) as f64 / sf;
             let pad = 3.0;
             let hit = regions.iter().any(|r| {
                 r.w > 0.0
@@ -108,16 +149,17 @@ mod desktop {
                     && ly >= (r.y - pad)
                     && ly <= (r.y + r.h + pad)
             });
-            Some((hit, lbtn_down))
+            Some((true, hit, lbtn_down))
         }
     }
 
     #[cfg(not(windows))]
-    fn widget_cursor_hit_state(
-        _win: &tauri::WebviewWindow,
+    fn widget_cursor_hit_state_hwnd(
+        _hwnd: isize,
+        _scale: f64,
         _regions: &[models::WidgetHitRect],
-    ) -> Option<(bool, bool)> {
-        Some((true, false))
+    ) -> Option<(bool, bool, bool)> {
+        Some((true, true, false))
     }
 
     #[cfg(windows)]
@@ -214,8 +256,19 @@ mod desktop {
                     assert_window_topmost(&win);
                 }
 
+                #[cfg(windows)]
+                let widget_hwnd: isize = win.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+                #[cfg(not(windows))]
+                let widget_hwnd: isize = 0;
+                let widget_scale = Arc::new(AtomicU64::new(
+                    win.scale_factor().unwrap_or(scale).to_bits(),
+                ));
+                let widget_alive = Arc::new(AtomicBool::new(true));
+
                 let ctx_ev = ctx.clone();
                 let win_ev = win.clone();
+                let scale_ev = widget_scale.clone();
+                let alive_ev = widget_alive.clone();
                 win.on_window_event(move |event| match event {
                     WindowEvent::CloseRequested { api, .. } => {
                         if !IS_QUITTING.load(Ordering::SeqCst)
@@ -224,12 +277,17 @@ mod desktop {
                             api.prevent_close();
                         }
                     }
+                    WindowEvent::Destroyed => {
+                        alive_ev.store(false, Ordering::SeqCst);
+                    }
                     WindowEvent::Moved(PhysicalPosition { x, y }) => {
                         ctx_ev.set_widget_pos(*x, *y);
                     }
+                    WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                        scale_ev.store(scale_factor.to_bits(), Ordering::Relaxed);
+                    }
                     WindowEvent::Focused(false) => {
                         if ctx_ev.get_widget_always_on_top() {
-                            let _ = win_ev.set_always_on_top(true);
                             assert_window_topmost(&win_ev);
                         }
                     }
@@ -238,50 +296,59 @@ mod desktop {
 
                 let app_ct = app.clone();
                 let ctx_ct = ctx.clone();
+                let scale_ct = widget_scale.clone();
+                let alive_ct = widget_alive.clone();
                 tauri::async_runtime::spawn(async move {
                     let mut last_ignored: Option<bool> = None;
+                    let mut sleep_ms: u64 = 75;
                     loop {
-                        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-                        let Some(w) = app_ct.get_webview_window("widget") else {
+                        tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
+                        if !alive_ct.load(Ordering::Relaxed) {
                             break;
-                        };
-                        if !w.is_visible().unwrap_or(false) {
+                        }
+                        if !ctx_ct.get_widget_click_through() {
+                            if last_ignored != Some(false) {
+                                if let Some(w) = app_ct.get_webview_window("widget") {
+                                    let _ = w.set_ignore_cursor_events(false);
+                                }
+                                last_ignored = Some(false);
+                            }
+                            sleep_ms = 200;
                             continue;
                         }
-                        let should_ignore = if !ctx_ct.get_widget_click_through() {
+                        let regions = ctx_ct.get_widget_hit_regions();
+                        let sf = f64::from_bits(scale_ct.load(Ordering::Relaxed));
+                        let Some((inside_win, in_interactive, lbtn_down)) =
+                            widget_cursor_hit_state_hwnd(widget_hwnd, sf, &regions)
+                        else {
+                            sleep_ms = 200;
+                            continue;
+                        };
+                        sleep_ms = if inside_win { 40 } else { 90 };
+                        let should_ignore = if last_ignored == Some(false) && lbtn_down {
                             false
                         } else {
-                            let regions = ctx_ct.get_widget_hit_regions();
-                            if let Some((in_interactive, lbtn_down)) =
-                                widget_cursor_hit_state(&w, &regions)
-                            {
-                                if last_ignored == Some(false) && lbtn_down {
-                                    false
-                                } else {
-                                    !in_interactive
-                                }
-                            } else {
-                                false
-                            }
+                            !in_interactive
                         };
                         if last_ignored != Some(should_ignore) {
-                            let _ = w.set_ignore_cursor_events(should_ignore);
+                            if let Some(w) = app_ct.get_webview_window("widget") {
+                                let _ = w.set_ignore_cursor_events(should_ignore);
+                            }
                             last_ignored = Some(should_ignore);
                         }
                     }
                 });
 
-                let app_timer = app.clone();
                 let ctx_timer = ctx.clone();
+                let alive_timer = widget_alive.clone();
                 tauri::async_runtime::spawn(async move {
                     loop {
-                        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
-                        let Some(w) = app_timer.get_webview_window("widget") else {
+                        tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
+                        if !alive_timer.load(Ordering::Relaxed) {
                             break;
-                        };
-                        if w.is_visible().unwrap_or(false) && ctx_timer.get_widget_always_on_top() {
-                            let _ = w.set_always_on_top(true);
-                            assert_window_topmost(&w);
+                        }
+                        if ctx_timer.get_widget_always_on_top() {
+                            ensure_window_topmost_if_needed(widget_hwnd);
                         }
                     }
                 });
@@ -330,15 +397,12 @@ mod desktop {
             return;
         }
 
-        let gen = ctx.get_auth_profile_gen();
-        let auth_dir = ctx.data_dir.join(format!("sc-auth-webview-{}", gen));
-        let _ = std::fs::create_dir_all(&auth_dir);
-
         let Ok(win) = WebviewWindowBuilder::new(app, "sc-track-page", WebviewUrl::External(parsed))
             .title(&win_title)
             .inner_size(940.0, 680.0)
             .center()
-            .data_directory(auth_dir)
+            .additional_browser_args(WEBVIEW_ARGS)
+            .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Allow)
             .build()
         else {
             return;
@@ -353,62 +417,184 @@ mod desktop {
         });
     }
 
+    fn is_soundcloud_logged_in_url(url: &Url) -> bool {
+        let host = url.host_str().unwrap_or("").to_lowercase();
+        if host != "soundcloud.com" && host != "www.soundcloud.com" && host != "m.soundcloud.com" {
+            return false;
+        }
+        let path = url.path().to_lowercase();
+        if path.starts_with("/signin")
+            || path.starts_with("/signup")
+            || path.starts_with("/login")
+            || path.starts_with("/connect")
+            || path.starts_with("/oauth")
+            || path.starts_with("/logout")
+            || path.starts_with("/terms")
+            || path.starts_with("/pages")
+            || path.starts_with("/imprint")
+        {
+            return false;
+        }
+        true
+    }
+
+    async fn check_soundcloud_login_cookie(
+        app: AppHandle,
+        ctx: Arc<AppContext>,
+        settled: Option<Arc<AtomicBool>>,
+        close_login_win: bool,
+    ) -> bool {
+        if let Some(ref s) = settled {
+            if s.load(Ordering::SeqCst) {
+                return false;
+            }
+        }
+        let sc_url = Url::parse("https://soundcloud.com").unwrap();
+        let target_win = app
+            .get_webview_window("sc-login")
+            .or_else(|| app.get_webview_window("main"));
+        let Some(w) = target_win else {
+            return false;
+        };
+        let Ok(cookies) = w.cookies_for_url(sc_url) else {
+            return false;
+        };
+        let Some(tok) = cookies
+            .into_iter()
+            .find(|c| c.name() == "oauth_token" && c.value().len() > 10)
+            .map(|c| c.value().to_string())
+        else {
+            return false;
+        };
+
+        if let Some(ref s) = settled {
+            if s.swap(true, Ordering::SeqCst) {
+                return false;
+            }
+        }
+
+        ctx.sc.save_auth(Some(tok), None);
+        if close_login_win {
+            if let Some(lw) = app.get_webview_window("sc-login") {
+                let _ = lw.destroy();
+            }
+        }
+        let user = ctx.sc.get_me(true).await.ok().flatten();
+        if user.is_some() {
+            ctx.state.lock().unwrap().sc_user = user;
+            ctx.broadcast_state(Some(json!({ "kind": "auth" })));
+            true
+        } else {
+            ctx.sc.save_auth(None, None);
+            if let Some(ref s) = settled {
+                s.store(false, Ordering::SeqCst);
+            }
+            false
+        }
+    }
+
     fn open_soundcloud_login(app: &AppHandle, ctx: Arc<AppContext>) {
         if let Some(w) = app.get_webview_window("sc-login") {
+            let _ = w.unminimize();
+            let _ = w.show();
             let _ = w.set_focus();
             return;
         }
 
-        let gen = ctx.get_auth_profile_gen();
-        let auth_dir = ctx.data_dir.join(format!("sc-auth-webview-{}", gen));
-        let _ = std::fs::create_dir_all(&auth_dir);
         let signin_url = Url::parse("https://soundcloud.com/signin").unwrap();
+        let settled = Arc::new(AtomicBool::new(false));
+        let last_check_ms = Arc::new(AtomicU64::new(0));
 
+        let app_pl = app.clone();
+        let ctx_pl = ctx.clone();
+        let settled_pl = settled.clone();
+        let last_pl = last_check_ms.clone();
+
+        let app_title = app.clone();
+        let ctx_title = ctx.clone();
+        let settled_title = settled.clone();
+        let last_title = last_check_ms.clone();
+
+        // IMPORTANT:
+        // 1. Share the main WebView2 environment (same WEBVIEW_ARGS, NO separate data_directory)
+        //    so opening login does NOT spawn a second Chromium/GPU/Network process tree (prevents PC freezes!).
+        // 2. Enable NewWindowResponse::Allow so OAuth popups (Apple, Facebook, etc.) work instead of being silently dropped by wry!
+        // 3. NEVER poll cookies_for_url() on a timer while the user is typing — wry's cookies_for_url runs wait_with_pump()
+        //    on the Win32 UI thread, which breaks keyboard focus and freezes email input!
         let Ok(win) = WebviewWindowBuilder::new(app, "sc-login", WebviewUrl::External(signin_url))
             .title("Вход в SoundCloud — SoundBridge")
-            .inner_size(520.0, 700.0)
+            .inner_size(640.0, 760.0)
             .center()
-            .data_directory(auth_dir)
+            .additional_browser_args(WEBVIEW_ARGS)
+            .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Allow)
+            .on_page_load(move |_wv, payload| {
+                if payload.event() != tauri::webview::PageLoadEvent::Finished {
+                    return;
+                }
+                if settled_pl.load(Ordering::SeqCst) {
+                    return;
+                }
+                if is_soundcloud_logged_in_url(payload.url()) {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    last_pl.store(now_ms, Ordering::Relaxed);
+                    let ah = app_pl.clone();
+                    let c = ctx_pl.clone();
+                    let s = settled_pl.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                        let _ = check_soundcloud_login_cookie(ah, c, Some(s), true).await;
+                    });
+                }
+            })
+            .on_document_title_changed(move |wv, _title| {
+                if settled_title.load(Ordering::SeqCst) {
+                    return;
+                }
+                let Ok(cur_url) = wv.url() else {
+                    return;
+                };
+                if !is_soundcloud_logged_in_url(&cur_url) {
+                    return;
+                }
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let prev = last_title.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(prev) < 2500 {
+                    return;
+                }
+                last_title.store(now_ms, Ordering::Relaxed);
+                let ah = app_title.clone();
+                let c = ctx_title.clone();
+                let s = settled_title.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                    let _ = check_soundcloud_login_cookie(ah, c, Some(s), true).await;
+                });
+            })
             .build()
         else {
             return;
         };
 
-        let settled = Arc::new(AtomicBool::new(false));
+        let app_close = app.clone();
+        let ctx_close = ctx.clone();
         let settled_close = settled.clone();
         win.on_window_event(move |ev| {
             if let WindowEvent::Destroyed = ev {
-                settled_close.store(true, Ordering::SeqCst);
-            }
-        });
-
-        let app_poll = app.clone();
-        let ctx_poll = ctx.clone();
-        let settled_poll = settled.clone();
-        tauri::async_runtime::spawn(async move {
-            let sc_url = Url::parse("https://soundcloud.com").unwrap();
-            loop {
-                tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
-                if settled_poll.load(Ordering::SeqCst) {
-                    break;
-                }
-                let Some(w) = app_poll.get_webview_window("sc-login") else {
-                    break;
-                };
-                if let Ok(cookies) = w.cookies_for_url(sc_url.clone()) {
-                    if let Some(c) = cookies
-                        .into_iter()
-                        .find(|c| c.name() == "oauth_token" && c.value().len() > 10)
-                    {
-                        if !settled_poll.swap(true, Ordering::SeqCst) {
-                            ctx_poll.sc.save_auth(Some(c.value().to_string()), None);
-                            let _ = w.destroy();
-                            let user = ctx_poll.sc.get_me(true).await.ok().flatten();
-                            ctx_poll.state.lock().unwrap().sc_user = user;
-                            ctx_poll.broadcast_state(Some(json!({ "kind": "auth" })));
-                        }
-                        break;
-                    }
+                if !settled_close.load(Ordering::SeqCst) {
+                    // One final non-blocking check on the shared cookie jar after closing login window!
+                    let ah = app_close.clone();
+                    let c = ctx_close.clone();
+                    let s = settled_close.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                        let _ = check_soundcloud_login_cookie(ah, c, Some(s), false).await;
+                    });
                 }
             }
         });
@@ -439,12 +625,11 @@ mod desktop {
         false
     }
 
-    fn cleanup_old_auth_dirs(data_dir: &PathBuf, current_gen: u64) {
-        let keep = format!("sc-auth-webview-{}", current_gen);
+    fn cleanup_legacy_auth_dirs(data_dir: &PathBuf) {
         if let Ok(rd) = std::fs::read_dir(data_dir) {
             for ent in rd.flatten() {
                 let name = ent.file_name().to_string_lossy().to_string();
-                if name.starts_with("sc-auth-webview") && name != keep {
+                if name.starts_with("sc-auth-webview") {
                     let _ = std::fs::remove_dir_all(ent.path());
                 }
             }
@@ -463,7 +648,7 @@ mod desktop {
                 let (tauri_tx, mut tauri_rx) =
                     tokio::sync::mpsc::unbounded_channel::<TauriAction>();
                 let ctx = AppContext::new(data_dir.clone(), uploads_dir, bt_script, tauri_tx);
-                cleanup_old_auth_dirs(&data_dir, ctx.get_auth_profile_gen());
+                cleanup_legacy_auth_dirs(&data_dir);
 
                 {
                     let ctx_bt = ctx.clone();
@@ -695,6 +880,14 @@ mod desktop {
                                     open_soundcloud_login(&ah, c);
                                 });
                             }
+                            TauriAction::CheckLogin(reply_tx) => {
+                                let ah = app_actions.clone();
+                                let c = ctx_actions.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    let ok = check_soundcloud_login_cookie(ah, c, None, true).await;
+                                    let _ = reply_tx.send(ok);
+                                });
+                            }
                             TauriAction::OpenSoundCloudTrack { url, title } => {
                                 let ah = app_actions.clone();
                                 let c = ctx_actions.clone();
@@ -703,8 +896,26 @@ mod desktop {
                                 });
                             }
                             TauriAction::Logout => {
-                                let new_gen = ctx_actions.bump_auth_profile_gen();
-                                cleanup_old_auth_dirs(&ctx_actions.data_dir, new_gen);
+                                let ah = app_actions.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    if let Some(lw) = ah.get_webview_window("sc-login") {
+                                        let _ = lw.destroy();
+                                    }
+                                    if let Some(w) = ah.get_webview_window("main") {
+                                        for origin in [
+                                            "https://soundcloud.com",
+                                            "https://secure.soundcloud.com",
+                                        ] {
+                                            if let Ok(u) = Url::parse(origin) {
+                                                if let Ok(cookies) = w.cookies_for_url(u) {
+                                                    for c in cookies {
+                                                        let _ = w.delete_cookie(c);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
                             }
                             TauriAction::ToggleWidget(en) => {
                                 let ah = app_actions.clone();
