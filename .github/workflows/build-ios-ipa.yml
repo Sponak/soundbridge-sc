@@ -73,11 +73,10 @@ jobs:
           git tag -f ios-latest
           git push -f origin ios-latest
           SHORT_SHA="${GITHUB_SHA:0:8}"
+          NOTES="Нативное iOS-приложение **SoundBridge** (build:${SHORT_SHA}): бесконечные «Моя волна» и «Волна по треку», офлайн-скачивание треков в память iPhone (без интернета и VPN), умная перемешка без повторов, 10-полосный EQ + локальный Авто-ИИ + FX (Slowed+Reverb, Nightcore, Зал, Underwater, Lo-Fi), караоке-тексты LRCLIB, статистика Mini-Wrapped, RGB-акцент, таймер сна и обновление через **SideStore** / **TrollStore**."$'\n\n'"SideStore Source URL: https://raw.githubusercontent.com/Sponak/soundbridge-sc/main/sidestore-source.json"
           gh release create ios-latest ios/dist/SoundBridge.ipa \
             --title "SoundBridge iOS (.ipa) — Latest" \
-            --notes "Нативное iOS-приложение **SoundBridge** (build:${SHORT_SHA}): бесконечные «Моя волна» и «Волна по треку», офлайн-скачивание треков в память iPhone (без интернета и VPN), умная перемешка без повторов, 10-полосный EQ + локальный Авто-ИИ + FX (Slowed+Reverb, Nightcore, Зал, Underwater, Lo-Fi), караоке-тексты LRCLIB, статистика Mini-Wrapped, RGB-акцент, таймер сна и обновление в 1 тап через **SideStore** / **TrollStore**.
-
-**SideStore Source URL:** \`https://raw.githubusercontent.com/Sponak/soundbridge-sc/main/sidestore-source.json\`"
+            --notes "$NOTES"
 
       - name: Update SideStore source JSON (auto-updates in SideStore)
         run: |
