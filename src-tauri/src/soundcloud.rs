@@ -909,12 +909,19 @@ impl SoundCloudClient {
                 Url::parse(&format!("https://api-v2.soundcloud.com{}", path_or_url))
                     .map_err(|e| e.to_string())?
             };
-            let has_cid = u.query().unwrap_or("").contains("client_id=");
             {
+                // Replace any stale client_id already present in paginated next_href URLs
+                let existing: Vec<(String, String)> = u
+                    .query_pairs()
+                    .filter(|(k, _)| k != "client_id")
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect();
                 let mut pairs = u.query_pairs_mut();
-                if !has_cid {
-                    pairs.append_pair("client_id", &cid);
+                pairs.clear();
+                for (k, v) in existing {
+                    pairs.append_pair(&k, &v);
                 }
+                pairs.append_pair("client_id", &cid);
                 for (k, v) in params {
                     pairs.append_pair(k, v);
                 }
@@ -928,12 +935,17 @@ impl SoundCloudClient {
                 .await
                 .map_err(|e| format!("Ошибка сети SoundCloud: {}", e))?;
 
-            if resp.status().as_u16() == 401 && attempt == 0 && !self.has_auth() {
+            if resp.status().as_u16() == 401 && attempt == 0 {
+                // Always refresh client_id first (SoundCloud rotates client_id regularly even for logged-in sessions!)
                 cid = self.get_client_id(true).await?;
                 continue;
             }
             if !resp.status().is_success() {
-                return Err(format!("SoundCloud API error {}", resp.status().as_u16()));
+                let code = resp.status().as_u16();
+                if code == 401 && self.has_auth() {
+                    return Err("Сессия SoundCloud истекла (401) — нажми «Выйти» и войди заново".to_string());
+                }
+                return Err(format!("SoundCloud API error {}", code));
             }
             return resp.json::<Value>().await.map_err(|e| e.to_string());
         }
