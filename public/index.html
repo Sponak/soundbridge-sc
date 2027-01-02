@@ -6,6 +6,7 @@
   <title>SoundBridge — SoundCloud Desktop</title>
   <link rel="stylesheet" href="/styles.css" />
   <script src="/vendor/hls.min.js"></script>
+  <script src="/i18n.js"></script>
 </head>
 <body>
   <div class="desktop-titlebar">
@@ -390,6 +391,15 @@
       <button class="btn btn-sm" data-close-drawer>✕</button>
     </div>
     <div class="drawer-body">
+      <div class="settings-section">
+        <div class="settings-section-title"><span>🌐 Язык / Language</span></div>
+        <select id="settingsLanguage" class="sink-select settings-sink-select">
+          <option value="auto">🌐 Авто (по языку системы) / Auto</option>
+          <option value="ru">🇷🇺 Русский</option>
+          <option value="en">🇬🇧 English</option>
+        </select>
+      </div>
+
       <div class="settings-section">
         <div class="settings-section-title">
           <span>🎨 Цвет интерфейса (RGB)</span>

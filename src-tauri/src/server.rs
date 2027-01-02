@@ -34,6 +34,7 @@ use tower_http::cors::CorsLayer;
 const ASSET_INDEX: &str = include_str!("../../public/index.html");
 const ASSET_STYLES: &str = include_str!("../../public/styles.css");
 const ASSET_PLAYER: &str = include_str!("../../public/player.js");
+const ASSET_I18N: &str = include_str!("../../public/i18n.js");
 const ASSET_WIDGET_HTML: &str = include_str!("../../public/widget.html");
 const ASSET_WIDGET_JS: &str = include_str!("../../public/widget.js");
 const ASSET_REMOTE_HTML: &str = include_str!("../../public/remote.html");
@@ -191,6 +192,11 @@ impl AppContext {
             discord_rpc: saved.discord_rpc,
             discord_client_id: saved.discord_client_id.clone(),
             win_glass: saved.win_glass,
+            language: if ["auto", "ru", "en"].contains(&saved.language.as_str()) {
+                saved.language.clone()
+            } else {
+                "auto".to_string()
+            },
             auto_start: saved.auto_start,
             start_minimized: saved.start_minimized,
             close_to_tray: saved.close_to_tray,
@@ -273,6 +279,7 @@ impl AppContext {
         sv.discord_rpc = st.discord_rpc;
         sv.discord_client_id = st.discord_client_id.clone();
         sv.win_glass = st.win_glass;
+        sv.language = st.language.clone();
         sv.auto_start = st.auto_start;
         sv.start_minimized = st.start_minimized;
         sv.close_to_tray = st.close_to_tray;
@@ -2499,6 +2506,11 @@ async fn api_settings_preferences(
             st.win_glass = v;
             glass_changed = Some(v);
         }
+        if let Some(v) = body.get("language").and_then(|x| x.as_str()) {
+            if ["auto", "ru", "en"].contains(&v) {
+                st.language = v.to_string();
+            }
+        }
         if let Some(v) = body.get("discordRpc").and_then(|x| x.as_bool()) {
             st.discord_rpc = v;
             discord_changed = true;
@@ -3656,6 +3668,7 @@ pub fn build_router(ctx: Arc<AppContext>) -> Router {
         .route("/index.html", get(|| static_html(ASSET_INDEX)))
         .route("/styles.css", get(|| static_css(ASSET_STYLES)))
         .route("/player.js", get(|| static_js(ASSET_PLAYER)))
+        .route("/i18n.js", get(|| static_js(ASSET_I18N)))
         .route("/widget", get(|| static_html(ASSET_WIDGET_HTML)))
         .route("/widget.html", get(|| static_html(ASSET_WIDGET_HTML)))
         .route("/widget.js", get(|| static_js(ASSET_WIDGET_JS)))

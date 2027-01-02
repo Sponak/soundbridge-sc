@@ -164,6 +164,8 @@ pub struct SavedSettings {
     pub discord_client_id: String,
     #[serde(default)]
     pub win_glass: bool,
+    #[serde(default = "default_language")]
+    pub language: String,
     #[serde(default)]
     pub auto_start: bool,
     #[serde(default)]
@@ -188,6 +190,7 @@ fn default_accent_color() -> String { "#ff5500".to_string() }
 fn default_widget_opacity() -> u8 { 95 }
 fn default_wave_mode() -> String { "discovery".to_string() }
 fn default_wave_mood() -> String { "all".to_string() }
+fn default_language() -> String { "auto".to_string() }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -232,6 +235,7 @@ impl Default for SavedSettings {
             discord_rpc: false,
             discord_client_id: String::new(),
             win_glass: false,
+            language: default_language(),
             auto_start: false,
             start_minimized: false,
             close_to_tray: true,
@@ -322,6 +326,7 @@ pub struct PlayerState {
     pub discord_rpc: bool,
     pub discord_client_id: String,
     pub win_glass: bool,
+    pub language: String,
     pub auto_start: bool,
     pub start_minimized: bool,
     pub close_to_tray: bool,

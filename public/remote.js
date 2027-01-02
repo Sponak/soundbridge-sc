@@ -115,6 +115,7 @@
   function render() {
     if (!state) return;
     if (state.accentColor) applyRemoteAccent(state.accentColor);
+    if (window.SBi18n && state.language) window.SBi18n.applyLanguage(state.language);
 
     const btConn = state.bluetooth?.status === 'connected';
     if (btConn) {

@@ -88,6 +88,7 @@
       if (msg.type === 'state') {
         state = msg.state;
         if (state.accentColor) applyAccentColor(state.accentColor);
+        if (window.SBi18n && state.language) window.SBi18n.applyLanguage(state.language);
         if (Number.isFinite(Number(state.widgetOpacity))) {
           const op = Math.max(40, Math.min(100, Number(state.widgetOpacity))) / 100;
           document.documentElement.style.setProperty('--w-opacity', String(op));

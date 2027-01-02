@@ -1356,6 +1356,9 @@
       $('settingsUpdateStatus').style.color = '#4ade80';
     }
     document.body.classList.toggle('win-glass-mode', Boolean(state.winGlass));
+    if (window.SBi18n && state.language) {
+      window.SBi18n.applyLanguage(state.language);
+    }
     if (!state.adaptiveTheme && state.accentColor && state.accentColor.toLowerCase() !== currentAccentHex.toLowerCase()) {
       applyAccentColor(state.accentColor);
     }
@@ -2162,6 +2165,7 @@
     if ($('settingsVibeShuffleCheck')) $('settingsVibeShuffleCheck').checked = Boolean(state.vibeShuffle);
     if ($('settingsAdaptiveThemeCheck')) $('settingsAdaptiveThemeCheck').checked = Boolean(state.adaptiveTheme);
     if ($('settingsWinGlassCheck')) $('settingsWinGlassCheck').checked = Boolean(state.winGlass);
+    if ($('settingsLanguage')) $('settingsLanguage').value = state.language || 'auto';
     if ($('settingsDiscordRpcCheck')) $('settingsDiscordRpcCheck').checked = Boolean(state.discordRpc);
     if ($('settingsDiscordCidInput') && document.activeElement !== $('settingsDiscordCidInput')) {
       $('settingsDiscordCidInput').value = state.discordClientId || '';
@@ -2616,6 +2620,15 @@
     const v = $('settingsWinGlassCheck').checked;
     document.body.classList.toggle('win-glass-mode', v);
     await savePreferences({ winGlass: v }, v ? '🪟 Стеклянный эффект Mica включён' : 'Стеклянный эффект выключен');
+  });
+
+  $('settingsLanguage')?.addEventListener('change', async () => {
+    const v = $('settingsLanguage').value || 'auto';
+    if (window.SBi18n) window.SBi18n.applyLanguage(v);
+    await savePreferences(
+      { language: v },
+      v === 'en' ? '🌐 Language switched to English' : (v === 'ru' ? '🌐 Язык переключён на Русский' : '🌐 Язык: Авто (по системе) / Auto')
+    );
   });
 
   // ---------- Discord Rich Presence Settings ----------
