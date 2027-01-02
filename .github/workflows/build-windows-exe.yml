@@ -118,7 +118,7 @@ jobs:
             "Code signing: Free code signing provided by SignPath.io, certificate by SignPath Foundation (application in progress; SHA-256 verification available in SHA256SUMS.txt)."
           }
           $notes = @(
-            "**Создатель:** Krigan (@kirillagut666)",
+            "**Создатель:** Krigan (@Sponak)",
             "**Движок:** Rust + Tauri v2 (без Electron, без встроенного Chromium и без Node.js!)",
             "",
             "### Скачать для Windows (64-bit)",

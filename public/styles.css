@@ -221,6 +221,157 @@ body.desktop-app .app-frame {
   background: linear-gradient(135deg, rgba(168, 85, 247, 0.44), rgba(236, 72, 153, 0.36));
   border-color: #c084fc;
 }
+
+/* Windows 11 Mica Glass Mode */
+body.win-glass-mode {
+  background: rgba(12, 12, 16, 0.72) !important;
+}
+body.win-glass-mode .sc-navbar,
+body.win-glass-mode .sc-player-bar,
+body.win-glass-mode .drawer {
+  background: rgba(16, 16, 22, 0.76) !important;
+  backdrop-filter: blur(18px) saturate(1.25);
+}
+body.win-glass-mode .sc-card,
+body.win-glass-mode .sc-row,
+body.win-glass-mode .settings-section {
+  background: rgba(24, 24, 30, 0.68);
+}
+
+/* Audio FX Panel inside EQ Drawer */
+.fx-panel-box {
+  margin-top: 12px;
+  padding: 11px 12px;
+  border-radius: 10px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+}
+.fx-presets-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+/* Synced Lyrics / Karaoke Drawer */
+.lyrics-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 2px 36px;
+}
+.lyric-line {
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: color 0.16s, background 0.16s, transform 0.16s;
+}
+.lyric-line:hover {
+  background: rgba(255, 255, 255, 0.05);
+  color: #e4e4e7;
+}
+.lyric-line.active {
+  color: #fff;
+  font-weight: 800;
+  font-size: 15.5px;
+  background: rgba(var(--sc-rgb), 0.18);
+  border-left: 3px solid var(--sc);
+}
+.lyric-line.past {
+  opacity: 0.55;
+}
+.lyrics-plain {
+  white-space: pre-wrap;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: #e4e4e7;
+  padding: 4px 2px 24px;
+}
+
+/* Local Listening Stats (Mini-Wrapped) */
+.stats-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.stats-kpi {
+  padding: 11px 12px;
+  border-radius: 10px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+}
+.stats-kpi-val {
+  font-size: 18px;
+  font-weight: 900;
+  color: var(--sc-light);
+}
+.stats-kpi-lbl {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+.stats-block {
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  margin-bottom: 12px;
+}
+.stats-block-title {
+  font-size: 12.5px;
+  font-weight: 800;
+  color: #fff;
+  margin-bottom: 8px;
+}
+.stats-bar-row {
+  margin-bottom: 7px;
+}
+.stats-bar-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  margin-bottom: 3px;
+}
+.stats-bar-track {
+  height: 5px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.stats-bar-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--sc);
+}
+.stats-track-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 7px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.stats-track-row:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+.stats-track-art {
+  width: 34px;
+  height: 34px;
+  border-radius: 6px;
+  overflow: hidden;
+  background: #24242a;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.stats-track-art img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
 .pm-item {
   width: 100%;
   display: flex; align-items: center; justify-content: space-between; gap: 8px;

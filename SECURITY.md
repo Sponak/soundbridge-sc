@@ -12,7 +12,7 @@ Free code signing provided by [SignPath.io](https://signpath.io), certificate by
 
 ## Team Roles
 
-- **Author / Maintainer / Approver:** Krigan (`@kirillagut666`) — responsible for code review, release creation, and signing approval.
+- **Author / Maintainer / Approver:** Krigan (`@Sponak`) — responsible for code review, release creation, and signing approval.
 
 ## Privacy Policy
 
@@ -21,4 +21,4 @@ Free code signing provided by [SignPath.io](https://signpath.io), certificate by
 
 ## Reporting a Vulnerability
 
-Please open a security advisory or issue at https://github.com/kirillagut666/soundbridge-sc/security or contact Krigan (`@kirillagut666`, `kirillagutin1@gmail.com`).
+Please open a security advisory or issue at https://github.com/Sponak/soundbridge-sc/security or contact Krigan (`@Sponak`, `kirillagutin1@gmail.com`).

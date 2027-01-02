@@ -20,8 +20,8 @@
       "../assets/icon.ico",
       "../assets/icon.png"
     ],
-    "publisher": "Krigan (kirillagut666)",
-    "copyright": "Copyright © 2027 Krigan (kirillagut666)",
+    "publisher": "Krigan (Sponak)",
+    "copyright": "Copyright © 2027 Krigan (Sponak)",
     "resources": {
       "../lib/bt-worker.ps1": "lib/bt-worker.ps1"
     },

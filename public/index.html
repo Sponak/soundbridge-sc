@@ -73,6 +73,10 @@
               <span class="pm-badge" id="remoteMenuBadge">0</span>
             </button>
 
+            <button class="pm-item" id="openStatsBtn">
+              <span class="pm-item-left"><span>📊</span><span>Статистика (Wrapped)</span></span>
+            </button>
+
             <div class="pm-sep"></div>
 
             <button class="pm-item" id="openBugBtn">
@@ -358,7 +362,8 @@
           <input type="range" id="volBar" min="0" max="100" value="85" />
         </div>
 
-        <button class="btn btn-sm eq-btn-pill" id="openEqBtn" title="Эквалайзер и Авто ИИ">🎚 EQ · Выкл</button>
+        <button class="btn btn-sm eq-btn-pill" id="openEqBtn" title="Эквалайзер, FX эффекты и Авто ИИ">🎚 EQ · Выкл</button>
+        <button class="btn btn-sm" id="openLyricsBtn" title="Синхронизированный текст песни (Караоке)">🎤</button>
 
         <div class="pb-now">
           <div class="pb-now-art" id="nowArt">☁️</div>
@@ -424,6 +429,11 @@
           <button class="rgb-swatch" data-color="#f59e0b" style="background:#f59e0b;" title="Золото">Gold</button>
           <button class="rgb-swatch" data-color="#ec4899" style="background:#ec4899;" title="Розовый неон">Pink</button>
         </div>
+
+        <label class="settings-toggle-row" style="cursor:pointer;margin-top:10px;padding-top:9px;border-top:1px solid var(--border);" title="Автоматически подбирает цвет акцента под обложку играющего трека">
+          <span>🎨 Автоцвет под обложку трека</span>
+          <input type="checkbox" id="settingsAdaptiveThemeCheck" style="width:17px;height:17px;accent-color:var(--sc);cursor:pointer;" />
+        </label>
       </div>
 
       <div class="settings-section">
@@ -522,6 +532,10 @@
           <span>Запускать сразу свёрнутым в трей</span>
           <input type="checkbox" id="settingsStartMinCheck" style="width:17px;height:17px;accent-color:var(--sc);cursor:pointer;" />
         </label>
+        <label class="settings-toggle-row" style="cursor:pointer;" title="Полупрозрачный системный фон Mica на Windows 11">
+          <span>🪟 Стеклянный эффект Windows 11 (Mica)</span>
+          <input type="checkbox" id="settingsWinGlassCheck" style="width:17px;height:17px;accent-color:var(--sc);cursor:pointer;" />
+        </label>
         <div style="margin-top:8px;">
           <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:4px;">При нажатии на крестик (✕)</div>
           <select id="settingsCloseAction" class="sink-select settings-sink-select">
@@ -591,6 +605,50 @@
           <button type="button" class="btn btn-sm" id="oauthSaveBtn">💾 Сохранить ключи</button>
           <button type="button" class="btn btn-sc btn-sm" id="oauthConnectBtn">🔗 Подключить SoundCloud</button>
           <button type="button" class="btn btn-danger btn-sm hidden" id="oauthDisconnectBtn">Отключить</button>
+        </div>
+      </div>
+
+      <div class="settings-section" id="discordSettingsSection">
+        <div class="settings-section-title">
+          <span>🎮 Discord Rich Presence</span>
+          <span class="oauth-status" id="discordStatusBadge">Выкл</span>
+        </div>
+        <label class="settings-toggle-row" style="cursor:pointer;margin-bottom:8px;">
+          <span>Показывать играющий трек в Discord</span>
+          <input type="checkbox" id="settingsDiscordRpcCheck" style="width:17px;height:17px;accent-color:var(--sc);cursor:pointer;" />
+        </label>
+        <p style="font-size:11.5px;color:var(--text-muted);line-height:1.4;margin-bottom:8px;">
+          Создай приложение с именем <strong>SoundBridge</strong> на <button type="button" class="oauth-inline-link" id="openDiscordDevBtn">discord.com/developers ↗</button> и вставь его <strong>Application ID</strong> (в выключенном состоянии ест 0 МБ):
+        </p>
+        <div class="oauth-btn-row">
+          <input type="text" id="settingsDiscordCidInput" class="oauth-input" style="flex:1;" placeholder="Discord Application ID (цифры)..." autocomplete="off" />
+          <button type="button" class="btn btn-sm" id="settingsDiscordSaveBtn">💾</button>
+        </div>
+      </div>
+
+      <div class="settings-section" id="lastfmSettingsSection">
+        <div class="settings-section-title">
+          <span>📻 Last.fm Скробблинг</span>
+          <span class="oauth-status" id="lastfmStatusBadge">Не настроен</span>
+        </div>
+        <p style="font-size:11.5px;color:var(--text-muted);line-height:1.4;margin-bottom:8px;">
+          Создай API-аккаунт на <button type="button" class="oauth-inline-link" id="openLastfmApiBtn">last.fm/api/account/create ↗</button>, вставь ключи и нажми «Подключить»:
+        </p>
+        <div class="oauth-fields">
+          <label class="oauth-label">
+            <span>API Key</span>
+            <input type="text" id="lastfmKeyInput" class="oauth-input" placeholder="Last.fm API Key..." autocomplete="off" />
+          </label>
+          <label class="oauth-label">
+            <span>Shared Secret</span>
+            <input type="password" id="lastfmSecretInput" class="oauth-input" placeholder="Last.fm Shared Secret..." autocomplete="off" />
+          </label>
+        </div>
+        <div class="oauth-btn-row">
+          <button type="button" class="btn btn-sm" id="lastfmSaveBtn">💾 Сохранить</button>
+          <button type="button" class="btn btn-sc btn-sm" id="lastfmConnectBtn">🔗 Подключить</button>
+          <button type="button" class="btn btn-sm hidden" id="lastfmCompleteBtn">✓ Завершить вход</button>
+          <button type="button" class="btn btn-danger btn-sm hidden" id="lastfmDisconnectBtn">Отключить</button>
         </div>
       </div>
     </div>
@@ -714,9 +772,74 @@
         <div id="eqCustomPresetsGrid" class="eq-custom-list"></div>
       </div>
 
+      <div class="fx-panel-box">
+        <div class="settings-section-title" style="margin-bottom:8px;">
+          <span>🎛 Эффекты &amp; Скорость (FX)</span>
+          <button type="button" class="btn btn-sm" id="fxResetBtn">Сбросить FX</button>
+        </div>
+        <div class="fx-presets-grid" id="fxPresetsGrid">
+          <button type="button" class="wave-pop-chip active" data-fx-preset="none">⚪ Обычный</button>
+          <button type="button" class="wave-pop-chip" data-fx-preset="slowed">🌙 Slowed + Reverb</button>
+          <button type="button" class="wave-pop-chip" data-fx-preset="nightcore">⚡ Nightcore</button>
+          <button type="button" class="wave-pop-chip" data-fx-preset="8d">🎧 8D Аудио</button>
+          <button type="button" class="wave-pop-chip" data-fx-preset="underwater">🌊 Underwater</button>
+          <button type="button" class="wave-pop-chip" data-fx-preset="hall">🏟 Зал / Эхо</button>
+          <button type="button" class="wave-pop-chip" data-fx-preset="radio">📻 Радио Lo-Fi</button>
+        </div>
+        <div class="settings-slider-row" style="margin-top:8px;">
+          <div class="settings-slider-head">
+            <span>Скорость воспроизведения</span>
+            <span class="settings-val" id="fxSpeedVal">1.00×</span>
+          </div>
+          <input type="range" id="fxSpeedRange" min="0.50" max="2.00" step="0.02" value="1.00" />
+        </div>
+        <label class="settings-toggle-row" style="cursor:pointer;margin-top:4px;">
+          <span>Привязать тональность (Pitch)</span>
+          <input type="checkbox" id="fxLinkPitchCheck" style="width:16px;height:16px;accent-color:var(--sc);cursor:pointer;" />
+        </label>
+        <div class="settings-slider-row" style="margin-top:4px;">
+          <div class="settings-slider-head">
+            <span>Реверберация (Reverb)</span>
+            <span class="settings-val" id="fxReverbVal">0%</span>
+          </div>
+          <input type="range" id="fxReverbRange" min="0" max="100" step="2" value="0" />
+        </div>
+      </div>
+
       <div style="font-size:11.5px;color:var(--text-dim);margin-top:10px;text-align:center;">
         Встроен мягкий лимитер против хрипов и перегруза в наушниках.
       </div>
+    </div>
+  </aside>
+
+  <!-- Drawer: Synced Lyrics / Karaoke -->
+  <aside class="drawer hidden" id="drawer-lyrics">
+    <div class="drawer-head">
+      <div style="min-width:0;">
+        <h3>🎤 Текст песни</h3>
+        <div id="lyricsTrackSub" style="font-size:11.5px;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">—</div>
+      </div>
+      <div style="display:flex;gap:6px;flex-shrink:0;">
+        <button class="btn btn-sm" id="lyricsReloadBtn" title="Найти текст заново">↻</button>
+        <button class="btn btn-sm" data-close-drawer>✕</button>
+      </div>
+    </div>
+    <div class="drawer-body" id="lyricsBody">
+      <div class="empty-state">Включи трек, чтобы загрузить синхронизированный текст (LRCLIB).</div>
+    </div>
+  </aside>
+
+  <!-- Drawer: Local Listening Stats (Mini-Wrapped) -->
+  <aside class="drawer hidden" id="drawer-stats">
+    <div class="drawer-head">
+      <h3>📊 Статистика (Wrapped)</h3>
+      <div style="display:flex;gap:6px;">
+        <button class="btn btn-sm btn-danger" id="statsResetBtn" title="Сбросить локальную статистику">🗑</button>
+        <button class="btn btn-sm" data-close-drawer>✕</button>
+      </div>
+    </div>
+    <div class="drawer-body" id="statsBody">
+      <div class="empty-state">Загружаю твою локальную статистику...</div>
     </div>
   </aside>
 
@@ -730,14 +853,14 @@
       <div class="dev-card">
         <div class="dev-badge">☁ SoundBridge</div>
         <div class="dev-name">Krigan</div>
-        <div class="dev-handle">@kirillagut666 · Создатель проекта</div>
+        <div class="dev-handle">@Sponak · Создатель проекта</div>
 
         <div class="dev-links">
-          <a class="dev-link-row" href="https://github.com/kirillagut666" target="_blank" rel="noopener">
+          <a class="dev-link-row" href="https://github.com/Sponak" target="_blank" rel="noopener">
             <span>🐙 GitHub</span>
-            <span class="dev-link-val">github.com/kirillagut666 ↗</span>
+            <span class="dev-link-val">github.com/Sponak ↗</span>
           </a>
-          <a class="dev-link-row" href="https://github.com/kirillagut666/soundbridge-sc" target="_blank" rel="noopener">
+          <a class="dev-link-row" href="https://github.com/Sponak/soundbridge-sc" target="_blank" rel="noopener">
             <span>📦 Репозиторий</span>
             <span class="dev-link-val">soundbridge-sc ↗</span>
           </a>

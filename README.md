@@ -1,32 +1,70 @@
-# 🎧 SoundBridge v2 — SoundCloud Desktop Mod (Rust + Tauri v2)
+<div align="center">
 
-> **Создатель / Автор:** **Krigan** ([Sponak](https://github.com/Sponak))  
-> **Лицензия:** [MIT](LICENSE) · **Поддержать проект:** [💜 DonationAlerts](https://www.donationalerts.com/r/soundbridge)
+<img src="assets/icon.png" alt="SoundBridge" width="88" height="88" />
 
-Лёгкий тёмный десктоп-клиент (мод) для **SoundCloud** на Windows, переписанный на **Rust + Tauri v2** (без Electron, без встроенного Chromium и без Node.js!): офлайн-режим, мини-виджет поверх всех окон, умная перемешка без повторов, 10-полосный эквалайзер со встроенным локальным Авто-ИИ, пульт с телефона по Wi-Fi и Bluetooth-приёмник звука с телефона в наушники ПК.
+# 🎧 SoundBridge
+
+**Lightweight, open-source SoundCloud desktop client for Windows — built with Rust & Tauri v2.**
+
+**English** · [Русский](README.ru.md)
+
+[![Latest Release](https://img.shields.io/github/v/release/Sponak/soundbridge-sc?style=for-the-badge&label=Release&labelColor=18181b&color=ff5500&logo=github)](https://github.com/Sponak/soundbridge-sc/releases/tag/windows-latest)
+[![Total Downloads](https://img.shields.io/github/downloads/Sponak/soundbridge-sc/total?style=for-the-badge&label=Downloads&labelColor=18181b&color=22c55e&logo=github)](https://github.com/Sponak/soundbridge-sc/releases)
+[![GitHub Stars](https://img.shields.io/github/stars/Sponak/soundbridge-sc?style=for-the-badge&label=Stars&labelColor=18181b&color=f59e0b&logo=github)](https://github.com/Sponak/soundbridge-sc/stargazers)
+[![Rust + Tauri v2](https://img.shields.io/badge/Engine-Rust%20%2B%20Tauri%20v2-ea580c?style=for-the-badge&labelColor=18181b&logo=rust&logoColor=white)](#why-soundbridge)
+[![Zero Telemetry](https://img.shields.io/badge/Privacy-Zero%20Telemetry-16a34a?style=for-the-badge&labelColor=18181b)](#code-signing-policy--privacy)
+[![Support](https://img.shields.io/badge/Support-DonationAlerts-a855f7?style=for-the-badge&labelColor=18181b)](https://www.donationalerts.com/r/soundbridge)
+
+> **Created by:** **Krigan** ([@Sponak](https://github.com/Sponak)) · **License:** [MIT](LICENSE) · **Other projects:** [HOB (`hobsec.top`)](https://hobsec.top)
+
+</div>
 
 ---
 
-## ⬇️ Скачать для Windows (установка в 2 клика)
+## ⬇️ Download for Windows (x64)
 
-Перейди в **[Releases → SoundBridge Windows](https://github.com/kirillagut666/soundbridge-sc/releases/tag/windows-latest)** и скачай:
+Grab the latest build from **[Releases → `windows-latest`](https://github.com/Sponak/soundbridge-sc/releases/tag/windows-latest)**:
 
-- **[SoundBridge-Setup.exe](https://github.com/kirillagut666/soundbridge-sc/releases/download/windows-latest/SoundBridge-Setup.exe)** — лёгкий установщик на Rust (создаёт ярлык на рабочем столе и в меню «Пуск», Node.js не нужен).
-- **[SoundBridge-Portable.exe](https://github.com/kirillagut666/soundbridge-sc/releases/download/windows-latest/SoundBridge-Portable.exe)** — портативный `.exe` (запускается сразу без установки).
+| Package | Size | Description |
+| :--- | :--- | :--- |
+| **[SoundBridge-Setup.exe](https://github.com/Sponak/soundbridge-sc/releases/download/windows-latest/SoundBridge-Setup.exe)** | **~3.7 MB** | Fast NSIS installer (Start Menu & Desktop shortcuts, built-in 1-click updater) |
+| **[SoundBridge-Portable.exe](https://github.com/Sponak/soundbridge-sc/releases/download/windows-latest/SoundBridge-Portable.exe)** | **~12 MB** | Single standalone Rust binary — run anywhere without installation |
 
 ---
 
-## ✨ Основные возможности
+## ⚡ Why SoundBridge?
 
-- **🦀 Написано на Rust + Tauri v2** — без Electron и без 120 МБ копии Chromium: быстрый старт, минимум оперативной памяти и лёгкий установщик.
-- **☁️ Интерфейс в стиле тёмного SoundCloud** — Главная (персональные реки, Daily Drops, Weekly Wave, «Волна по любимым»), Лента подписок, Библиотека (все любимые треки до 5000, плейлисты и локальные файлы), поиск и открытие любых ссылок `soundcloud.com` / `on.soundcloud.com`.
-- **📥 Офлайн-прослушивание (без интернета и VPN)** — кнопка **`⬇`** на каждом треке и кнопка **`⬇ Скачать всё`** в любимых, плейлистах, ленте, поиске и подборках.
-- **📌 Мини-виджет поверх всех окон** — включается кнопкой **`📌 Виджет`** в приложении: лайк/анлайк, переключение треков, пауза и громкость. Висит с максимальным приоритетом (`HWND_TOPMOST`), запоминает место на экране и не закрывается случайно.
-- **💾 Сохранение всех настроек** — громкость, mute, выбранные наушники, перемешка, повтор, эквалайзер, позиция виджета и вход в SoundCloud автоматически сохраняются между запусками.
-- **🔀 Умная перемешка без повторов (Fisher-Yates)** — режимы **«Перемешать ВСЕ»** и **«Только новые»**.
-- **🎚 10-полосный эквалайзер + локальный «Авто ИИ»** — по умолчанию выключен; при включении доступны 10 пресетов и адаптивный режим **Авто ИИ** с мягким лимитером.
-- **🖱 Глобальные медиа-клавиши и трей** — работает в фоне и поверх игр, закрытие окна сворачивает плеер в трей без остановки музыки.
-- **📲 Пульт с телефона (QR) и 🔵 Bluetooth-приёмник** — управление с телефона по Wi-Fi/Tailscale и приём звука с телефона по Bluetooth A2DP в наушники ПК.
+| Metric | Browser Tab (Chrome/Edge) | Electron Client | **SoundBridge (Rust + Tauri v2)** |
+| :--- | :---: | :---: | :---: |
+| Installer size | — | ~120 MB | **~3.7 MB (30× smaller)** |
+| Core backend RAM | ~700–1,000 MB | ~450–600 MB | **~5–12 MB Rust core** (+ system WebView2) |
+| Offline playback (no VPN) | ❌ | Rare | **✅ 1-click track & full playlist caching** |
+| True no-repeat & Vibe Shuffle | ❌ | ❌ | **✅ 3-layer Vibe Flow + Fisher-Yates** |
+| Always-on-top game widget | ❌ | Rare | **✅ Shadowless transparent overlay (40–100%)** |
+| Phone remote + Bluetooth A2DP | ❌ | ❌ | **✅ Built-in Wi-Fi QR remote + BT receiver** |
+
+---
+
+## ✨ Features
+
+- **🌊 Infinite "My Wave" & "Track Wave"** — Endless personalized discovery stations with hover mood/mode controls, automatic background extension, and instant 2-track RAM prefetching.
+- **✨ 3-Layer Vibe Flow Shuffle & Smart No-Repeat Shuffle** — Fisher-Yates shuffle across entire playlists (never repeating played tracks), plus an optional Vibe Flow mode that continues the energy and mood of the playing song using metadata/tags, real-time FFT audio fingerprinting, and SoundCloud relations.
+- **📥 Offline Mode (No Internet / No VPN)** — Cache individual tracks or entire collections (`Download All`) with custom offline folder selection and direct local streaming.
+- **🎚 10-Band Web Audio EQ + Local Auto-AI + Audio FX** — Draw your own EQ curve, save custom presets, use adaptive local FFT Auto-AI, or apply live **Speed/Pitch (`0.5×–2.0×`)**, **Slowed + Reverb**, **Nightcore**, **8D Audio**, **Underwater**, **Concert Hall**, and **Lo-Fi Radio** effects — plus **export any track with baked-in FX to WAV**!
+- **🎤 Synced Lyrics / Karaoke** — Real-time synced lyrics via open LRCLIB with click-to-seek lines.
+- **🎨 Full RGB Accent + Adaptive Artwork Theme + Windows 11 Mica Glass** — Pick any RGB accent color (synced to main window, widget, and phone remote), auto-match colors to the current album cover, or enable Windows 11 Mica glass backdrop.
+- **📌 Shadowless Floating Mini-Widget** — Live visualizer, interactive scrubber, play/pause/skip, like, volume, opacity slider (40–100%), always-on-top toggle, and click-track-to-focus.
+- **🎮 Discord Rich Presence & 📻 Last.fm Scrobbling** — Optional, zero-overhead when disabled.
+- **📊 Local Listening Stats (Mini-Wrapped) & 🕒 History** — Top artists, top tracks, total listening time, and RAM-capped recent history — 100% local on your PC.
+- **📲 Mobile Wi-Fi/Tailscale Remote & 🔵 Bluetooth A2DP Receiver** — Control PC playback from your phone via QR code, upload local audio files, or route phone audio directly into PC headphones via Windows WinRT A2DP Sink.
+
+---
+
+## 💜 Support the Project
+
+SoundBridge is 100% free and open-source with zero ads and zero telemetry. If you enjoy using it:
+- ⭐ **Star this repository** on GitHub (helps us qualify for free open-source code signing!)
+- 💜 **[Support the author on DonationAlerts](https://www.donationalerts.com/r/soundbridge)**
 
 ---
 
@@ -34,19 +72,19 @@
 
 Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
 
-- Все официальные бинарники собираются прозрачно на GitHub-hosted runners (`windows-latest`) напрямую из открытого исходного кода этого репозитория ([build-windows-exe.yml](.github/workflows/build-windows-exe.yml)).
-- Контрольные суммы публикуются в `SHA256SUMS.txt` каждого релиза.
-- Подробная политика безопасности и ролей описана в [SECURITY.md](SECURITY.md).
-- **Приватность:** SoundBridge не собирает телеметрию; токен входа SoundCloud, офлайн-треки, история прослушиваний и настройки хранятся **только локально** (`%APPDATA%\SoundBridge\data`).
+- All official binaries are built transparently on GitHub-hosted runners (`windows-latest`) directly from this public repository ([build-windows-exe.yml](.github/workflows/build-windows-exe.yml)).
+- SHA-256 verification checksums are published in `SHA256SUMS.txt` on every release.
+- Security policy and roles: [SECURITY.md](SECURITY.md).
+- **Privacy:** SoundBridge collects **zero telemetry**. Your SoundCloud session, offline tracks, listening stats, and settings stay strictly local on your machine (`%APPDATA%\com.krigan.soundbridge\data`).
 
 ---
 
-## 🛠️ Сборка из исходного кода
+## 🛠️ Build from Source
 
-Требуется **Rust (stable)** и **Node.js 20+** (для Tauri CLI):
+Requires **Rust (stable)** and **Node.js 20+** (for Tauri CLI):
 
 ```bash
-git clone https://github.com/kirillagut666/soundbridge-sc.git
+git clone https://github.com/Sponak/soundbridge-sc.git
 cd soundbridge-sc
 npm install
 npm run build:win

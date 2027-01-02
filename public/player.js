@@ -179,6 +179,19 @@
     normAnalyser.fftSize = 256;
     timeData = new Uint8Array(normAnalyser.fftSize);
 
+    // Audio FX stage (Speed/Pitch on audioEl + Filter + Lazy Reverb + 8D Panner)
+    fxFilter = audioCtx.createBiquadFilter();
+    fxFilter.type = 'allpass';
+    fxFilter.frequency.value = 20000;
+    fxFilter.Q.value = 1.0;
+
+    fxDryGain = audioCtx.createGain();
+    fxDryGain.gain.value = 1.0;
+    fxWetGain = audioCtx.createGain();
+    fxWetGain.gain.value = 0.0;
+    fxPanner = audioCtx.createStereoPanner ? audioCtx.createStereoPanner() : null;
+    if (fxPanner) fxPanner.pan.value = 0;
+
     // Soft mastering limiter prevents distortion/clipping when user boosts bass or highs
     normGain = audioCtx.createGain();
     normGain.gain.value = 1.0;
@@ -203,15 +216,124 @@
       node.connect(f);
       node = f;
     }
-    // Tap pre-normGain signal into normAnalyser so loudness measurement never oscillates!
-    node.connect(normAnalyser);
-    node.connect(normGain);
+    node.connect(fxFilter);
+    const fxMerge = fxPanner || normGain;
+    fxFilter.connect(fxDryGain);
+    fxDryGain.connect(fxMerge);
+    fxWetGain.connect(fxMerge);
+
+    if (fxPanner) {
+      // Tap pre-normGain signal into normAnalyser so loudness measurement never oscillates!
+      fxPanner.connect(normAnalyser);
+      fxPanner.connect(normGain);
+    } else {
+      fxDryGain.connect(normAnalyser);
+      fxWetGain.connect(normAnalyser);
+    }
     normGain.connect(xfadeGain);
     xfadeGain.connect(compressor);
     compressor.connect(analyser);
     analyser.connect(audioCtx.destination);
 
     applyEqToFilters(true);
+    applyFxToAudio();
+  }
+
+  // ---------- Audio FX Engine (Speed / Pitch / Reverb / 8D / Underwater / Hall / Radio) ----------
+  let fxFilter = null;
+  let fxDryGain = null;
+  let fxWetGain = null;
+  let fxConvolver = null;
+  let fxPanner = null;
+  let fx8dTimer = null;
+  let fx8dPhase = 0;
+
+  const fxState = {
+    preset: 'none',
+    speed: 1.0,
+    linkPitch: false,
+    reverb: 0,
+  };
+
+  function createReverbImpulse(ctx, seconds = 2.6, decay = 2.8) {
+    const rate = ctx.sampleRate;
+    const len = Math.floor(rate * seconds);
+    const buf = ctx.createBuffer(2, len, rate);
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buf.getChannelData(ch);
+      for (let i = 0; i < len; i++) {
+        data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, decay);
+      }
+    }
+    return buf;
+  }
+
+  function ensureReverbConvolver() {
+    if (!audioCtx || !fxFilter || !fxWetGain || fxConvolver) return;
+    fxConvolver = audioCtx.createConvolver();
+    fxConvolver.buffer = createReverbImpulse(audioCtx, 2.7, 2.6);
+    fxFilter.connect(fxConvolver);
+    fxConvolver.connect(fxWetGain);
+  }
+
+  function hasActiveAudioFx() {
+    return fxState.preset !== 'none' || Math.abs(fxState.speed - 1.0) > 0.01 || fxState.reverb > 0;
+  }
+
+  function applyFxToAudio() {
+    const sp = Math.max(0.5, Math.min(2.0, Number(fxState.speed) || 1.0));
+    try {
+      audioEl.preservesPitch = !fxState.linkPitch;
+      audioEl.mozPreservesPitch = !fxState.linkPitch;
+      audioEl.webkitPreservesPitch = !fxState.linkPitch;
+      audioEl.playbackRate = sp;
+    } catch {}
+
+    if (audioCtx && fxFilter && fxDryGain && fxWetGain) {
+      const now = audioCtx.currentTime;
+      if (fxState.preset === 'underwater') {
+        fxFilter.type = 'lowpass';
+        fxFilter.frequency.setTargetAtTime(480, now, 0.06);
+        fxFilter.Q.setTargetAtTime(2.4, now, 0.06);
+      } else if (fxState.preset === 'radio') {
+        fxFilter.type = 'bandpass';
+        fxFilter.frequency.setTargetAtTime(1350, now, 0.06);
+        fxFilter.Q.setTargetAtTime(1.2, now, 0.06);
+      } else {
+        fxFilter.type = 'allpass';
+        fxFilter.frequency.setTargetAtTime(20000, now, 0.05);
+        fxFilter.Q.setTargetAtTime(1.0, now, 0.05);
+      }
+
+      const wet = Math.max(0, Math.min(1, (Number(fxState.reverb) || 0) / 100));
+      if (wet > 0.01) ensureReverbConvolver();
+      fxDryGain.gain.setTargetAtTime(1.0 - wet * 0.35, now, 0.06);
+      fxWetGain.gain.setTargetAtTime(wet * 0.85, now, 0.06);
+    }
+
+    if (fx8dTimer) {
+      clearInterval(fx8dTimer);
+      fx8dTimer = null;
+    }
+    if (fxState.preset === '8d' && fxPanner && audioCtx) {
+      fx8dTimer = setInterval(() => {
+        if (!fxPanner || !audioCtx || audioEl.paused) return;
+        fx8dPhase += 0.085;
+        fxPanner.pan.setTargetAtTime(Math.sin(fx8dPhase) * 0.88, audioCtx.currentTime, 0.05);
+      }, 60);
+    } else if (fxPanner && audioCtx) {
+      fxPanner.pan.setTargetAtTime(0, audioCtx.currentTime, 0.06);
+    }
+
+    // Sync FX UI controls
+    if ($('fxSpeedRange')) $('fxSpeedRange').value = sp.toFixed(2);
+    if ($('fxSpeedVal')) $('fxSpeedVal').textContent = `${sp.toFixed(2)}×`;
+    if ($('fxLinkPitchCheck')) $('fxLinkPitchCheck').checked = Boolean(fxState.linkPitch);
+    if ($('fxReverbRange')) $('fxReverbRange').value = String(Math.round(fxState.reverb));
+    if ($('fxReverbVal')) $('fxReverbVal').textContent = `${Math.round(fxState.reverb)}%`;
+    document.querySelectorAll('#fxPresetsGrid [data-fx-preset]').forEach(b => {
+      b.classList.toggle('active', b.dataset.fxPreset === fxState.preset);
+    });
   }
 
   function updateVolumeNormalization() {
@@ -1004,6 +1126,7 @@
       isLoadingTrack = false;
       consecutiveSkipCount = 0;
       applyVolume();
+      applyFxToAudio();
 
       if (targetSeekSec > 0 && !hls) {
         const applyTargetSeek = () => {
@@ -1177,6 +1300,7 @@
       $('seekBar').max = dur || 100;
       $('seekBar').value = pos;
     }
+    syncActiveLyricLine(pos);
 
     const now = Date.now();
     if (now - lastProgressSent > 700) {
@@ -1231,7 +1355,8 @@
       $('settingsUpdateStatus').textContent = '✨ Доступно обновление!';
       $('settingsUpdateStatus').style.color = '#4ade80';
     }
-    if (state.accentColor && state.accentColor.toLowerCase() !== currentAccentHex.toLowerCase()) {
+    document.body.classList.toggle('win-glass-mode', Boolean(state.winGlass));
+    if (!state.adaptiveTheme && state.accentColor && state.accentColor.toLowerCase() !== currentAccentHex.toLowerCase()) {
       applyAccentColor(state.accentColor);
     }
     const wOn = Boolean(state.widgetEnabled);
@@ -1292,6 +1417,11 @@
       const curLiked = Boolean(cur.liked || (cur.scId && likedIds.has(String(cur.scId))));
       $('nowLikeBtn').classList.toggle('liked', curLiked);
       updateMediaSession(cur, state.isPlaying);
+      if (state.adaptiveTheme) applyAdaptiveThemeFromTrack(cur);
+      if (activeDrawerId === 'drawer-lyrics') {
+        const curLyricKey = trackKey(cur);
+        if (curLyricKey && curLyricKey !== lastLoadedLyricsKey) loadLyricsForTrack(cur);
+      }
     } else {
       $('nowTitle').textContent = 'Выбери трек';
       $('nowArtist').textContent = 'SoundBridge → Наушники ПК';
@@ -1739,6 +1869,8 @@
     html += `
       <button class="tctx-item" data-tctx="play-next"><span>⏭</span><span>Включить следующим</span></button>
       <button class="tctx-item" data-tctx="add-queue"><span>➕</span><span>Добавить в конец очереди</span></button>
+      <button class="tctx-item" data-tctx="lyrics"><span>🎤</span><span>Текст песни (Караоке)</span></button>
+      <button class="tctx-item" data-tctx="export"><span>💾</span><span>${hasActiveAudioFx() || eqState.enabled ? 'Экспортировать с FX (WAV)' : 'Экспортировать аудио'}</span></button>
     `;
     if (isSc) {
       html += `
@@ -1788,6 +1920,11 @@
 
     if (act === 'wave') {
       await startTrackWave(t);
+    } else if (act === 'lyrics') {
+      if (activeDrawerId !== 'drawer-lyrics') openDrawer('drawer-lyrics');
+      loadLyricsForTrack(t, true);
+    } else if (act === 'export') {
+      await exportTrackWithFx(t);
     } else if (act === 'play-next') {
       control('playNext', { track: t });
       toast(`⏭ Включится следующим: ${t.title}`, 'ok');
@@ -1969,13 +2106,18 @@
     }
     closeDrawers();
     activeDrawerId = id;
-    const needsBackdrop = (id === 'drawer-bt' || id === 'drawer-remote' || id === 'drawer-dev' || id === 'drawer-bug' || id === 'drawer-settings');
+    const needsBackdrop = (id === 'drawer-bt' || id === 'drawer-remote' || id === 'drawer-dev' || id === 'drawer-bug' || id === 'drawer-settings' || id === 'drawer-stats');
     $('drawerBackdrop').classList.toggle('hidden', !needsBackdrop);
     $(id).classList.remove('hidden');
     if (id === 'drawer-bt') loadBtDevices();
     if (id === 'drawer-remote') loadServerInfo();
-    if (id === 'drawer-settings') { loadOAuthStatus(); loadStorageInfo(); syncSettingsControlsFromState(); }
-    if (id === 'drawer-eq') { renderEqUi(); renderCustomEqPresets(); drawEqCurveCanvas(); }
+    if (id === 'drawer-settings') { loadOAuthStatus(); loadStorageInfo(); loadDiscordStatus(); loadLastFmStatus(); syncSettingsControlsFromState(); }
+    if (id === 'drawer-eq') { renderEqUi(); renderCustomEqPresets(); drawEqCurveCanvas(); applyFxToAudio(); }
+    if (id === 'drawer-lyrics') {
+      const cur = state?.currentIndex >= 0 ? state.queue[state.currentIndex] : null;
+      if (cur) loadLyricsForTrack(cur);
+    }
+    if (id === 'drawer-stats') loadListeningStats();
     if (id === 'drawer-queue') setTimeout(() => $('activeQueueRow')?.scrollIntoView({ block: 'center' }), 30);
   }
 
@@ -2018,6 +2160,12 @@
 
     if ($('settingsNormalizeCheck')) $('settingsNormalizeCheck').checked = Boolean(state.normalizeVolume);
     if ($('settingsVibeShuffleCheck')) $('settingsVibeShuffleCheck').checked = Boolean(state.vibeShuffle);
+    if ($('settingsAdaptiveThemeCheck')) $('settingsAdaptiveThemeCheck').checked = Boolean(state.adaptiveTheme);
+    if ($('settingsWinGlassCheck')) $('settingsWinGlassCheck').checked = Boolean(state.winGlass);
+    if ($('settingsDiscordRpcCheck')) $('settingsDiscordRpcCheck').checked = Boolean(state.discordRpc);
+    if ($('settingsDiscordCidInput') && document.activeElement !== $('settingsDiscordCidInput')) {
+      $('settingsDiscordCidInput').value = state.discordClientId || '';
+    }
     const waveMode = state.waveMode || 'discovery';
     const waveMood = state.waveMood || 'all';
     if ($('settingsWaveMode')) $('settingsWaveMode').value = waveMode;
@@ -2394,7 +2542,7 @@
   $('devToBugBtn')?.addEventListener('click', () => openDrawer('drawer-bug'));
   $('devStarGithubBtn')?.addEventListener('click', () => {
     markStarPromptRated();
-    openExternalSafe('https://github.com/kirillagut666/soundbridge-sc');
+    openExternalSafe('https://github.com/Sponak/soundbridge-sc');
     toast('Спасибо за ⭐ на GitHub! Это помогает развивать SoundBridge ♥', 'ok');
   });
   const openDonatePage = () => {
@@ -2405,6 +2553,557 @@
   $('openDonateBtn')?.addEventListener('click', openDonatePage);
   $('devDonateBtn')?.addEventListener('click', openDonatePage);
   $('openDevBtn')?.addEventListener('click', () => { closeProfileMenu(); openDrawer('drawer-dev'); });
+  $('openStatsBtn')?.addEventListener('click', () => { closeProfileMenu(); openDrawer('drawer-stats'); });
+  $('openLyricsBtn')?.addEventListener('click', () => openDrawer('drawer-lyrics'));
+
+  // ---------- Adaptive Artwork Theme ----------
+  let lastAdaptiveArtUrl = '';
+  function applyAdaptiveThemeFromTrack(track) {
+    if (!state?.adaptiveTheme || !track?.artwork) return;
+    if (track.artwork === lastAdaptiveArtUrl) return;
+    lastAdaptiveArtUrl = track.artwork;
+    const src = track.artwork.startsWith('/')
+      ? track.artwork
+      : `/api/sc/artwork-proxy?url=${encodeURIComponent(track.artwork)}`;
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        const c = document.createElement('canvas');
+        c.width = 24;
+        c.height = 24;
+        const g = c.getContext('2d');
+        g.drawImage(img, 0, 0, 24, 24);
+        const px = g.getImageData(0, 0, 24, 24).data;
+        let bestScore = -1;
+        let br = 255, bg = 85, bb = 0;
+        for (let i = 0; i < px.length; i += 4) {
+          const r = px[i], gr = px[i + 1], b = px[i + 2];
+          const max = Math.max(r, gr, b), min = Math.min(r, gr, b);
+          const lum = (max + min) / 510;
+          if (lum < 0.16 || lum > 0.88) continue;
+          const sat = max === min ? 0 : (max - min) / (max > 127 ? (510 - max - min) : (max + min));
+          const score = sat * 1.6 + (1 - Math.abs(lum - 0.52));
+          if (score > bestScore) {
+            bestScore = score;
+            br = r; bg = gr; bb = b;
+          }
+        }
+        // Lift dark accents slightly so UI stays readable on dark mode
+        const boost = Math.max(br, bg, bb) < 145 ? 1.35 : 1.0;
+        const hr = Math.min(255, Math.round(br * boost)).toString(16).padStart(2, '0');
+        const hg = Math.min(255, Math.round(bg * boost)).toString(16).padStart(2, '0');
+        const hb = Math.min(255, Math.round(bb * boost)).toString(16).padStart(2, '0');
+        applyAccentColor(`#${hr}${hg}${hb}`, false);
+      } catch {}
+    };
+    img.src = src;
+  }
+
+  $('settingsAdaptiveThemeCheck')?.addEventListener('change', async () => {
+    const v = $('settingsAdaptiveThemeCheck').checked;
+    lastAdaptiveArtUrl = '';
+    await savePreferences({ adaptiveTheme: v }, v ? '🎨 Автоцвет под обложку включён!' : 'Автоцвет выключен');
+    if (v) {
+      const cur = state?.currentIndex >= 0 ? state.queue[state.currentIndex] : null;
+      if (cur) applyAdaptiveThemeFromTrack(cur);
+    } else if (state?.accentColor) {
+      applyAccentColor(state.accentColor, true);
+    }
+  });
+
+  $('settingsWinGlassCheck')?.addEventListener('change', async () => {
+    const v = $('settingsWinGlassCheck').checked;
+    document.body.classList.toggle('win-glass-mode', v);
+    await savePreferences({ winGlass: v }, v ? '🪟 Стеклянный эффект Mica включён' : 'Стеклянный эффект выключен');
+  });
+
+  // ---------- Discord Rich Presence Settings ----------
+  async function loadDiscordStatus() {
+    try {
+      const res = await fetch('/api/discord/status');
+      const d = await res.json();
+      const badge = $('discordStatusBadge');
+      if (!badge) return;
+      badge.classList.remove('connected', 'ready');
+      if (!d.enabled) {
+        badge.textContent = 'Выкл';
+      } else if (d.status === 'connected') {
+        badge.textContent = '✓ Подключён';
+        badge.classList.add('connected');
+      } else if (d.status === 'needs_client_id') {
+        badge.textContent = 'Нужен App ID';
+        badge.classList.add('ready');
+      } else {
+        badge.textContent = 'Discord не запущен';
+      }
+    } catch {}
+  }
+
+  $('openDiscordDevBtn')?.addEventListener('click', () => openExternalSafe('https://discord.com/developers/applications'));
+  $('settingsDiscordRpcCheck')?.addEventListener('change', async () => {
+    const v = $('settingsDiscordRpcCheck').checked;
+    const cid = ($('settingsDiscordCidInput')?.value || '').trim();
+    await savePreferences({ discordRpc: v, discordClientId: cid }, v ? '🎮 Discord Rich Presence включён' : 'Discord Rich Presence выключен');
+    setTimeout(loadDiscordStatus, 500);
+  });
+  $('settingsDiscordSaveBtn')?.addEventListener('click', async () => {
+    const cid = ($('settingsDiscordCidInput')?.value || '').trim();
+    await savePreferences({ discordClientId: cid }, cid ? 'Discord Application ID сохранён' : 'Discord Application ID очищен');
+    setTimeout(loadDiscordStatus, 500);
+  });
+
+  // ---------- Last.fm Scrobbling Settings ----------
+  async function loadLastFmStatus() {
+    try {
+      const res = await fetch('/api/lastfm/status');
+      const d = await res.json();
+      const badge = $('lastfmStatusBadge');
+      if (badge) {
+        badge.classList.remove('connected', 'ready');
+        if (d.connected) {
+          badge.textContent = `✓ ${d.username || 'Подключён'}`;
+          badge.classList.add('connected');
+        } else if (d.configured) {
+          badge.textContent = 'Ключи готовы';
+          badge.classList.add('ready');
+        } else {
+          badge.textContent = 'Не настроен';
+        }
+      }
+      $('lastfmDisconnectBtn')?.classList.toggle('hidden', !d.connected);
+      $('lastfmCompleteBtn')?.classList.toggle('hidden', !d.hasPendingToken || d.connected);
+    } catch {}
+  }
+
+  $('openLastfmApiBtn')?.addEventListener('click', () => openExternalSafe('https://www.last.fm/api/account/create'));
+  $('lastfmSaveBtn')?.addEventListener('click', async () => {
+    const apiKey = ($('lastfmKeyInput')?.value || '').trim();
+    const apiSecret = ($('lastfmSecretInput')?.value || '').trim();
+    if (!apiKey && !apiSecret) return toast('Вставь API Key и Shared Secret', 'err');
+    await fetch('/api/lastfm/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ apiKey, apiSecret }),
+    });
+    toast('Ключи Last.fm сохранены!', 'ok');
+    loadLastFmStatus();
+  });
+  $('lastfmConnectBtn')?.addEventListener('click', async () => {
+    const apiKey = ($('lastfmKeyInput')?.value || '').trim();
+    const apiSecret = ($('lastfmSecretInput')?.value || '').trim();
+    if (apiKey || apiSecret) {
+      await fetch('/api/lastfm/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiKey, apiSecret }),
+      });
+    }
+    const res = await fetch('/api/lastfm/start', { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) return toast(data.error || 'Не удалось начать вход Last.fm', 'err');
+    $('lastfmCompleteBtn')?.classList.remove('hidden');
+    toast('Подтверди доступ в открывшемся браузере и нажми «✓ Завершить вход»!', 'ok');
+  });
+  $('lastfmCompleteBtn')?.addEventListener('click', async () => {
+    const res = await fetch('/api/lastfm/complete', { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) return toast(data.error || 'Сначала подтверди доступ в браузере', 'err');
+    toast(`📻 Last.fm подключён (${data.username || 'OK'})!`, 'ok');
+    loadLastFmStatus();
+  });
+  $('lastfmDisconnectBtn')?.addEventListener('click', async () => {
+    await fetch('/api/lastfm/disconnect', { method: 'POST' });
+    toast('Last.fm отключён', 'ok');
+    loadLastFmStatus();
+  });
+
+  // ---------- Audio FX UI Wiring ----------
+  $('fxPresetsGrid')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-fx-preset]');
+    if (!btn) return;
+    ensureAudioGraph();
+    const p = btn.dataset.fxPreset;
+    fxState.preset = p;
+    if (p === 'none') {
+      fxState.speed = 1.0; fxState.linkPitch = false; fxState.reverb = 0;
+    } else if (p === 'slowed') {
+      fxState.speed = 0.82; fxState.linkPitch = true; fxState.reverb = 46;
+    } else if (p === 'nightcore') {
+      fxState.speed = 1.24; fxState.linkPitch = true; fxState.reverb = 8;
+    } else if (p === '8d') {
+      fxState.speed = 1.0; fxState.linkPitch = false; fxState.reverb = 18;
+    } else if (p === 'underwater') {
+      fxState.speed = 0.94; fxState.linkPitch = false; fxState.reverb = 28;
+    } else if (p === 'hall') {
+      fxState.speed = 1.0; fxState.linkPitch = false; fxState.reverb = 62;
+    } else if (p === 'radio') {
+      fxState.speed = 1.0; fxState.linkPitch = false; fxState.reverb = 12;
+    }
+    applyFxToAudio();
+  });
+  $('fxSpeedRange')?.addEventListener('input', () => {
+    ensureAudioGraph();
+    fxState.speed = Number($('fxSpeedRange').value) || 1.0;
+    applyFxToAudio();
+  });
+  $('fxLinkPitchCheck')?.addEventListener('change', () => {
+    ensureAudioGraph();
+    fxState.linkPitch = $('fxLinkPitchCheck').checked;
+    applyFxToAudio();
+  });
+  $('fxReverbRange')?.addEventListener('input', () => {
+    ensureAudioGraph();
+    fxState.reverb = Number($('fxReverbRange').value) || 0;
+    applyFxToAudio();
+  });
+  $('fxResetBtn')?.addEventListener('click', () => {
+    fxState.preset = 'none';
+    fxState.speed = 1.0;
+    fxState.linkPitch = false;
+    fxState.reverb = 0;
+    applyFxToAudio();
+    toast('Эффекты FX сброшены', 'ok');
+  });
+
+  // ---------- Synced Lyrics / Karaoke (LRCLIB) ----------
+  let lastLoadedLyricsKey = '';
+  let parsedLyricLines = [];
+  let activeLyricIdx = -1;
+
+  function parseLrcText(lrc) {
+    const out = [];
+    for (const raw of String(lrc || '').split(/\r?\n/)) {
+      const m = raw.match(/^\[(\d+):(\d+(?:\.\d+)?)\]\s*(.*)$/);
+      if (!m) continue;
+      const t = Number(m[1]) * 60 + Number(m[2]);
+      const text = (m[3] || '').trim();
+      if (text) out.push({ time: t, text });
+    }
+    return out.sort((a, b) => a.time - b.time);
+  }
+
+  function syncActiveLyricLine(posSec) {
+    if (!parsedLyricLines.length || activeDrawerId !== 'drawer-lyrics') return;
+    let idx = -1;
+    for (let i = 0; i < parsedLyricLines.length; i++) {
+      if (posSec + 0.25 >= parsedLyricLines[i].time) idx = i;
+      else break;
+    }
+    if (idx === activeLyricIdx) return;
+    activeLyricIdx = idx;
+    const rows = document.querySelectorAll('#lyricsBody .lyric-line');
+    rows.forEach((el, i) => {
+      el.classList.toggle('active', i === idx);
+      el.classList.toggle('past', idx >= 0 && i < idx);
+    });
+    if (idx >= 0 && rows[idx]) {
+      rows[idx].scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }
+
+  async function loadLyricsForTrack(track, force = false) {
+    const body = $('lyricsBody');
+    const sub = $('lyricsTrackSub');
+    if (!body || !track) return;
+    const tk = trackKey(track);
+    if (!force && tk === lastLoadedLyricsKey && parsedLyricLines.length) return;
+    lastLoadedLyricsKey = tk;
+    parsedLyricLines = [];
+    activeLyricIdx = -1;
+    if (sub) sub.textContent = `${track.title} — ${track.artist || 'SoundCloud'}`;
+    body.innerHTML = '<div class="empty-state">Ищу синхронизированный текст (LRCLIB)...</div>';
+
+    try {
+      const dur = Math.round((track.durationMs || 0) / 1000);
+      const url = `/api/lyrics?title=${encodeURIComponent(track.title || '')}&artist=${encodeURIComponent(track.artist || '')}&duration=${dur}`;
+      const res = await fetch(url);
+      const data = await res.json();
+      if (!data.found) {
+        body.innerHTML = '<div class="empty-state">Текст для этого трека не найден в открытой базе LRCLIB.<br/><span style="font-size:11.5px;opacity:0.7;">(Для редких ремиксов и андеграунда на SoundCloud текстов часто нет.)</span></div>';
+        return;
+      }
+      if (data.syncedLyrics) {
+        parsedLyricLines = parseLrcText(data.syncedLyrics);
+        if (parsedLyricLines.length) {
+          body.innerHTML = `<div class="lyrics-lines">${parsedLyricLines.map((l, i) =>
+            `<div class="lyric-line" data-lyric-time="${l.time}" data-lyric-idx="${i}">${escHtml(l.text)}</div>`
+          ).join('')}</div>`;
+          syncActiveLyricLine(audioEl.currentTime || 0);
+          return;
+        }
+      }
+      if (data.plainLyrics) {
+        body.innerHTML = `<div class="lyrics-plain">${escHtml(data.plainLyrics)}</div>`;
+      } else {
+        body.innerHTML = '<div class="empty-state">Текст не найден.</div>';
+      }
+    } catch {
+      body.innerHTML = '<div class="empty-state">Не удалось загрузить текст (проверь интернет).</div>';
+    }
+  }
+
+  $('lyricsBody')?.addEventListener('click', (e) => {
+    const line = e.target.closest('.lyric-line[data-lyric-time]');
+    if (!line) return;
+    const t = Number(line.dataset.lyricTime);
+    if (Number.isFinite(t)) control('seek', { position: t });
+  });
+  $('lyricsReloadBtn')?.addEventListener('click', () => {
+    const cur = state?.currentIndex >= 0 ? state.queue[state.currentIndex] : null;
+    if (cur) loadLyricsForTrack(cur, true);
+  });
+
+  // ---------- Local Listening Stats (Mini-Wrapped) ----------
+  let statsTopTracksCache = [];
+
+  function fmtListenDuration(sec) {
+    const s = Math.max(0, Math.floor(sec || 0));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    if (h > 0) return `${h} ч ${m} мин`;
+    if (m > 0) return `${m} мин`;
+    return `${s} сек`;
+  }
+
+  async function loadListeningStats() {
+    const body = $('statsBody');
+    if (!body) return;
+    try {
+      const res = await fetch('/api/stats');
+      const d = await res.json();
+      statsTopTracksCache = (d.topTracks || []).map(x => x.track).filter(Boolean);
+      const maxArtist = Math.max(1, ...(d.topArtists || []).map(a => a.plays));
+
+      body.innerHTML = `
+        <div class="stats-kpi-grid">
+          <div class="stats-kpi">
+            <div class="stats-kpi-val">${escHtml(fmtListenDuration(d.totalSeconds))}</div>
+            <div class="stats-kpi-lbl">Время прослушивания</div>
+          </div>
+          <div class="stats-kpi">
+            <div class="stats-kpi-val">${d.totalPlays || 0}</div>
+            <div class="stats-kpi-lbl">Всего прослушиваний</div>
+          </div>
+          <div class="stats-kpi">
+            <div class="stats-kpi-val">${d.uniqueTracks || 0}</div>
+            <div class="stats-kpi-lbl">Уникальных треков</div>
+          </div>
+          <div class="stats-kpi">
+            <div class="stats-kpi-val">${d.uniqueArtists || 0}</div>
+            <div class="stats-kpi-lbl">Артистов</div>
+          </div>
+        </div>
+
+        <div class="stats-block">
+          <div class="stats-block-title">🎤 Топ артистов</div>
+          ${(d.topArtists || []).length ? d.topArtists.map(a => `
+            <div class="stats-bar-row">
+              <div class="stats-bar-head"><span>${escHtml(a.name)}</span><span style="color:var(--text-muted);">${a.plays}</span></div>
+              <div class="stats-bar-track"><div class="stats-bar-fill" style="width:${Math.round((a.plays / maxArtist) * 100)}%;"></div></div>
+            </div>
+          `).join('') : '<div style="font-size:12px;color:var(--text-muted);">Пока нет данных — послушай пару треков!</div>'}
+        </div>
+
+        <div class="stats-block">
+          <div class="stats-block-title">🔥 Топ треков</div>
+          ${(d.topTracks || []).length ? d.topTracks.map((entry, idx) => `
+            <div class="stats-track-row" data-stats-play="${idx}">
+              <span style="width:18px;font-size:11.5px;color:var(--text-dim);text-align:right;">${idx + 1}.</span>
+              <div class="stats-track-art">${entry.track?.artwork ? `<img src="${escHtml(thumbUrl(entry.track.artwork))}" loading="lazy" />` : '🎵'}</div>
+              <div style="min-width:0;flex:1;">
+                <div style="font-size:12.5px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escHtml(entry.track?.title || '')}</div>
+                <div style="font-size:11px;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escHtml(entry.track?.artist || '')} · ${entry.plays} раз</div>
+              </div>
+            </div>
+          `).join('') : '<div style="font-size:12px;color:var(--text-muted);">Пока пусто</div>'}
+        </div>
+
+        ${(d.topGenres || []).length ? `
+          <div class="stats-block">
+            <div class="stats-block-title">🏷 Любимые жанры</div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px;">
+              ${d.topGenres.map(g => `<span class="pm-badge" style="padding:4px 9px;font-size:11.5px;">${escHtml(g.name)} · ${g.plays}</span>`).join('')}
+            </div>
+          </div>
+        ` : ''}
+
+        <div style="font-size:11px;color:var(--text-dim);text-align:center;">
+          100% локально на твоём ПК — без телеметрии и отправки в облако.
+        </div>
+      `;
+    } catch {
+      body.innerHTML = '<div class="empty-state">Не удалось загрузить статистику.</div>';
+    }
+  }
+
+  $('statsBody')?.addEventListener('click', async (e) => {
+    const row = e.target.closest('[data-stats-play]');
+    if (!row || !statsTopTracksCache.length) return;
+    const idx = Number(row.dataset.statsPlay);
+    await fetch('/api/shuffle/play-collection', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tracks: statsTopTracksCache, startIndex: idx, title: 'Топ треков (Wrapped)', smartShuffle: false }),
+    });
+  });
+
+  $('statsResetBtn')?.addEventListener('click', async () => {
+    if (!confirm('Сбросить всю локальную статистику прослушиваний?')) return;
+    await fetch('/api/stats/reset', { method: 'POST' });
+    toast('Статистика сброшена', 'ok');
+    loadListeningStats();
+  });
+
+  // ---------- Track Export (Original OR Rendered with Active FX/EQ -> WAV) ----------
+  function encodeWav16(audioBuffer) {
+    const numCh = Math.min(2, audioBuffer.numberOfChannels);
+    const rate = audioBuffer.sampleRate;
+    const len = audioBuffer.length;
+    const dataBytes = len * numCh * 2;
+    const buf = new ArrayBuffer(44 + dataBytes);
+    const view = new DataView(buf);
+    const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+    writeStr(0, 'RIFF');
+    view.setUint32(4, 36 + dataBytes, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, numCh, true);
+    view.setUint32(24, rate, true);
+    view.setUint32(28, rate * numCh * 2, true);
+    view.setUint16(32, numCh * 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, 'data');
+    view.setUint32(40, dataBytes, true);
+    const chans = [];
+    for (let c = 0; c < numCh; c++) chans.push(audioBuffer.getChannelData(c));
+    let off = 44;
+    for (let i = 0; i < len; i++) {
+      for (let c = 0; c < numCh; c++) {
+        const s = Math.max(-1, Math.min(1, chans[c][i]));
+        view.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+        off += 2;
+      }
+    }
+    return new Uint8Array(buf);
+  }
+
+  async function exportTrackWithFx(track) {
+    if (!track) return;
+    try {
+      let audioUrl = '';
+      let origExt = 'mp3';
+      if (track.source === 'local' && track.filename) {
+        audioUrl = `/uploads/${encodeURIComponent(track.filename)}`;
+        origExt = (track.filename.split('.').pop() || 'mp3').toLowerCase();
+      } else if (track.scId) {
+        const sid = String(track.scId);
+        if (!offlineIds.has(sid)) {
+          toast(`⬇ Сначала кэширую «${track.title}» для экспорта...`);
+          const dlRes = await fetch('/api/offline/download', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ track }),
+          });
+          const dlData = await dlRes.json().catch(() => ({}));
+          if (!dlRes.ok || !dlData.ok) throw new Error(dlData.error || 'Не удалось скачать трек для экспорта');
+          offlineIds.add(sid);
+          syncOfflineButtonsInDom();
+        }
+        audioUrl = `/api/offline/audio/${encodeURIComponent(sid)}`;
+        origExt = 'm4a';
+      } else {
+        throw new Error('Этот трек нельзя экспортировать');
+      }
+
+      const rawResp = await fetch(audioUrl);
+      if (!rawResp.ok) throw new Error('Не удалось прочитать аудиофайл');
+      const rawBuf = await rawResp.arrayBuffer();
+      const ct = (rawResp.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('mpeg')) origExt = 'mp3';
+      else if (ct.includes('wav')) origExt = 'wav';
+      else if (ct.includes('flac')) origExt = 'flac';
+
+      const useFxRender = hasActiveAudioFx() || eqState.enabled;
+      let outBytes;
+      let outExt = origExt;
+      let outName = `${track.artist || 'SoundBridge'} - ${track.title || 'Track'}`;
+
+      if (useFxRender) {
+        toast('🎛 Рендерю трек с текущими эффектами / EQ (WAV)...');
+        ensureAudioGraph();
+        const decoded = await audioCtx.decodeAudioData(rawBuf.slice(0));
+        const speed = Math.max(0.5, Math.min(2.0, Number(fxState.speed) || 1.0));
+        const outLen = Math.ceil(decoded.length / speed) + Math.floor(decoded.sampleRate * (fxState.reverb > 0 ? 1.8 : 0.1));
+        const oac = new OfflineAudioContext(Math.min(2, decoded.numberOfChannels), outLen, decoded.sampleRate);
+
+        const src = oac.createBufferSource();
+        src.buffer = decoded;
+        src.playbackRate.value = speed;
+
+        let n = src;
+        if (eqState.enabled) {
+          EQ_FREQS.forEach((freq, idx) => {
+            const f = oac.createBiquadFilter();
+            f.type = idx === 0 ? 'lowshelf' : idx === EQ_FREQS.length - 1 ? 'highshelf' : 'peaking';
+            f.frequency.value = freq;
+            f.Q.value = 1.35;
+            f.gain.value = eqState.bands[idx] || 0;
+            n.connect(f);
+            n = f;
+          });
+        }
+
+        const flt = oac.createBiquadFilter();
+        if (fxState.preset === 'underwater') { flt.type = 'lowpass'; flt.frequency.value = 480; flt.Q.value = 2.4; }
+        else if (fxState.preset === 'radio') { flt.type = 'bandpass'; flt.frequency.value = 1350; flt.Q.value = 1.2; }
+        else { flt.type = 'allpass'; flt.frequency.value = 20000; }
+        n.connect(flt);
+
+        const comp = oac.createDynamicsCompressor();
+        comp.threshold.value = -4; comp.knee.value = 18; comp.ratio.value = 4;
+
+        const wet = Math.max(0, Math.min(1, (Number(fxState.reverb) || 0) / 100));
+        const dryG = oac.createGain();
+        dryG.gain.value = 1.0 - wet * 0.35;
+        flt.connect(dryG);
+        dryG.connect(comp);
+
+        if (wet > 0.01) {
+          const conv = oac.createConvolver();
+          conv.buffer = createReverbImpulse(oac, 2.7, 2.6);
+          const wetG = oac.createGain();
+          wetG.gain.value = wet * 0.85;
+          flt.connect(conv);
+          conv.connect(wetG);
+          wetG.connect(comp);
+        }
+
+        comp.connect(oac.destination);
+        src.start(0);
+        const rendered = await oac.startRendering();
+        outBytes = encodeWav16(rendered);
+        outExt = 'wav';
+        outName += fxState.preset !== 'none' ? ` (${fxState.preset})` : ' (FX)';
+      } else {
+        outBytes = new Uint8Array(rawBuf);
+      }
+
+      const saveRes = await fetch(`/api/export-track?name=${encodeURIComponent(outName)}&ext=${encodeURIComponent(outExt)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: outBytes,
+      });
+      const saveData = await saveRes.json().catch(() => ({}));
+      if (saveData.cancelled) return;
+      if (!saveRes.ok || !saveData.ok) throw new Error(saveData.error || 'Не удалось сохранить файл');
+      toast(`💾 Экспортировано: ${saveData.path}`, 'ok');
+    } catch (err) {
+      toast(err.message || 'Ошибка экспорта', 'err');
+    }
+  }
 
   // ---------- Rare GitHub Star Rating Prompt ----------
   const GH_STAR_KEY = 'sb_gh_star_prompt_v1';
@@ -2462,7 +3161,7 @@
   }
   $('ghStarGoBtn')?.addEventListener('click', () => {
     markStarPromptRated();
-    openExternalSafe('https://github.com/kirillagut666/soundbridge-sc');
+    openExternalSafe('https://github.com/Sponak/soundbridge-sc');
     toast('Спасибо за ⭐ на GitHub! Это помогает развивать SoundBridge ♥', 'ok');
   });
   $('ghStarLaterBtn')?.addEventListener('click', () => snoozeStarPrompt(false));

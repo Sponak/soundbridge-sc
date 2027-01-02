@@ -1,11 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bluetooth;
+mod discord;
+mod lastfm;
 mod models;
 mod offline;
 mod server;
 mod shuffle;
 mod soundcloud;
+mod stats;
 
 use serde_json::json;
 use server::{build_router, AppContext, TauriAction, PORT};
@@ -59,6 +62,33 @@ fn assert_window_topmost(win: &tauri::WebviewWindow) {
 
 #[cfg(not(windows))]
 fn assert_window_topmost(_win: &tauri::WebviewWindow) {}
+
+#[cfg(windows)]
+fn apply_window_glass(win: &tauri::WebviewWindow, enable: bool) {
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    if let Ok(hwnd) = win.hwnd() {
+        unsafe {
+            let dark: i32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd.0 as _,
+                20, // DWMWA_USE_IMMERSIVE_DARK_MODE
+                &dark as *const i32 as *const core::ffi::c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+            // DWMWA_SYSTEMBACKDROP_TYPE = 38: 2 = DWMSBT_MAINWINDOW (Mica), 1 = DWMSBT_NONE
+            let backdrop: i32 = if enable { 2 } else { 1 };
+            let _ = DwmSetWindowAttribute(
+                hwnd.0 as _,
+                38,
+                &backdrop as *const i32 as *const core::ffi::c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_window_glass(_win: &tauri::WebviewWindow, _enable: bool) {}
 
 fn resolve_paths(app: &AppHandle) -> (PathBuf, PathBuf, PathBuf) {
     // When running inside the local dev repository folder (data/ exists near exe or parent), keep using it!
@@ -517,6 +547,7 @@ fn main() {
                         let c = ctx_tray.clone();
                         let ah = app.clone();
                         tauri::async_runtime::spawn(async move {
+                            c.discord.clear();
                             c.bt.shutdown().await;
                             ah.exit(0);
                         });
@@ -569,6 +600,13 @@ fn main() {
                     })
                     .build(),
             );
+
+            // Apply Windows 11 Mica glass effect if enabled in saved settings
+            if ctx.get_initial_win_glass() {
+                if let Some(mw) = handle.get_webview_window("main") {
+                    apply_window_glass(&mw, true);
+                }
+            }
 
             // Auto-open floating widget if enabled in saved settings
             if ctx.get_initial_widget_enabled() {
@@ -627,6 +665,14 @@ fn main() {
                                 }
                             });
                         }
+                        TauriAction::UpdateWindowGlass(en) => {
+                            let ah = app_actions.clone();
+                            let _ = app_actions.run_on_main_thread(move || {
+                                if let Some(w) = ah.get_webview_window("main") {
+                                    apply_window_glass(&w, en);
+                                }
+                            });
+                        }
                         TauriAction::DragWidget => {
                             if let Some(w) = app_actions.get_webview_window("widget") {
                                 let _ = w.start_dragging();
@@ -649,6 +695,7 @@ fn main() {
                                                 IS_QUITTING.store(true, Ordering::SeqCst);
                                                 ALLOW_WIDGET_CLOSE.store(true, Ordering::SeqCst);
                                                 let _ = std::process::Command::new(&tmp_setup).spawn();
+                                                c.discord.clear();
                                                 c.bt.shutdown().await;
                                                 ah.exit(0);
                                                 return;
@@ -657,7 +704,7 @@ fn main() {
                                     }
                                 }
                                 // Fallback: open release page in browser if download failed
-                                let _ = open::that("https://github.com/kirillagut666/soundbridge-sc/releases/tag/windows-latest");
+                                let _ = open::that("https://github.com/Sponak/soundbridge-sc/releases/tag/windows-latest");
                             });
                         }
                         TauriAction::RestartApp => {

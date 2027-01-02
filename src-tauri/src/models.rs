@@ -157,6 +157,14 @@ pub struct SavedSettings {
     #[serde(default = "default_accent_color")]
     pub accent_color: String,
     #[serde(default)]
+    pub adaptive_theme: bool,
+    #[serde(default)]
+    pub discord_rpc: bool,
+    #[serde(default)]
+    pub discord_client_id: String,
+    #[serde(default)]
+    pub win_glass: bool,
+    #[serde(default)]
     pub auto_start: bool,
     #[serde(default)]
     pub start_minimized: bool,
@@ -220,6 +228,10 @@ impl Default for SavedSettings {
             auth_profile_gen: 0,
             last_release_tag_ts: String::new(),
             accent_color: default_accent_color(),
+            adaptive_theme: false,
+            discord_rpc: false,
+            discord_client_id: String::new(),
+            win_glass: false,
             auto_start: false,
             start_minimized: false,
             close_to_tray: true,
@@ -306,6 +318,10 @@ pub struct PlayerState {
     pub widget_opacity: u8,
     pub widget_always_on_top: bool,
     pub accent_color: String,
+    pub adaptive_theme: bool,
+    pub discord_rpc: bool,
+    pub discord_client_id: String,
+    pub win_glass: bool,
     pub auto_start: bool,
     pub start_minimized: bool,
     pub close_to_tray: bool,

@@ -4,14 +4,14 @@
   "description": "SoundBridge — Lightweight Rust + Tauri v2 SoundCloud Desktop Mod by Krigan (Zero Electron / Zero Bundled Chromium)",
   "license": "MIT",
   "author": {
-    "name": "Krigan (kirillagut666)",
+    "name": "Krigan (Sponak)",
     "email": "kirillagutin1@gmail.com",
-    "url": "https://github.com/kirillagut666"
+    "url": "https://github.com/Sponak"
   },
-  "homepage": "https://github.com/kirillagut666/soundbridge-sc",
+  "homepage": "https://github.com/Sponak/soundbridge-sc",
   "repository": {
     "type": "git",
-    "url": "https://github.com/kirillagut666/soundbridge-sc.git"
+    "url": "https://github.com/Sponak/soundbridge-sc.git"
   },
   "scripts": {
     "tauri": "tauri",

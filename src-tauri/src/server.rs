@@ -1,8 +1,11 @@
 use crate::bluetooth::BluetoothManager;
+use crate::discord::DiscordRpcManager;
+use crate::lastfm::LastFmManager;
 use crate::models::{AudioVibeProfile, CustomEqPreset, EqState, LastSession, PlayerState, SavedSettings, Track, UpdateInfo, WidgetPos};
 use crate::offline::OfflineManager;
 use crate::shuffle::{SmartShuffleManager, MAX_RECENT_HISTORY};
 use crate::soundcloud::{SoundCloudClient, UA};
+use crate::stats::StatsManager;
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
@@ -47,6 +50,7 @@ pub enum TauriAction {
     Logout,
     ToggleWidget(bool),
     UpdateWidgetTopmost(bool),
+    UpdateWindowGlass(bool),
     DragWidget,
     OpenExternal(String),
     ApplyUpdate { download_url: String, release_ts: String },
@@ -64,11 +68,17 @@ pub struct AppContext {
     pub shuffle: Arc<SmartShuffleManager>,
     pub offline: Arc<OfflineManager>,
     pub bt: Arc<BluetoothManager>,
+    pub discord: Arc<DiscordRpcManager>,
+    pub lastfm: Arc<LastFmManager>,
+    pub stats: Arc<StatsManager>,
     pub state: Mutex<PlayerState>,
     pub saved_settings: Mutex<SavedSettings>,
     pub original_queue_order: Mutex<Vec<Track>>,
     pub session_played: Mutex<HashSet<String>>,
     pub marked_current_played: Mutex<bool>,
+    pub scrobbled_current: Mutex<bool>,
+    pub last_progress_sec: Mutex<f64>,
+    pub lyrics_cache: Mutex<HashMap<String, Value>>,
     pub ws_tx: broadcast::Sender<String>,
     pub clients: Mutex<HashMap<u64, String>>, // client_id -> role
     pub client_seq: AtomicU64,
@@ -145,6 +155,9 @@ impl AppContext {
         };
         let offline = Arc::new(OfflineManager::new_with_dir(resolved_offline_dir.clone()));
         let bt = Arc::new(BluetoothManager::new(bt_script));
+        let discord = Arc::new(DiscordRpcManager::new());
+        let lastfm = Arc::new(LastFmManager::new(&data_dir));
+        let stats = Arc::new(StatsManager::new(&data_dir));
 
         let (init_q, init_ctx_title, init_idx, init_pos, init_dur) = if let Some(s) = restored {
             (s.queue, s.queue_context_title, s.current_index, s.position, s.duration)
@@ -174,6 +187,10 @@ impl AppContext {
             widget_opacity: saved.widget_opacity.clamp(40, 100),
             widget_always_on_top: saved.widget_always_on_top,
             accent_color: sanitize_hex_color(&saved.accent_color),
+            adaptive_theme: saved.adaptive_theme,
+            discord_rpc: saved.discord_rpc,
+            discord_client_id: saved.discord_client_id.clone(),
+            win_glass: saved.win_glass,
             auto_start: saved.auto_start,
             start_minimized: saved.start_minimized,
             close_to_tray: saved.close_to_tray,
@@ -217,11 +234,17 @@ impl AppContext {
             shuffle,
             offline,
             bt,
+            discord,
+            lastfm,
+            stats,
             state: Mutex::new(initial_state),
             saved_settings: Mutex::new(saved),
             original_queue_order: Mutex::new(Vec::new()),
             session_played: Mutex::new(HashSet::new()),
             marked_current_played: Mutex::new(false),
+            scrobbled_current: Mutex::new(false),
+            last_progress_sec: Mutex::new(0.0),
+            lyrics_cache: Mutex::new(HashMap::new()),
             ws_tx,
             clients: Mutex::new(HashMap::new()),
             client_seq: AtomicU64::new(1),
@@ -246,6 +269,10 @@ impl AppContext {
         sv.widget_opacity = st.widget_opacity.clamp(40, 100);
         sv.widget_always_on_top = st.widget_always_on_top;
         sv.accent_color = st.accent_color.clone();
+        sv.adaptive_theme = st.adaptive_theme;
+        sv.discord_rpc = st.discord_rpc;
+        sv.discord_client_id = st.discord_client_id.clone();
+        sv.win_glass = st.win_glass;
         sv.auto_start = st.auto_start;
         sv.start_minimized = st.start_minimized;
         sv.close_to_tray = st.close_to_tray;
@@ -386,6 +413,51 @@ impl AppContext {
             }
         }
         self.broadcast_json(&msg);
+    }
+
+    pub fn get_initial_win_glass(&self) -> bool {
+        self.state.lock().unwrap().win_glass
+    }
+
+    pub fn sync_integrations(&self, track_started: bool) {
+        let (rpc_on, rpc_cid, cur_track, is_playing, pos, dur) = {
+            let st = self.state.lock().unwrap();
+            let cur = if st.current_index >= 0 {
+                st.queue.get(st.current_index as usize).cloned()
+            } else {
+                None
+            };
+            (
+                st.discord_rpc,
+                st.discord_client_id.clone(),
+                cur,
+                st.is_playing,
+                st.position,
+                st.duration,
+            )
+        };
+
+        if track_started {
+            *self.scrobbled_current.lock().unwrap() = false;
+            *self.last_progress_sec.lock().unwrap() = 0.0;
+            if let Some(ref t) = cur_track {
+                self.stats.record_play(t);
+                let lfm = self.lastfm.clone();
+                let artist = t.artist.clone();
+                let title = t.title.clone();
+                let d_sec = (t.duration_ms / 1000).max(dur as u64);
+                tauri::async_runtime::spawn(async move {
+                    lfm.update_now_playing(&artist, &title, d_sec).await;
+                });
+            }
+        }
+
+        if rpc_on {
+            let d = self.discord.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                d.update_activity(true, &rpc_cid, cur_track.as_ref(), is_playing, pos, dur);
+            });
+        }
     }
 
     fn record_current_to_recent(&self) {
@@ -628,6 +700,7 @@ impl AppContext {
             st.play_nonce += 1;
         }
         self.record_current_to_recent();
+        self.sync_integrations(true);
         self.persist_settings();
         self.persist_last_session();
         self.broadcast_state(None);
@@ -658,6 +731,7 @@ impl AppContext {
         self.persist_last_session();
         if should_load {
             self.record_current_to_recent();
+            self.sync_integrations(true);
         }
         self.broadcast_state(None);
         if should_load {
@@ -784,6 +858,7 @@ impl AppContext {
                     st.is_playing = true;
                 }
                 self.broadcast_state(None);
+                self.sync_integrations(need_load);
                 if need_load {
                     self.broadcast_command("load_current", json!({ "autoplay": true }));
                 } else {
@@ -793,6 +868,7 @@ impl AppContext {
             "pause" => {
                 self.state.lock().unwrap().is_playing = false;
                 self.broadcast_state(None);
+                self.sync_integrations(false);
                 self.broadcast_command("pause", json!({}));
             }
             "toggle" => {
@@ -880,6 +956,9 @@ impl AppContext {
                 }
                 if !stopped {
                     self.record_current_to_recent();
+                    self.sync_integrations(true);
+                } else {
+                    self.sync_integrations(false);
                 }
                 self.broadcast_state(if cycle_done {
                     Some(json!({ "kind": "queue_cycle_complete" }))
@@ -924,6 +1003,7 @@ impl AppContext {
                     self.broadcast_command("seek", json!({ "position": 0.0 }));
                 } else {
                     self.record_current_to_recent();
+                    self.sync_integrations(true);
                     self.persist_last_session();
                     self.broadcast_state(None);
                     self.broadcast_command("load_current", json!({ "autoplay": true }));
@@ -933,7 +1013,9 @@ impl AppContext {
                 if let Some(pos) = msg.get("position").and_then(|v| v.as_f64()) {
                     let safe = pos.max(0.0);
                     self.state.lock().unwrap().position = safe;
+                    *self.last_progress_sec.lock().unwrap() = safe;
                     self.broadcast_command("seek", json!({ "position": safe }));
+                    self.sync_integrations(false);
                 }
             }
             "volume" => {
@@ -1094,6 +1176,7 @@ impl AppContext {
                     };
                     if valid {
                         self.record_current_to_recent();
+                        self.sync_integrations(true);
                         self.persist_last_session();
                         self.broadcast_state(None);
                         self.broadcast_command("load_current", json!({ "autoplay": true }));
@@ -1465,19 +1548,59 @@ async fn handle_ws_socket(socket: WebSocket, ctx: Arc<AppContext>) {
                 let pos = val.get("position").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let dur = val.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let mut marked_key: Option<String> = None;
-                let is_playing = {
+                let mut scrobble_target: Option<(String, String, u64)> = None;
+                let (is_playing, cur_for_stats) = {
                     let mut st = ctx.state.lock().unwrap();
                     st.position = pos;
                     st.duration = dur;
+                    let cur_opt = if st.current_index >= 0 {
+                        st.queue.get(st.current_index as usize).cloned()
+                    } else {
+                        None
+                    };
                     let mut mcp = ctx.marked_current_played.lock().unwrap();
-                    if !*mcp && pos >= 12.0 && st.current_index >= 0 {
-                        if let Some(cur) = st.queue.get(st.current_index as usize) {
+                    if !*mcp && pos >= 12.0 {
+                        if let Some(ref cur) = cur_opt {
                             *mcp = true;
                             marked_key = ctx.shuffle.mark_played(cur);
                         }
                     }
-                    st.is_playing
+                    let mut scrob = ctx.scrobbled_current.lock().unwrap();
+                    let scrobble_threshold = if dur > 20.0 {
+                        (dur * 0.5).min(240.0).max(25.0)
+                    } else {
+                        30.0
+                    };
+                    if !*scrob && pos >= scrobble_threshold {
+                        if let Some(ref cur) = cur_opt {
+                            *scrob = true;
+                            let d_sec = (cur.duration_ms / 1000).max(dur as u64);
+                            scrobble_target = Some((cur.artist.clone(), cur.title.clone(), d_sec));
+                        }
+                    }
+                    (st.is_playing, cur_opt)
                 };
+                if is_playing {
+                    let delta = {
+                        let mut prev = ctx.last_progress_sec.lock().unwrap();
+                        let d = pos - *prev;
+                        *prev = pos;
+                        if d >= 0.8 && d <= 6.0 {
+                            d.round() as u64
+                        } else {
+                            0
+                        }
+                    };
+                    if delta > 0 {
+                        ctx.stats.add_listen_seconds(delta, cur_for_stats.as_ref());
+                    }
+                }
+                if let Some((art, tit, d_sec)) = scrobble_target {
+                    let lfm = ctx.lastfm.clone();
+                    tauri::async_runtime::spawn(async move {
+                        lfm.scrobble(&art, &tit, d_sec).await;
+                    });
+                }
                 ctx.maybe_persist_session_throttled();
                 ctx.broadcast_json(&json!({
                     "type": "progress",
@@ -2347,7 +2470,9 @@ async fn api_settings_preferences(
 ) -> Response {
     let mut autostart_changed = false;
     let mut topmost_changed: Option<bool> = None;
-    let (auto_start_val, start_min_val, should_resort_vibe) = {
+    let mut glass_changed: Option<bool> = None;
+    let mut discord_changed = false;
+    let (auto_start_val, start_min_val, should_resort_vibe, discord_now_on) = {
         let mut st = ctx.state.lock().unwrap();
         if let Some(v) = body.get("autoStart").and_then(|x| x.as_bool()) {
             st.auto_start = v;
@@ -2366,6 +2491,21 @@ async fn api_settings_preferences(
         if let Some(v) = body.get("widgetAlwaysOnTop").and_then(|x| x.as_bool()) {
             st.widget_always_on_top = v;
             topmost_changed = Some(v);
+        }
+        if let Some(v) = body.get("adaptiveTheme").and_then(|x| x.as_bool()) {
+            st.adaptive_theme = v;
+        }
+        if let Some(v) = body.get("winGlass").and_then(|x| x.as_bool()) {
+            st.win_glass = v;
+            glass_changed = Some(v);
+        }
+        if let Some(v) = body.get("discordRpc").and_then(|x| x.as_bool()) {
+            st.discord_rpc = v;
+            discord_changed = true;
+        }
+        if let Some(v) = body.get("discordClientId").and_then(|x| x.as_str()) {
+            st.discord_client_id = v.trim().chars().filter(|c| c.is_ascii_digit()).take(24).collect();
+            discord_changed = true;
         }
         if let Some(v) = body.get("crossfadeSec").and_then(|x| x.as_u64()) {
             st.crossfade_sec = (v as u8).min(6);
@@ -2390,7 +2530,7 @@ async fn api_settings_preferences(
                 st.wave_mood = v.to_string();
             }
         }
-        (st.auto_start, st.start_minimized, vibe_toggled_on && st.shuffle)
+        (st.auto_start, st.start_minimized, vibe_toggled_on && st.shuffle, st.discord_rpc)
     };
 
     if autostart_changed {
@@ -2400,6 +2540,16 @@ async fn api_settings_preferences(
     }
     if let Some(tm) = topmost_changed {
         let _ = ctx.tauri_tx.send(TauriAction::UpdateWidgetTopmost(tm));
+    }
+    if let Some(gl) = glass_changed {
+        let _ = ctx.tauri_tx.send(TauriAction::UpdateWindowGlass(gl));
+    }
+    if discord_changed {
+        if discord_now_on {
+            ctx.sync_integrations(false);
+        } else {
+            ctx.discord.clear();
+        }
     }
     if should_resort_vibe {
         ctx.apply_shuffle_to_current_queue(true);
@@ -2784,7 +2934,7 @@ async fn api_bug_report(State(ctx): State<Arc<AppContext>>, mut mp: Multipart) -
     let short_title: String = trimmed.chars().take(60).collect();
     let title = format!("[Bug] {}", short_title.replace('\n', " "));
     let github_issue_url = format!(
-        "https://github.com/kirillagut666/soundbridge-sc/issues/new?title={}&body={}",
+        "https://github.com/Sponak/soundbridge-sc/issues/new?title={}&body={}",
         urlencoding::encode(&title),
         urlencoding::encode(&body_md)
     );
@@ -2849,7 +2999,7 @@ async fn check_github_update_now(ctx: &Arc<AppContext>, notify_ws: bool) -> Resu
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    let api_url = "https://api.github.com/repos/kirillagut666/soundbridge-sc/releases/tags/windows-latest";
+    let api_url = "https://api.github.com/repos/Sponak/soundbridge-sc/releases/tags/windows-latest";
     let resp = ctx
         .sc
         .http()
@@ -3179,6 +3329,327 @@ async fn static_js(body: &'static str) -> Response {
     ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], body).into_response()
 }
 
+#[derive(Deserialize)]
+struct LyricsQuery {
+    title: Option<String>,
+    artist: Option<String>,
+    duration: Option<f64>,
+}
+
+fn clean_lyrics_text(raw: &str) -> String {
+    let mut s = raw.to_string();
+    if let Ok(re) = regex::Regex::new(r"(?i)[\(\[](official|video|audio|lyrics|slowed|reverb|sped\s*up|nightcore|prod\.?|bass\s*boost|edit|remix|hq|hd|explicit|clean)[^\)\]]*[\)\]]") {
+        s = re.replace_all(&s, " ").to_string();
+    }
+    if let Ok(re) = regex::Regex::new(r"(?i)\b(prod\.?\s*by|feat\.?|ft\.?)\b.*$") {
+        s = re.replace_all(&s, " ").to_string();
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+async fn api_lyrics(
+    State(ctx): State<Arc<AppContext>>,
+    Query(q): Query<LyricsQuery>,
+) -> Json<Value> {
+    let raw_title = q.title.unwrap_or_default();
+    let raw_artist = q.artist.unwrap_or_default();
+    if raw_title.trim().is_empty() {
+        return Json(json!({ "ok": false, "found": false, "error": "Нет названия трека" }));
+    }
+
+    // If SoundCloud title has "Artist - Song", split cleanly!
+    let (mut artist, mut title) = (clean_lyrics_text(&raw_artist), clean_lyrics_text(&raw_title));
+    if let Some((left, right)) = title.split_once(" - ") {
+        if !left.trim().is_empty() && !right.trim().is_empty() {
+            artist = left.trim().to_string();
+            title = right.trim().to_string();
+        }
+    }
+
+    let cache_key = format!("{}|{}", artist.to_lowercase(), title.to_lowercase());
+    if let Some(cached) = ctx.lyrics_cache.lock().unwrap().get(&cache_key).cloned() {
+        return Json(cached);
+    }
+
+    let dur_i = q.duration.unwrap_or(0.0).round() as i64;
+    let mut best: Option<Value> = None;
+
+    // 1. Exact LRCLIB lookup
+    let mut get_url = format!(
+        "https://lrclib.net/api/get?track_name={}&artist_name={}",
+        urlencoding::encode(&title),
+        urlencoding::encode(&artist)
+    );
+    if dur_i > 10 {
+        get_url.push_str(&format!("&duration={}", dur_i));
+    }
+    if let Ok(resp) = ctx
+        .sc
+        .http()
+        .get(&get_url)
+        .header(header::USER_AGENT, "SoundBridge/2.0 (https://github.com/Sponak/soundbridge-sc)")
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(val) = resp.json::<Value>().await {
+                let has_sync = val.get("syncedLyrics").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false);
+                let has_plain = val.get("plainLyrics").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false);
+                if has_sync || has_plain {
+                    best = Some(val);
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: LRCLIB search
+    if best.is_none() {
+        let search_q = if artist.is_empty() {
+            title.clone()
+        } else {
+            format!("{} {}", artist, title)
+        };
+        let search_url = format!(
+            "https://lrclib.net/api/search?q={}",
+            urlencoding::encode(&search_q)
+        );
+        if let Ok(resp) = ctx
+            .sc
+            .http()
+            .get(&search_url)
+            .header(header::USER_AGENT, "SoundBridge/2.0 (https://github.com/Sponak/soundbridge-sc)")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(arr) = resp.json::<Vec<Value>>().await {
+                    best = arr
+                        .iter()
+                        .find(|v| v.get("syncedLyrics").and_then(|s| s.as_str()).map(|x| !x.trim().is_empty()).unwrap_or(false))
+                        .or_else(|| {
+                            arr.iter().find(|v| {
+                                v.get("plainLyrics").and_then(|s| s.as_str()).map(|x| !x.trim().is_empty()).unwrap_or(false)
+                            })
+                        })
+                        .cloned();
+                }
+            }
+        }
+    }
+
+    let result = if let Some(v) = best {
+        json!({
+            "ok": true,
+            "found": true,
+            "trackName": v.get("trackName").and_then(|x| x.as_str()).unwrap_or(&title),
+            "artistName": v.get("artistName").and_then(|x| x.as_str()).unwrap_or(&artist),
+            "syncedLyrics": v.get("syncedLyrics").and_then(|x| x.as_str()).unwrap_or(""),
+            "plainLyrics": v.get("plainLyrics").and_then(|x| x.as_str()).unwrap_or(""),
+        })
+    } else {
+        json!({ "ok": true, "found": false })
+    };
+
+    {
+        let mut cache = ctx.lyrics_cache.lock().unwrap();
+        if cache.len() >= 30 {
+            cache.clear();
+        }
+        cache.insert(cache_key, result.clone());
+    }
+    Json(result)
+}
+
+#[derive(Deserialize)]
+struct ArtProxyQuery {
+    url: String,
+}
+
+async fn api_sc_artwork_proxy(
+    State(ctx): State<Arc<AppContext>>,
+    Query(q): Query<ArtProxyQuery>,
+) -> Response {
+    if !SoundCloudClient::is_allowed_proxy_url(&q.url) {
+        return (StatusCode::FORBIDDEN, "Blocked artwork host").into_response();
+    }
+    let Ok(resp) = ctx.sc.http().get(&q.url).header(header::USER_AGENT, UA).send().await else {
+        return (StatusCode::BAD_GATEWAY, "Artwork fetch failed").into_response();
+    };
+    if !resp.status().is_success() {
+        return (StatusCode::BAD_GATEWAY, "Artwork error").into_response();
+    }
+    let ct = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("image/jpeg")
+        .to_string();
+    let Ok(bytes) = resp.bytes().await else {
+        return (StatusCode::BAD_GATEWAY, "Read error").into_response();
+    };
+    if bytes.len() > 4 * 1024 * 1024 {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "Too large").into_response();
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, ct)
+        .header(header::CACHE_CONTROL, "public, max-age=3600")
+        .body(Body::from(bytes))
+        .unwrap()
+}
+
+async fn api_stats(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
+    Json(ctx.stats.get_summary())
+}
+
+async fn api_stats_reset(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
+    ctx.stats.reset();
+    Json(json!({ "ok": true }))
+}
+
+async fn api_discord_status(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
+    let (enabled, cid) = {
+        let st = ctx.state.lock().unwrap();
+        (st.discord_rpc, st.discord_client_id.clone())
+    };
+    Json(json!({
+        "ok": true,
+        "enabled": enabled,
+        "hasClientId": !cid.is_empty(),
+        "status": ctx.discord.get_status(),
+    }))
+}
+
+async fn api_lastfm_status(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
+    Json(ctx.lastfm.status())
+}
+
+async fn api_lastfm_config(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>) -> Json<Value> {
+    let k = body.get("apiKey").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let s = body.get("apiSecret").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    ctx.lastfm.save_config(k, s);
+    Json(json!({ "ok": true, "status": ctx.lastfm.status() }))
+}
+
+async fn api_lastfm_start(State(ctx): State<Arc<AppContext>>) -> Response {
+    match ctx.lastfm.start_auth().await {
+        Ok(auth_url) => {
+            let _ = ctx.tauri_tx.send(TauriAction::OpenExternal(auth_url.clone()));
+            Json(json!({ "ok": true, "authUrl": auth_url })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn api_lastfm_complete(State(ctx): State<Arc<AppContext>>) -> Response {
+    match ctx.lastfm.complete_auth().await {
+        Ok(username) => Json(json!({ "ok": true, "username": username })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn api_lastfm_disconnect(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
+    ctx.lastfm.disconnect();
+    Json(json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct ExportQuery {
+    name: Option<String>,
+    ext: Option<String>,
+}
+
+async fn api_export_track(
+    Query(q): Query<ExportQuery>,
+    body: Bytes,
+) -> Response {
+    if body.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "Пустые аудиоданные" }))).into_response();
+    }
+    let raw_name = q.name.unwrap_or_else(|| "SoundBridge-Track".to_string());
+    let clean_name: String = raw_name
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            _ => c,
+        })
+        .take(90)
+        .collect();
+    let ext = q
+        .ext
+        .unwrap_or_else(|| "wav".to_string())
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(6)
+        .collect::<String>()
+        .to_lowercase();
+    let ext = if ext.is_empty() { "wav".to_string() } else { ext };
+    let default_file = format!("{}.{}", clean_name.trim(), ext);
+
+    let chosen = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            let safe_ps_file = default_file.replace('\'', "''");
+            let safe_ps_ext = ext.replace('\'', "");
+            let ps = format!(
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+                 Add-Type -AssemblyName System.Windows.Forms; \
+                 $owner = New-Object System.Windows.Forms.Form; \
+                 $owner.TopMost = $true; $owner.StartPosition = 'CenterScreen'; \
+                 $owner.ShowInTaskbar = $false; $owner.Opacity = 0; $owner.Size = New-Object System.Drawing.Size(1,1); \
+                 $owner.Show(); $owner.Activate(); \
+                 $d = New-Object System.Windows.Forms.SaveFileDialog; \
+                 $d.Title = 'Сохранить трек из SoundBridge'; \
+                 $d.FileName = '{}'; \
+                 $d.Filter = 'Audio (*.{})|*.{}|All files (*.*)|*.*'; \
+                 $d.DefaultExt = '{}'; \
+                 $res = $d.ShowDialog($owner); \
+                 $owner.Close(); $owner.Dispose(); \
+                 if ($res -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.FileName }}",
+                safe_ps_file, safe_ps_ext, safe_ps_ext, safe_ps_ext
+            );
+            let out = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-STA", "-Command", &ps])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| e.to_string())?;
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if path.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(path))
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Err("Диалог сохранения поддерживается только на Windows".to_string())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string());
+
+    match chosen {
+        Ok(Ok(Some(path))) => {
+            if let Err(e) = fs::write(&path, &body) {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": format!("Не удалось записать файл: {}", e) })),
+                )
+                    .into_response();
+            }
+            Json(json!({ "ok": true, "path": path, "bytes": body.len() })).into_response()
+        }
+        Ok(Ok(None)) => Json(json!({ "ok": false, "cancelled": true })).into_response(),
+        Ok(Err(e)) | Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
 pub fn build_router(ctx: Arc<AppContext>) -> Router {
     Router::new()
         .route("/", get(|| static_html(ASSET_INDEX)))
@@ -3215,6 +3686,17 @@ pub fn build_router(ctx: Arc<AppContext>) -> Router {
         .route("/api/sc/resolve", post(api_sc_resolve))
         .route("/api/sc/stream/:id", get(api_sc_stream))
         .route("/api/sc/proxy", get(api_sc_proxy))
+        .route("/api/sc/artwork-proxy", get(api_sc_artwork_proxy))
+        .route("/api/lyrics", get(api_lyrics))
+        .route("/api/stats", get(api_stats))
+        .route("/api/stats/reset", post(api_stats_reset))
+        .route("/api/discord/status", get(api_discord_status))
+        .route("/api/lastfm/status", get(api_lastfm_status))
+        .route("/api/lastfm/config", post(api_lastfm_config))
+        .route("/api/lastfm/start", post(api_lastfm_start))
+        .route("/api/lastfm/complete", post(api_lastfm_complete))
+        .route("/api/lastfm/disconnect", post(api_lastfm_disconnect))
+        .route("/api/export-track", post(api_export_track).layer(DefaultBodyLimit::max(140 * 1024 * 1024)))
         .route("/api/shuffle/play-likes", post(api_shuffle_play_likes))
         .route("/api/shuffle/play-collection", post(api_shuffle_play_collection))
         .route("/api/shuffle/history", get(api_shuffle_history))
