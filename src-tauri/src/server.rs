@@ -3,7 +3,7 @@ use crate::discord::DiscordRpcManager;
 use crate::lastfm::LastFmManager;
 use crate::models::{AudioVibeProfile, CustomEqPreset, EqState, LastSession, PlayerState, SavedSettings, Track, UpdateInfo, WidgetHitRect, WidgetPos};
 use crate::offline::OfflineManager;
-use crate::shuffle::{SmartShuffleManager, MAX_RECENT_HISTORY};
+use crate::shuffle::{DjMoodTarget, SmartShuffleManager, MAX_RECENT_HISTORY};
 use crate::soundcloud::{SoundCloudClient, UA};
 use crate::stats::StatsManager;
 use axum::body::Body;
@@ -99,6 +99,7 @@ pub struct AppContext {
     pub client_seq: AtomicU64,
     pub wave_extending: AtomicBool,
     pub wave_seed_track: Mutex<Option<Track>>,
+    pub dj_profile: Mutex<DjMoodTarget>,
     pub sleep_timer_seq: AtomicU64,
     pub widget_hit_regions: Mutex<Vec<WidgetHitRect>>,
     pub tauri_tx: tokio::sync::mpsc::UnboundedSender<TauriAction>,
@@ -272,6 +273,7 @@ impl AppContext {
             client_seq: AtomicU64::new(1),
             wave_extending: AtomicBool::new(false),
             wave_seed_track: Mutex::new(None),
+            dj_profile: Mutex::new(DjMoodTarget::default()),
             sleep_timer_seq: AtomicU64::new(0),
             widget_hit_regions: Mutex::new(Vec::new()),
             tauri_tx,
@@ -765,7 +767,8 @@ impl AppContext {
     pub fn maybe_extend_my_wave(self: &Arc<Self>, resume_if_at_end: bool) {
         let (is_my_wave, is_track_wave, fallback_seed) = {
             let st = self.state.lock().unwrap();
-            let my_w = st.queue_context_title == "🌊 Моя волна";
+            let my_w = st.queue_context_title == "🌊 Моя волна"
+                || st.queue_context_title.starts_with("🎧 ИИ-Диджей");
             let tr_w = st.queue_context_title.starts_with("🌊 Волна: ");
             if (!my_w && !tr_w) || st.queue.is_empty() {
                 (false, false, None)
@@ -799,7 +802,11 @@ impl AppContext {
                     let st = ctx.state.lock().unwrap();
                     (st.wave_mode.clone(), st.wave_mood.clone())
                 };
-                ctx.sc.generate_my_wave(&w_mode, &w_mood).await.map(|(t, _)| t)
+                let dj = ctx.dj_profile.lock().unwrap().clone();
+                ctx.sc
+                    .generate_my_wave(&w_mode, &w_mood, Some(&dj), Some(&ctx.shuffle))
+                    .await
+                    .map(|(t, _)| t)
             } else {
                 let seed = fallback_seed
                     .or_else(|| ctx.wave_seed_track.lock().unwrap().clone());
@@ -1884,7 +1891,31 @@ async fn api_sc_my_wave(
         .map(|s| s.to_string())
         .unwrap_or(default_mood);
 
-    match ctx.sc.generate_my_wave(&w_mode, &w_mood).await {
+    let dj_profile = body_val
+        .as_ref()
+        .and_then(|v| v.get("djProfile"))
+        .and_then(|p| serde_json::from_value::<DjMoodTarget>(p.clone()).ok())
+        .unwrap_or_else(|| DjMoodTarget {
+            mood: w_mood.clone(),
+            ..Default::default()
+        });
+    let custom_title = body_val
+        .as_ref()
+        .and_then(|v| v.get("contextTitle"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "🌊 Моя волна".to_string());
+
+    if !local_only {
+        *ctx.dj_profile.lock().unwrap() = dj_profile.clone();
+    }
+
+    match ctx
+        .sc
+        .generate_my_wave(&w_mode, &w_mood, Some(&dj_profile), Some(&ctx.shuffle))
+        .await
+    {
         Ok((tracks, seed_artists)) => {
             let cnt = tracks.len();
             if !local_only {
@@ -1892,7 +1923,7 @@ async fn api_sc_my_wave(
                 ctx.replace_queue_and_play(
                     tracks.clone(),
                     0,
-                    "🌊 Моя волна".to_string(),
+                    custom_title,
                     Some(true),
                     "all_no_repeat",
                 );
@@ -1914,6 +1945,98 @@ async fn api_sc_my_wave(
             (code, Json(json!({ "ok": false, "error": e }))).into_response()
         }
     }
+}
+
+async fn api_sc_dj_tune(
+    State(ctx): State<Arc<AppContext>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let (new_profile, w_mode, w_mood) = {
+        let mut dj = ctx.dj_profile.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap();
+
+        if let Some(m) = body.get("waveMood").and_then(|v| v.as_str()) {
+            if ["all", "chill", "energy", "night", "rap", "rock"].contains(&m) {
+                st.wave_mood = m.to_string();
+                dj.mood = m.to_string();
+            }
+        }
+        if let Some(m) = body.get("waveMode").and_then(|v| v.as_str()) {
+            if m == "discovery" || m == "mix" {
+                st.wave_mode = m.to_string();
+            }
+        }
+        if let Some(de) = body.get("energyDelta").and_then(|v| v.as_f64()) {
+            let base = dj.resolved_energy().unwrap_or(0.55);
+            dj.target_energy = Some((base + de as f32).clamp(0.10, 0.95));
+        }
+        if let Some(dd) = body.get("darkDelta").and_then(|v| v.as_f64()) {
+            let base = dj.resolved_dark().unwrap_or(0.50);
+            dj.target_dark = Some((base + dd as f32).clamp(0.10, 0.95));
+        }
+        if let Some(ru) = body.get("preferRussian").and_then(|v| v.as_bool()) {
+            dj.prefer_russian = Some(ru);
+        }
+        if let Some(hard) = body.get("preferHard").and_then(|v| v.as_bool()) {
+            dj.prefer_hard = Some(hard);
+        }
+        (dj.clone(), st.wave_mode.clone(), st.wave_mood.clone())
+    };
+    ctx.persist_settings();
+
+    // Immediately re-rank upcoming tracks in queue by updated DJ mood
+    {
+        let mut st = ctx.state.lock().unwrap();
+        if st.current_index >= 0 {
+            let cur_i = st.current_index as usize;
+            if cur_i + 2 < st.queue.len() {
+                let upcoming = st.queue[(cur_i + 1)..].to_vec();
+                let reordered = ctx.shuffle.curate_dj_wave(upcoming, &new_profile, st.queue.len());
+                let mut new_q = st.queue[..=cur_i].to_vec();
+                new_q.extend(reordered);
+                st.queue = new_q;
+            }
+        }
+    }
+    ctx.broadcast_state(None);
+
+    // Also fetch fresh matching tracks in the background and inject them right after the current song
+    let ctx_bg = ctx.clone();
+    let profile_bg = new_profile.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Ok((fresh, _)) = ctx_bg
+            .sc
+            .generate_my_wave(&w_mode, &w_mood, Some(&profile_bg), Some(&ctx_bg.shuffle))
+            .await
+        {
+            if fresh.is_empty() {
+                return;
+            }
+            {
+                let mut st = ctx_bg.state.lock().unwrap();
+                if st.current_index >= 0 {
+                    let cur_i = st.current_index as usize;
+                    let keep_prefix = st.queue[..=cur_i].to_vec();
+                    let existing_keys: HashSet<String> =
+                        keep_prefix.iter().map(|t| t.canonical_key()).collect();
+                    let mut new_tail: Vec<Track> = fresh
+                        .into_iter()
+                        .filter(|t| !existing_keys.contains(&t.canonical_key()))
+                        .collect();
+                    if !new_tail.is_empty() {
+                        let mut new_q = keep_prefix;
+                        new_q.append(&mut new_tail);
+                        st.queue = new_q;
+                    }
+                }
+            }
+            ctx_bg.persist_last_session();
+            ctx_bg.broadcast_state(None);
+            ctx_bg.prefetch_upcoming();
+        }
+    });
+
+    Json(json!({ "ok": true, "djProfile": new_profile })).into_response()
 }
 
 async fn api_sc_track_wave(
@@ -3565,6 +3688,37 @@ async fn api_lyrics(
         }
     }
 
+    // 3. Fallback: lyrics.ovh (free plain lyrics API when LRCLIB has no entry)
+    let mut plain_fallback: Option<String> = None;
+    if best.is_none() && !artist.is_empty() && !title.is_empty() {
+        let ovh_url = format!(
+            "https://api.lyrics.ovh/v1/{}/{}",
+            urlencoding::encode(&artist),
+            urlencoding::encode(&title)
+        );
+        if let Ok(Ok(resp)) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            ctx.sc
+                .http()
+                .get(&ovh_url)
+                .header(header::USER_AGENT, "SoundBridge/2.0 (https://github.com/Sponak/soundbridge-sc)")
+                .send(),
+        )
+        .await
+        {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<Value>().await {
+                    if let Some(txt) = val.get("lyrics").and_then(|v| v.as_str()) {
+                        let cleaned = txt.trim();
+                        if cleaned.len() > 24 {
+                            plain_fallback = Some(cleaned.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let result = if let Some(v) = best {
         json!({
             "ok": true,
@@ -3573,6 +3727,15 @@ async fn api_lyrics(
             "artistName": v.get("artistName").and_then(|x| x.as_str()).unwrap_or(&artist),
             "syncedLyrics": v.get("syncedLyrics").and_then(|x| x.as_str()).unwrap_or(""),
             "plainLyrics": v.get("plainLyrics").and_then(|x| x.as_str()).unwrap_or(""),
+        })
+    } else if let Some(plain) = plain_fallback {
+        json!({
+            "ok": true,
+            "found": true,
+            "trackName": title,
+            "artistName": artist,
+            "syncedLyrics": "",
+            "plainLyrics": plain,
         })
     } else {
         json!({ "ok": true, "found": false })
@@ -3811,6 +3974,7 @@ pub fn build_router(ctx: Arc<AppContext>) -> Router {
         .route("/api/sc/stream-feed", get(api_sc_stream_feed))
         .route("/api/sc/recs", get(api_sc_recs))
         .route("/api/sc/my-wave", post(api_sc_my_wave))
+        .route("/api/sc/dj/tune", post(api_sc_dj_tune))
         .route("/api/sc/track-wave", post(api_sc_track_wave))
         .route("/api/sc/like", post(api_sc_like))
         .route("/api/sc/oauth/status", get(api_sc_oauth_status))

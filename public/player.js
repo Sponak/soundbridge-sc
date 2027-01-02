@@ -4226,6 +4226,163 @@
   $('homeMyWaveBtn')?.addEventListener('click', startMyWave);
   $('homeRefreshRecsBtn')?.addEventListener('click', () => loadRecs(true));
 
+  // ---------- Mood-Aware Interactive AI DJ (Short 1-line Yes / No Questions) ----------
+  let djSession = {
+    active: false,
+    mode: 'quiz', // 'quiz' | 'tune'
+    step: 0,
+    answers: { energy: null, hard: null, dark: null, russian: null, mix: null },
+    currentEnergy: 0.55,
+    currentDark: 0.50,
+    currentRussian: null,
+    tuneIdx: 0,
+    quickSkips: 0,
+    lastTunePromptTs: 0,
+    activeTuneItem: null,
+  };
+
+  function closeDjCard() {
+    djSession.active = false;
+    $('djCard')?.classList.add('hidden');
+  }
+
+  function showDjQuizStep(step) {
+    djSession.active = true;
+    djSession.mode = 'quiz';
+    djSession.step = step;
+    const badge = $('djStepBadge');
+    const qEl = $('djQuestion');
+    if (badge) badge.textContent = `${step + 1}/4`;
+    let text = '';
+    if (step === 0) text = 'Хочется бодрее?';
+    else if (step === 1) text = djSession.answers.energy ? 'Пожёстче (фонк / бас)?' : 'Ночной или грустный вайб?';
+    else if (step === 2) text = 'Больше русских треков?';
+    else text = 'Мешать с любимыми?';
+    if (qEl) qEl.textContent = text;
+    $('djCard')?.classList.remove('hidden');
+  }
+
+  async function launchDjFromAnswers() {
+    closeDjCard();
+    const a = djSession.answers;
+    const isEnergy = Boolean(a.energy);
+    const isHard = isEnergy ? Boolean(a.hard) : false;
+    const isDark = !isEnergy ? Boolean(a.dark) : isHard;
+    const targetEnergy = isEnergy ? (isHard ? 0.90 : 0.76) : (isDark ? 0.34 : 0.25);
+    const targetDark = isDark ? 0.80 : (isEnergy ? 0.42 : 0.44);
+    const waveMood = isEnergy ? (isHard ? 'energy' : 'all') : (isDark ? 'night' : 'chill');
+    const waveMode = a.mix ? 'mix' : 'discovery';
+
+    djSession.currentEnergy = targetEnergy;
+    djSession.currentDark = targetDark;
+    djSession.currentRussian = Boolean(a.russian);
+    djSession.quickSkips = 0;
+
+    const labelParts = [];
+    if (isEnergy) labelParts.push(isHard ? 'жёсткий драйв' : 'бодрый вайб');
+    else labelParts.push(isDark ? 'ночной вайб' : 'спокойный чилл');
+    if (a.russian) labelParts.push('RU');
+
+    toast(`🎧 ИИ-Диджей собирает сет: ${labelParts.join(' · ')}...`);
+    try {
+      const res = await fetch('/api/sc/my-wave', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          waveMode,
+          waveMood,
+          contextTitle: `🎧 ИИ-Диджей (${labelParts.join(' · ')})`,
+          djProfile: {
+            mood: waveMood,
+            targetEnergy,
+            targetDark,
+            preferRussian: Boolean(a.russian),
+            preferHard: isHard,
+          },
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось запустить ИИ-Диджея');
+      toast(`🎧 ИИ-Диджей готов: ${data.count} треков под настроение!`, 'ok');
+    } catch (err) {
+      toast(err.message || 'Ошибка ИИ-Диджея', 'err');
+    }
+  }
+
+  function showLiveDjTunePrompt() {
+    if (djSession.active) return;
+    const now = Date.now();
+    if (now - djSession.lastTunePromptTs < 120000) return;
+    const ctxTitle = state?.queueContextTitle || '';
+    if (!ctxTitle.startsWith('🌊 Моя волна') && !ctxTitle.startsWith('🎧 ИИ-Диджей')) return;
+
+    const options = [
+      djSession.currentEnergy < 0.62
+        ? { q: 'Добавить драйва?', yes: { energyDelta: 0.25 }, no: { energyDelta: -0.15 }, okMsg: '⚡ Диджей добавил драйва!' }
+        : { q: 'Сделать поспокойнее?', yes: { energyDelta: -0.25 }, no: { energyDelta: 0.12 }, okMsg: '🌙 Диджей сделал поспокойнее!' },
+      state?.waveMode === 'discovery'
+        ? { q: 'Подмешать твои любимые?', yes: { waveMode: 'mix' }, no: { waveMode: 'discovery' }, okMsg: '♥ Диджей подмешал любимые!' }
+        : { q: 'Только новые треки?', yes: { waveMode: 'discovery' }, no: { waveMode: 'mix' }, okMsg: '✨ Диджей переключил на новые!' },
+      { q: 'Больше русских треков?', yes: { preferRussian: true }, no: { preferRussian: false }, okMsg: '🇷🇺 Диджей добавил русских треков!' },
+      { q: 'Помрачнее / ночной вайб?', yes: { darkDelta: 0.25 }, no: { darkDelta: -0.20 }, okMsg: '🌃 Диджей перешёл на ночной вайб!' },
+    ];
+    const item = options[djSession.tuneIdx % options.length];
+    djSession.tuneIdx++;
+    djSession.active = true;
+    djSession.mode = 'tune';
+    djSession.activeTuneItem = item;
+    djSession.lastTunePromptTs = now;
+    if ($('djStepBadge')) $('djStepBadge').textContent = 'Настрой';
+    if ($('djQuestion')) $('djQuestion').textContent = item.q;
+    $('djCard')?.classList.remove('hidden');
+  }
+
+  async function handleDjAnswer(isYes) {
+    if (!djSession.active) return;
+    if (djSession.mode === 'quiz') {
+      if (djSession.step === 0) {
+        djSession.answers.energy = isYes;
+        showDjQuizStep(1);
+      } else if (djSession.step === 1) {
+        if (djSession.answers.energy) djSession.answers.hard = isYes;
+        else djSession.answers.dark = isYes;
+        showDjQuizStep(2);
+      } else if (djSession.step === 2) {
+        djSession.answers.russian = isYes;
+        showDjQuizStep(3);
+      } else {
+        djSession.answers.mix = isYes;
+        await launchDjFromAnswers();
+      }
+      return;
+    }
+
+    // Live tune mode
+    const item = djSession.activeTuneItem;
+    closeDjCard();
+    if (!item) return;
+    const patch = isYes ? item.yes : item.no;
+    if (patch.energyDelta) djSession.currentEnergy = Math.max(0.1, Math.min(0.95, djSession.currentEnergy + patch.energyDelta));
+    if (patch.darkDelta) djSession.currentDark = Math.max(0.1, Math.min(0.95, djSession.currentDark + patch.darkDelta));
+    if (typeof patch.preferRussian === 'boolean') djSession.currentRussian = patch.preferRussian;
+    try {
+      await fetch('/api/sc/dj/tune', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      toast(isYes ? item.okMsg : '🎧 Понял, подстроил очередь!', 'ok');
+    } catch {}
+  }
+
+  $('homeDjBtn')?.addEventListener('click', () => {
+    djSession.answers = { energy: null, hard: null, dark: null, russian: null, mix: null };
+    showDjQuizStep(0);
+  });
+  $('djYesBtn')?.addEventListener('click', () => handleDjAnswer(true));
+  $('djNoBtn')?.addEventListener('click', () => handleDjAnswer(false));
+  $('djCloseBtn')?.addEventListener('click', closeDjCard);
+
   $('resetHistoryBtn').addEventListener('click', async () => {
     await fetch('/api/shuffle/reset', { method: 'POST' });
     playedSet.clear();
@@ -4631,7 +4788,21 @@
   // ---------- Bottom Player Bar Controls ----------
   $('playPauseBtn').addEventListener('click', () => { consecutiveSkipCount = 0; control('toggle'); });
   $('prevBtn').addEventListener('click', () => { consecutiveSkipCount = 0; control('prev'); });
-  $('nextBtn').addEventListener('click', () => { consecutiveSkipCount = 0; control('next'); });
+  $('nextBtn').addEventListener('click', () => {
+    consecutiveSkipCount = 0;
+    const ctxTitle = state?.queueContextTitle || '';
+    const isWaveOrDj = ctxTitle.startsWith('🌊 Моя волна') || ctxTitle.startsWith('🎧 ИИ-Диджей');
+    if (isWaveOrDj && (audioEl.currentTime || 0) < 18) {
+      djSession.quickSkips++;
+      if (djSession.quickSkips >= 2) {
+        djSession.quickSkips = 0;
+        setTimeout(showLiveDjTunePrompt, 400);
+      }
+    } else {
+      djSession.quickSkips = 0;
+    }
+    control('next');
+  });
   $('shuffleBtn').addEventListener('click', () => control('shuffle'));
   $('repeatBtn').addEventListener('click', () => control('repeat'));
   $('muteBtn').addEventListener('click', () => control('mute'));

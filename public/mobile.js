@@ -1185,6 +1185,77 @@
 
     // Wave controls
     $('mStartWaveBtn').addEventListener('click', startMyWave);
+
+    // Interactive short Yes/No AI DJ on Mobile / Android
+    let mDjStepIdx = 0;
+    let mDjAns = { energy: null, hard: null, dark: null, russian: null, mix: null };
+    function renderMobileDjStep(step) {
+      mDjStepIdx = step;
+      $('mDjStep').textContent = `${step + 1}/4`;
+      let q = 'Хочется бодрее?';
+      if (step === 1) q = mDjAns.energy ? 'Пожёстче (фонк / бас)?' : 'Ночной или грустный вайб?';
+      else if (step === 2) q = 'Больше русских треков?';
+      else if (step === 3) q = 'Мешать с любимыми?';
+      $('mDjQuestion').textContent = q;
+      $('mDjBox').classList.remove('hidden');
+    }
+    async function launchMobileDj() {
+      $('mDjBox').classList.add('hidden');
+      const isEnergy = Boolean(mDjAns.energy);
+      const isHard = isEnergy ? Boolean(mDjAns.hard) : false;
+      const isDark = !isEnergy ? Boolean(mDjAns.dark) : isHard;
+      const targetEnergy = isEnergy ? (isHard ? 0.90 : 0.76) : (isDark ? 0.34 : 0.25);
+      const targetDark = isDark ? 0.80 : (isEnergy ? 0.42 : 0.44);
+      const waveMood = isEnergy ? (isHard ? 'energy' : 'all') : (isDark ? 'night' : 'chill');
+      const waveMode = mDjAns.mix ? 'mix' : 'discovery';
+      appState.waveMood = waveMood;
+      appState.waveMode = waveMode;
+      toast('🎧 ИИ-Диджей собирает сет...');
+      try {
+        const res = await fetch('/api/sc/my-wave', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            localOnly: true,
+            waveMode,
+            waveMood,
+            djProfile: {
+              mood: waveMood,
+              targetEnergy,
+              targetDark,
+              preferRussian: Boolean(mDjAns.russian),
+              preferHard: isHard,
+            },
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok || !Array.isArray(data.tracks) || !data.tracks.length) {
+          throw new Error(data.error || 'Не удалось собрать сет');
+        }
+        appState.waveType = 'my';
+        appState.waveSeedTrack = null;
+        startQueue(data.tracks, 0, '🎧 ИИ-Диджей', false);
+        toast(`🎧 ИИ-Диджей: ${data.tracks.length} треков`);
+      } catch (err) {
+        toast(err.message || 'Ошибка ИИ-Диджея');
+      }
+    }
+    function answerMobileDj(isYes) {
+      if (mDjStepIdx === 0) { mDjAns.energy = isYes; renderMobileDjStep(1); }
+      else if (mDjStepIdx === 1) {
+        if (mDjAns.energy) mDjAns.hard = isYes;
+        else mDjAns.dark = isYes;
+        renderMobileDjStep(2);
+      } else if (mDjStepIdx === 2) { mDjAns.russian = isYes; renderMobileDjStep(3); }
+      else { mDjAns.mix = isYes; launchMobileDj(); }
+    }
+    $('mDjOpenBtn')?.addEventListener('click', () => {
+      mDjAns = { energy: null, hard: null, dark: null, russian: null, mix: null };
+      renderMobileDjStep(0);
+    });
+    $('mDjCloseBtn')?.addEventListener('click', () => $('mDjBox')?.classList.add('hidden'));
+    $('mDjYesBtn')?.addEventListener('click', () => answerMobileDj(true));
+    $('mDjNoBtn')?.addEventListener('click', () => answerMobileDj(false));
     document.querySelectorAll('#mWaveModeChips [data-wmode]').forEach((b) => {
       b.addEventListener('click', () => {
         appState.waveMode = b.dataset.wmode;

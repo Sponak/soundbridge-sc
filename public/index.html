@@ -159,6 +159,7 @@
                 <button type="button" class="btn btn-wave btn-sm wave-pop-launch" id="wavePopoverStartBtn">🌊 Запустить волну</button>
               </div>
             </div>
+            <button class="btn" id="homeDjBtn" style="padding:10px 16px;" title="ИИ-Диджей: 4 коротких вопроса «Да / Нет» и сет точно под настроение">🎧 ИИ-Диджей</button>
             <button class="btn" id="homeRefreshRecsBtn">↻ Обновить реки</button>
             <span id="homeShuffleHint" style="font-size:12.5px;color:var(--text-muted);"></span>
           </div>
@@ -1002,6 +1003,19 @@
       </div>
     </div>
   </aside>
+
+  <!-- Compact Interactive AI DJ Card (Short 1-line Question + Yes / No only!) -->
+  <div class="dj-card hidden" id="djCard" role="dialog" aria-label="ИИ-Диджей">
+    <div class="dj-card-head">
+      <div class="dj-card-title"><span>🎧</span><span>ИИ-Диджей</span><span class="dj-step-badge" id="djStepBadge">1/4</span></div>
+      <button type="button" class="gh-star-close" id="djCloseBtn" title="Закрыть">✕</button>
+    </div>
+    <div class="dj-question" id="djQuestion">Хочется бодрее?</div>
+    <div class="dj-yn-row">
+      <button type="button" class="btn btn-sc btn-sm dj-yn-btn" id="djYesBtn">Да</button>
+      <button type="button" class="btn btn-sm dj-yn-btn" id="djNoBtn">Нет</button>
+    </div>
+  </div>
 
   <!-- Rare GitHub Star Rating Prompt Card -->
   <div class="gh-star-card hidden" id="ghStarCard" role="dialog" aria-label="Оценить SoundBridge на GitHub">

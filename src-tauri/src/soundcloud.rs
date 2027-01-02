@@ -1,4 +1,5 @@
 use crate::models::{ScUser, Track};
+use crate::shuffle::{DjMoodTarget, SmartShuffleManager};
 use base64::Engine;
 use bytes::Bytes;
 use futures_util::future::join_all;
@@ -1330,37 +1331,94 @@ impl SoundCloudClient {
         &self,
         mode: &str,
         mood: &str,
+        dj_target: Option<&DjMoodTarget>,
+        shuffle_mgr: Option<&SmartShuffleManager>,
     ) -> Result<(Vec<Track>, Vec<String>), String> {
-        let likes = self.get_my_likes(false).await?;
-        if likes.is_empty() && mood == "all" {
-            return Err("В твоих любимых пока нет треков — поставь пару лайков для «Моей волны»!".to_string());
+        let likes = self.get_my_likes(false).await.unwrap_or_default();
+        let mut resolved_target = dj_target.cloned().unwrap_or_default();
+        if resolved_target.mood.is_empty() {
+            resolved_target.mood = mood.to_string();
+        }
+        if likes.is_empty() && !resolved_target.is_active() {
+            return Err("В твоих любимых пока нет треков — поставь пару лайков или запусти ИИ-Диджея!".to_string());
         }
 
         let liked_ids: HashSet<String> = likes.iter().filter_map(|t| t.sc_id.clone()).collect();
-        let mood_query: Option<&str> = match mood {
-            "chill" => Some("lofi chill ambient beats"),
-            "energy" => Some("phonk drum and bass hype electronic"),
-            "night" => Some("night drive synthwave dark trap"),
-            "rap" => Some("hip hop rap trap 2026"),
-            "rock" => Some("indie rock alt rock post punk"),
-            _ => None,
-        };
+        let prefer_ru = resolved_target.prefer_russian == Some(true);
+        let energy_val = resolved_target.resolved_energy().unwrap_or(0.55);
+        let dark_val = resolved_target.resolved_dark().unwrap_or(0.50);
+        let prefer_hard = resolved_target.prefer_hard;
 
-        // Pick 5 fresh random seed tracks from user's likes, avoiding seeds used in previous waves
+        let mut search_queries: Vec<&str> = Vec::new();
+        match resolved_target.mood.as_str() {
+            "chill" => {
+                search_queries.push(if prefer_ru { "русский чилл лирика lo-fi спокойный" } else { "lofi chill ambient beats relax" });
+                if dark_val >= 0.62 {
+                    search_queries.push(if prefer_ru { "грустный чилл slowed reverb русский" } else { "sad chill slowed reverb ambient" });
+                }
+            }
+            "energy" => {
+                if prefer_hard == Some(true) {
+                    search_queries.push(if prefer_ru { "русский фонк трэп бас жесткий" } else { "phonk drift hard bass trap 808" });
+                } else {
+                    search_queries.push(if prefer_ru { "русский днб клубный драйв электроника" } else { "liquid drum and bass house rave energy" });
+                }
+            }
+            "night" => {
+                search_queries.push(if prefer_ru { "ночной драйв постпанк slowed русский" } else { "night drive synthwave dark wave slowed" });
+                if dark_val >= 0.65 {
+                    search_queries.push("witch house dark trap night");
+                }
+            }
+            "rap" => {
+                search_queries.push(if prefer_ru { "русский рэп трэп андеграунд 2026" } else { "hip hop rap trap underground 2026" });
+            }
+            "rock" => {
+                search_queries.push(if prefer_ru { "русский рок постпанк инди" } else { "indie rock alt rock post punk" });
+            }
+            _ => {
+                if resolved_target.is_active() {
+                    if energy_val >= 0.70 {
+                        if prefer_hard == Some(true) {
+                            search_queries.push(if prefer_ru { "русский фонк трэп 808 бас" } else { "phonk trap hard electronic bass" });
+                        } else {
+                            search_queries.push(if prefer_ru { "русский драйв электроника хип хоп" } else { "dance electronic drum and bass upbeat" });
+                        }
+                    } else if energy_val <= 0.40 {
+                        if dark_val >= 0.62 {
+                            search_queries.push(if prefer_ru { "русский грустный вайб ночь лирика" } else { "sad night lofi slowed ambient" });
+                        } else {
+                            search_queries.push(if prefer_ru { "русский чилл спокойный инди" } else { "chill lofi soft indie acoustic" });
+                        }
+                    } else if prefer_ru {
+                        search_queries.push("русский инди рэп электроника 2026");
+                    }
+                }
+            }
+        }
+
+        // Pick 5 fresh seed tracks from user's likes that ACTUALLY match the chosen mood/DJ profile!
         let seeds: Vec<Track> = if !likes.is_empty() {
             let mut used = self.recent_wave_seeds.lock().unwrap();
-            let mut fresh: Vec<Track> = likes
-                .iter()
-                .filter(|t| t.sc_id.as_deref().map(|id| !used.contains(id)).unwrap_or(false))
-                .cloned()
-                .collect();
-            if fresh.len() < 5 {
+            let picked = if let Some(sm) = shuffle_mgr {
+                sm.pick_dj_seeds(&likes, &resolved_target, &used, 5)
+            } else {
+                let mut fresh: Vec<Track> = likes
+                    .iter()
+                    .filter(|t| t.sc_id.as_deref().map(|id| !used.contains(id)).unwrap_or(false))
+                    .cloned()
+                    .collect();
+                if fresh.len() < 5 {
+                    used.clear();
+                    fresh = likes.clone();
+                }
+                let mut rng = rand::thread_rng();
+                fresh.shuffle(&mut rng);
+                fresh.into_iter().take(5).collect()
+            };
+            if used.len() > likes.len().saturating_sub(3) {
                 used.clear();
-                fresh = likes.clone();
             }
-            let mut rng = rand::thread_rng();
-            fresh.shuffle(&mut rng);
-            let picked: Vec<Track> = fresh.into_iter().take(5).collect();
             for p in &picked {
                 if let Some(ref sid) = p.sc_id {
                     used.insert(sid.clone());
@@ -1380,16 +1438,16 @@ impl SoundCloudClient {
 
         // Fetch related tracks for all seeds in parallel for instant wave generation!
         let futs = seeds.iter().filter_map(|s| s.sc_id.clone()).map(|sid| async move {
-            self.api_get(&format!("/tracks/{}/related", sid), &[("limit", "15".to_string())])
+            self.api_get_public(&format!("/tracks/{}/related", sid), &[("limit", "15".to_string())])
                 .await
         });
         let mut results = join_all(futs).await;
 
-        // If user chose a specific mood/genre vibe, also blend fresh tracks matching that vibe!
-        if let Some(mq) = mood_query {
-            let offset = (rand::random::<u32>() % 40).to_string();
+        // Also blend targeted mood/vibe search results!
+        for mq in search_queries.into_iter().take(2) {
+            let offset = (rand::random::<u32>() % 35).to_string();
             if let Ok(sr) = self
-                .api_get(
+                .api_get_public(
                     "/search/tracks",
                     &[
                         ("q", mq.to_string()),
@@ -1441,67 +1499,54 @@ impl SoundCloudClient {
             return Err("Не удалось подобрать похожие треки — попробуй нажать ещё раз".to_string());
         }
 
-        // Shuffle candidates, avoid repeating tracks from the previous wave, and cap max 2 tracks per artist
-        let mut rng = rand::thread_rng();
-        raw_candidates.shuffle(&mut rng);
-
-        let mut wave: Vec<Track> = Vec::new();
-        {
+        // Exclude tracks from previous wave, then score & flow smoothly via DJ mood curation!
+        let fresh_pool: Vec<Track> = {
             let mut recent_tracks = self.recent_wave_tracks.lock().unwrap();
             if recent_tracks.len() > 320 {
                 recent_tracks.clear();
             }
-
-            let mut artist_counts: HashMap<String, usize> = HashMap::new();
-            for t in &raw_candidates {
-                let Some(ref tid) = t.sc_id else { continue };
-                if recent_tracks.contains(tid) {
-                    continue;
-                }
-                let akey = t.artist.to_lowercase();
-                let cnt = artist_counts.entry(akey).or_insert(0);
-                if *cnt >= 2 {
-                    continue;
-                }
-                *cnt += 1;
-                wave.push(t.clone());
-                if wave.len() >= 36 {
-                    break;
-                }
-            }
-
-            if wave.len() < 12 {
+            let filtered: Vec<Track> = raw_candidates
+                .iter()
+                .filter(|t| t.sc_id.as_deref().map(|id| !recent_tracks.contains(id)).unwrap_or(true))
+                .cloned()
+                .collect();
+            if filtered.len() >= 14 {
+                filtered
+            } else {
                 recent_tracks.clear();
-                let mut picked_ids: HashSet<String> = wave.iter().filter_map(|t| t.sc_id.clone()).collect();
-                for t in &raw_candidates {
-                    let Some(ref tid) = t.sc_id else { continue };
-                    if picked_ids.insert(tid.clone()) {
-                        wave.push(t.clone());
-                        if wave.len() >= 32 {
-                            break;
-                        }
-                    }
-                }
+                raw_candidates
             }
+        };
 
-            // If user selected "mix" mode (discoveries + familiar favorites), weave ~30% random likes in!
-            if mode == "mix" && !likes.is_empty() {
-                let mut fav_pool = likes.clone();
-                fav_pool.shuffle(&mut rng);
-                let mut used_ids: HashSet<String> = wave.iter().filter_map(|t| t.sc_id.clone()).collect();
-                let mix_count = (wave.len() / 3).clamp(4, 12);
-                for fav in fav_pool.into_iter() {
-                    let Some(ref tid) = fav.sc_id else { continue };
+        let mut combined_pool = fresh_pool;
+        if mode == "mix" && !likes.is_empty() {
+            let mut used_ids: HashSet<String> = combined_pool.iter().filter_map(|t| t.sc_id.clone()).collect();
+            let fav_seeds = if let Some(sm) = shuffle_mgr {
+                sm.pick_dj_seeds(&likes, &resolved_target, &HashSet::new(), 14)
+            } else {
+                let mut f = likes.clone();
+                f.shuffle(&mut rand::thread_rng());
+                f.into_iter().take(14).collect()
+            };
+            for fav in fav_seeds {
+                if let Some(ref tid) = fav.sc_id {
                     if used_ids.insert(tid.clone()) {
-                        wave.push(fav);
-                        if wave.len() >= 32 + mix_count {
-                            break;
-                        }
+                        combined_pool.push(fav);
                     }
                 }
-                wave.shuffle(&mut rng);
             }
+        }
 
+        let wave: Vec<Track> = if let Some(sm) = shuffle_mgr {
+            sm.curate_dj_wave(combined_pool, &resolved_target, 36)
+        } else {
+            let mut rng = rand::thread_rng();
+            combined_pool.shuffle(&mut rng);
+            combined_pool.into_iter().take(36).collect()
+        };
+
+        {
+            let mut recent_tracks = self.recent_wave_tracks.lock().unwrap();
             for t in &wave {
                 if let Some(ref tid) = t.sc_id {
                     recent_tracks.insert(tid.clone());

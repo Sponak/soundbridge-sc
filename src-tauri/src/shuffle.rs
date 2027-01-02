@@ -50,6 +50,59 @@ pub struct VibeVector {
     audio: Option<AudioVibeProfile>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DjMoodTarget {
+    #[serde(default)]
+    pub mood: String,
+    #[serde(default)]
+    pub target_energy: Option<f32>,
+    #[serde(default)]
+    pub target_dark: Option<f32>,
+    #[serde(default)]
+    pub prefer_russian: Option<bool>,
+    #[serde(default)]
+    pub prefer_hard: Option<bool>,
+}
+
+impl DjMoodTarget {
+    pub fn resolved_energy(&self) -> Option<f32> {
+        if let Some(e) = self.target_energy {
+            return Some(e.clamp(0.05, 0.98));
+        }
+        match self.mood.as_str() {
+            "chill" => Some(0.24),
+            "night" => Some(0.42),
+            "rap" => Some(0.66),
+            "rock" => Some(0.72),
+            "energy" => Some(0.88),
+            _ => None,
+        }
+    }
+
+    pub fn resolved_dark(&self) -> Option<f32> {
+        if let Some(d) = self.target_dark {
+            return Some(d.clamp(0.05, 0.98));
+        }
+        match self.mood.as_str() {
+            "night" => Some(0.80),
+            "chill" => Some(0.50),
+            "energy" => Some(0.62),
+            "rap" => Some(0.64),
+            "rock" => Some(0.56),
+            _ => None,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        (self.mood != "all" && !self.mood.is_empty())
+            || self.target_energy.is_some()
+            || self.target_dark.is_some()
+            || self.prefer_russian.is_some()
+            || self.prefer_hard.is_some()
+    }
+}
+
 pub struct SmartShuffleManager {
     history_file: PathBuf,
     recent_file: PathBuf,
@@ -605,6 +658,185 @@ impl SmartShuffleManager {
         }
         drop(map);
         (Self::fisher_yates(&unplayed), total, false)
+    }
+
+    pub fn score_track_for_dj(&self, track: &Track, target: &DjMoodTarget) -> f32 {
+        let ap = self
+            .vibe_cache
+            .lock()
+            .unwrap()
+            .get(&track.canonical_key())
+            .cloned();
+        let v = analyze_track_vibe(track, ap);
+        let mut score = 0.0f32;
+
+        if let Some(te) = target.resolved_energy() {
+            score += (1.0 - (v.energy - te).abs()) * 1.15;
+        }
+        if let Some(td) = target.resolved_dark() {
+            score += (1.0 - (v.dark - td).abs()) * 0.70;
+        }
+
+        // Cluster alignment with chosen mood
+        use VibeCluster::*;
+        score += match target.mood.as_str() {
+            "chill" => match v.cluster {
+                ChillLofi => 0.75,
+                NightSynth | PopVocal => 0.25,
+                Phonk | ElectronicDnb => -0.65,
+                RockIndie => -0.30,
+                _ => 0.0,
+            },
+            "energy" => match v.cluster {
+                Phonk | ElectronicDnb => 0.75,
+                TrapRap | RockIndie => 0.25,
+                ChillLofi => -0.75,
+                NightSynth => -0.25,
+                _ => 0.0,
+            },
+            "night" => match v.cluster {
+                NightSynth => 0.75,
+                ChillLofi | Phonk => 0.25,
+                PopVocal => -0.30,
+                _ => 0.0,
+            },
+            "rap" => match v.cluster {
+                TrapRap => 0.75,
+                Phonk => 0.30,
+                RockIndie | ElectronicDnb => -0.35,
+                _ => 0.0,
+            },
+            "rock" => match v.cluster {
+                RockIndie => 0.80,
+                NightSynth => 0.20,
+                Phonk | TrapRap => -0.40,
+                _ => 0.0,
+            },
+            _ => 0.0,
+        };
+
+        if let Some(hard) = target.prefer_hard {
+            if hard {
+                match v.cluster {
+                    Phonk | TrapRap | ElectronicDnb | RockIndie => score += 0.45,
+                    ChillLofi | PopVocal => score -= 0.55,
+                    _ => {}
+                }
+                if v.energy >= 0.70 {
+                    score += 0.35;
+                }
+            } else {
+                match v.cluster {
+                    ChillLofi | PopVocal | NightSynth => score += 0.40,
+                    Phonk => score -= 0.45,
+                    _ => {}
+                }
+                if v.energy <= 0.62 {
+                    score += 0.25;
+                }
+            }
+        }
+
+        if let Some(ru) = target.prefer_russian {
+            if ru {
+                score += if v.cyrillic { 0.85 } else { -0.35 };
+            } else {
+                score += if !v.cyrillic { 0.45 } else { -0.55 };
+            }
+        }
+
+        score
+    }
+
+    pub fn pick_dj_seeds(
+        &self,
+        likes: &[Track],
+        target: &DjMoodTarget,
+        used: &HashSet<String>,
+        count: usize,
+    ) -> Vec<Track> {
+        if likes.is_empty() || count == 0 {
+            return Vec::new();
+        }
+        let mut pool: Vec<Track> = likes
+            .iter()
+            .filter(|t| t.sc_id.as_deref().map(|id| !used.contains(id)).unwrap_or(false))
+            .cloned()
+            .collect();
+        if pool.len() < count {
+            pool = likes.to_vec();
+        }
+        let mut rng = rand::thread_rng();
+        if !target.is_active() {
+            pool.shuffle(&mut rng);
+            return pool.into_iter().take(count).collect();
+        }
+
+        let mut scored: Vec<(Track, f32)> = pool
+            .into_iter()
+            .map(|t| {
+                let s = self.score_track_for_dj(&t, target) + rng.gen_range(-0.18..0.18);
+                (t, s)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let top_n = scored.len().min((count * 3).max(8));
+        let mut top: Vec<Track> = scored.into_iter().take(top_n).map(|(t, _)| t).collect();
+        top.shuffle(&mut rng);
+        top.into_iter().take(count).collect()
+    }
+
+    pub fn curate_dj_wave(
+        &self,
+        candidates: Vec<Track>,
+        target: &DjMoodTarget,
+        max_tracks: usize,
+    ) -> Vec<Track> {
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let mut rng = rand::thread_rng();
+        let mut scored: Vec<(Track, f32)> = candidates
+            .into_iter()
+            .map(|t| {
+                let jitter = rng.gen_range(-0.16..0.16);
+                let s = if target.is_active() {
+                    self.score_track_for_dj(&t, target) + jitter
+                } else {
+                    jitter
+                };
+                (t, s)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+        // Enforce max 2 tracks per artist while keeping top mood-matching candidates
+        let mut artist_counts: HashMap<String, usize> = HashMap::new();
+        let mut picked: Vec<Track> = Vec::with_capacity(max_tracks);
+        for (t, _) in scored {
+            let akey = t.artist.trim().to_lowercase();
+            let cnt = artist_counts.entry(akey).or_insert(0);
+            if *cnt >= 2 {
+                continue;
+            }
+            *cnt += 1;
+            picked.push(t);
+            if picked.len() >= max_tracks {
+                break;
+            }
+        }
+
+        if picked.len() <= 2 {
+            return picked;
+        }
+        // Pick one of the top 4 best-matching tracks as opener, then flow smoothly via Vibe Chain!
+        let opener_idx = rng.gen_range(0..picked.len().min(4));
+        let opener = picked.remove(opener_idx);
+        let chained = self.build_vibe_chain(&opener, &picked, &[], None, None);
+        let mut out = Vec::with_capacity(chained.len() + 1);
+        out.push(opener);
+        out.extend(chained);
+        out
     }
 
     pub fn get_stats(&self, tracks: &[Track]) -> serde_json::Value {
