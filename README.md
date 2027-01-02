@@ -17,6 +17,12 @@
 
 > **Created by:** **Krigan** ([@Sponak](https://github.com/Sponak)) · **License:** [MIT](LICENSE) · **Other projects:** [HOB (`hobsec.top`)](https://hobsec.top)
 
+<br/>
+
+<img src="docs/screenshots/main-wave.png" alt="SoundBridge Desktop UI with My Wave Hover Settings" width="900" />
+<br/><br/>
+<img src="docs/screenshots/eq-fx.png" alt="SoundBridge 10-Band Drawable EQ, Auto-AI & Live Audio FX" width="900" />
+
 </div>
 
 ---

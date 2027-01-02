@@ -17,6 +17,12 @@
 
 > **Создатель:** **Krigan** ([@Sponak](https://github.com/Sponak)) · **Лицензия:** [MIT](LICENSE) · **Другой проект:** [НОВ (`hobsec.top`)](https://hobsec.top)
 
+<br/>
+
+<img src="docs/screenshots/main-wave.png" alt="Интерфейс SoundBridge и настройки Моей волны при наведении" width="900" />
+<br/><br/>
+<img src="docs/screenshots/eq-fx.png" alt="10-полосный рисуемый эквалайзер, Авто ИИ и эффекты FX" width="900" />
+
 </div>
 
 ---
