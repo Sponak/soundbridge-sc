@@ -541,14 +541,15 @@ final class SoundCloudAPI {
         let sorted = playable.sorted { a, b in
             func score(_ t: [String: Any]) -> Int {
                 var s = 0
-                if (t["snipped"] as? Bool) == true { s -= 60 }
+                if (t["snipped"] as? Bool) == true { s -= 120 }
                 let fmt = t["format"] as? [String: Any]
-                let proto = (fmt?["protocol"] as? String) ?? ""
-                let mime = (fmt?["mime_type"] as? String) ?? ""
-                if proto == "progressive" { s += 50 }
-                if mime.contains("audio/mp4") { s += 30 }
-                if mime.contains("audio/mpeg") && !mime.contains("mpegurl") { s += 25 }
-                if mime.contains("mpegurl") { s -= 20 }
+                let proto = ((fmt?["protocol"] as? String) ?? "").lowercased()
+                let mime = ((fmt?["mime_type"] as? String) ?? "").lowercased()
+                if proto == "progressive" { s += 55 }
+                else if proto == "hls" { s += 25 }
+                if mime.contains("audio/mp4") { s += 35 }
+                else if mime.contains("audio/mpeg") && !mime.contains("mpegurl") { s += 30 }
+                else if mime.contains("ogg") || mime.contains("opus") { s -= 40 }
                 return s
             }
             return score(a) > score(b)
@@ -572,13 +573,25 @@ final class SoundCloudAPI {
                     }
                 } else if proto == "hls" {
                     let ext = mime.contains("mp4") ? "m4a" : "mp3"
-                    if let assembled = try? await assembleHlsToLocalFile(m3u8Url: mediaUrl, ext: ext, id: track.scId) {
+                    if let assembled = try? await assembleHlsToLocalFile(m3u8Url: mediaUrl, ext: ext, id: track.scId, maxSegments: 180) {
                         return .localAudioFile(assembled)
                     }
                 }
             }
             // Fallback: direct native AVPlayer HLS stream (instant for huge 1-hour mixes!)
             return .hlsStreamURL(mediaUrl)
+        }
+
+        // Official author-enabled direct download fallback
+        if (d["downloadable"] as? Bool) == true && ((d["has_downloads_left"] as? Bool) ?? true) {
+            if let dl = try? await apiRequest("https://api-v2.soundcloud.com/tracks/\(track.scId)/download", allowUnauthFallback: true) as? [String: Any],
+               let uriStr = dl["redirectUri"] as? String,
+               let dlUrl = URL(string: uriStr) {
+                if let localFile = try? await downloadFile(from: dlUrl, ext: "mp3", id: track.scId) {
+                    return .localAudioFile(localFile)
+                }
+                return .hlsStreamURL(dlUrl)
+            }
         }
         return .blocked("Не удалось получить поток SoundCloud")
     }
@@ -599,11 +612,33 @@ final class SoundCloudAPI {
         return dest
     }
 
-    private func assembleHlsToLocalFile(m3u8Url: URL, ext: String, id: String) async throws -> URL {
+    private func fetchSegmentWithRetry(_ segUrl: URL) async throws -> Data {
+        var lastError: Error = URLError(.badServerResponse)
+        for attempt in 0..<2 {
+            do {
+                var sreq = URLRequest(url: segUrl, timeoutInterval: 15)
+                sreq.setValue(self.desktopUA, forHTTPHeaderField: "User-Agent")
+                let (segData, sresp) = try await URLSession.shared.data(for: sreq)
+                let code = (sresp as? HTTPURLResponse)?.statusCode ?? 200
+                if (200...299).contains(code) && !segData.isEmpty {
+                    return segData
+                }
+                lastError = URLError(.badServerResponse)
+            } catch {
+                lastError = error
+            }
+            if attempt == 0 {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+        }
+        throw lastError
+    }
+
+    private func assembleHlsToLocalFile(m3u8Url: URL, ext: String, id: String, maxSegments: Int = 180) async throws -> URL {
         let dest = cacheFileURL(id: id, ext: ext)
         if FileManager.default.fileExists(atPath: dest.path) { return dest }
 
-        var req = URLRequest(url: m3u8Url)
+        var req = URLRequest(url: m3u8Url, timeoutInterval: 15)
         req.setValue(desktopUA, forHTTPHeaderField: "User-Agent")
         let (mdata, _) = try await URLSession.shared.data(for: req)
         let m3u8 = String(data: mdata, encoding: .utf8) ?? ""
@@ -628,23 +663,37 @@ final class SoundCloudAPI {
                 }
             }
         }
-        guard !segmentUrls.isEmpty && segmentUrls.count <= 90 else {
+        guard !segmentUrls.isEmpty && segmentUrls.count <= maxSegments else {
             throw URLError(.dataLengthExceedsMaximum)
         }
 
-        // Download all segments in parallel preserving order
+        // Download segments with capped concurrency (max 6 in flight) to avoid CDN rate-limits / socket drops!
+        let concurrency = 6
         let chunks = try await withThrowingTaskGroup(of: (Int, Data).self) { group -> [Data] in
-            for (idx, segUrl) in segmentUrls.enumerated() {
+            var ordered = Array(repeating: Data(), count: segmentUrls.count)
+            var nextIdx = 0
+
+            while nextIdx < min(concurrency, segmentUrls.count) {
+                let idx = nextIdx
+                let segUrl = segmentUrls[idx]
+                nextIdx += 1
                 group.addTask {
-                    var sreq = URLRequest(url: segUrl)
-                    sreq.setValue(self.desktopUA, forHTTPHeaderField: "User-Agent")
-                    let (segData, _) = try await URLSession.shared.data(for: sreq)
-                    return (idx, segData)
+                    let data = try await self.fetchSegmentWithRetry(segUrl)
+                    return (idx, data)
                 }
             }
-            var ordered = Array(repeating: Data(), count: segmentUrls.count)
-            for try await (idx, data) in group {
+
+            while let (idx, data) = try await group.next() {
                 ordered[idx] = data
+                if nextIdx < segmentUrls.count {
+                    let launchIdx = nextIdx
+                    let segUrl = segmentUrls[launchIdx]
+                    nextIdx += 1
+                    group.addTask {
+                        let segData = try await self.fetchSegmentWithRetry(segUrl)
+                        return (launchIdx, segData)
+                    }
+                }
             }
             return ordered
         }
@@ -672,9 +721,20 @@ final class SoundCloudAPI {
             return proto == "progressive" || proto == "hls"
         }
         let sorted = playable.sorted { a, b in
-            let pa = ((a["format"] as? [String: Any])?["protocol"] as? String) == "progressive" ? 1 : 0
-            let pb = ((b["format"] as? [String: Any])?["protocol"] as? String) == "progressive" ? 1 : 0
-            return pa > pb
+            func score(_ t: [String: Any]) -> Int {
+                var s = 0
+                if (t["snipped"] as? Bool) == true { s -= 120 }
+                let fmt = t["format"] as? [String: Any]
+                let proto = ((fmt?["protocol"] as? String) ?? "").lowercased()
+                let mime = ((fmt?["mime_type"] as? String) ?? "").lowercased()
+                if proto == "progressive" { s += 55 }
+                else if proto == "hls" { s += 25 }
+                if mime.contains("audio/mp4") { s += 35 }
+                else if mime.contains("audio/mpeg") && !mime.contains("mpegurl") { s += 30 }
+                else if mime.contains("ogg") || mime.contains("opus") { s -= 40 }
+                return s
+            }
+            return score(a) > score(b)
         }
 
         let trackAuth = (d["track_authorization"] as? String) ?? ""
@@ -688,15 +748,26 @@ final class SoundCloudAPI {
             let mime = (fmt?["mime_type"] as? String) ?? ""
 
             if proto == "progressive" {
-                let file = try await downloadFile(from: mediaUrl, ext: "mp3", id: track.scId)
-                return (file, "mp3")
+                if let file = try? await downloadFile(from: mediaUrl, ext: "mp3", id: track.scId) {
+                    return (file, "mp3")
+                }
             } else if proto == "hls" {
                 let ext = mime.contains("mp4") ? "m4a" : "mp3"
-                let file = try await assembleHlsToLocalFile(m3u8Url: mediaUrl, ext: ext, id: track.scId)
-                return (file, ext)
+                if let file = try? await assembleHlsToLocalFile(m3u8Url: mediaUrl, ext: ext, id: track.scId, maxSegments: 600) {
+                    return (file, ext)
+                }
             }
         }
-        throw NSError(domain: "SoundCloud", code: 500, userInfo: [NSLocalizedDescriptionKey: "Не удалось скачать трек"])
+
+        if (d["downloadable"] as? Bool) == true && ((d["has_downloads_left"] as? Bool) ?? true) {
+            if let dl = try? await apiRequest("https://api-v2.soundcloud.com/tracks/\(track.scId)/download", allowUnauthFallback: true) as? [String: Any],
+               let uriStr = dl["redirectUri"] as? String,
+               let dlUrl = URL(string: uriStr),
+               let file = try? await downloadFile(from: dlUrl, ext: "mp3", id: track.scId) {
+                return (file, "mp3")
+            }
+        }
+        throw NSError(domain: "SoundCloud", code: 500, userInfo: [NSLocalizedDescriptionKey: "Трек защищён DRM или недоступен для скачивания"])
     }
 
     // MARK: - Infinite My Wave & Track Wave (with Mode & Mood filtering)

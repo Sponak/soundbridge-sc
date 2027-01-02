@@ -1415,15 +1415,24 @@
     // Auth controls
     $('mOpenLoginWinBtn').addEventListener('click', async () => {
       try {
-        await fetch('/api/sc/login', { method: 'POST' });
-        toast('Окно входа SoundCloud открыто');
+        await fetch('/api/sc/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        toast('Окно входа SoundCloud открыто на ПК');
       } catch {
         toast('Вставь oauth_token ниже для входа');
       }
     });
-    $('mTokenSaveBtn').addEventListener('click', async () => {
-      const tok = ($('mTokenInput').value || '').trim();
-      if (!tok) return toast('Вставь oauth_token');
+    $('mTokenToggleBtn')?.addEventListener('click', () => {
+      const inp = $('mTokenInput');
+      if (inp) inp.type = inp.type === 'password' ? 'text' : 'password';
+    });
+    async function submitMobileTokenLogin() {
+      const inp = $('mTokenInput');
+      if (!inp) return;
+      let tok = (inp.value || '').trim();
+      tok = tok.replace(/^oauth_token\s*=\s*/i, '').replace(/^["']|["']$/g, '').trim();
+      if (tok.length < 10) return toast('Вставь корректный oauth_token из Cookies soundcloud.com');
+      const btn = $('mTokenSaveBtn');
+      if (btn) btn.disabled = true;
       try {
         const res = await fetch('/api/sc/login', {
           method: 'POST',
@@ -1432,17 +1441,26 @@
         });
         const data = await res.json();
         if (res.ok && data.ok) {
-          $('mTokenInput').value = '';
+          inp.value = '';
           toast('✅ Успешный вход в SoundCloud!');
           await loadAppInfoAndUser(true);
           loadLikes(true);
           loadFeed();
           loadRecs();
         } else {
-          toast(data.error || 'Неверный токен');
+          toast(data.error || 'Токен недействителен — проверь, что скопировал oauth_token полностью');
         }
       } catch {
         toast('Ошибка входа');
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+    $('mTokenSaveBtn').addEventListener('click', submitMobileTokenLogin);
+    $('mTokenInput')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitMobileTokenLogin();
       }
     });
     $('mRefreshUserBtn').addEventListener('click', () => {

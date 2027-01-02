@@ -889,20 +889,25 @@ impl SoundCloudClient {
         Err("Не удалось получить client_id SoundCloud".to_string())
     }
 
-    fn auth_headers(&self) -> HeaderMap {
-        let mut h = HeaderMap::new();
-        h.insert(USER_AGENT, HeaderValue::from_static(UA));
-        if let Some(ref tok) = *self.auth_token.lock().unwrap() {
-            if let Ok(val) = HeaderValue::from_str(&format!("OAuth {}", tok)) {
-                h.insert(AUTHORIZATION, val);
-            }
-        }
-        h
+    async fn api_get(&self, path_or_url: &str, params: &[(&str, String)]) -> Result<Value, String> {
+        self.api_get_inner(path_or_url, params, false).await
     }
 
-    async fn api_get(&self, path_or_url: &str, params: &[(&str, String)]) -> Result<Value, String> {
+    async fn api_get_public(&self, path_or_url: &str, params: &[(&str, String)]) -> Result<Value, String> {
+        self.api_get_inner(path_or_url, params, true).await
+    }
+
+    async fn api_get_inner(
+        &self,
+        path_or_url: &str,
+        params: &[(&str, String)],
+        allow_unauth_fallback: bool,
+    ) -> Result<Value, String> {
         let mut cid = self.get_client_id(false).await?;
-        for attempt in 0..2 {
+        let mut omit_auth = false;
+        let max_attempts = if allow_unauth_fallback && self.has_auth() { 3 } else { 2 };
+
+        for attempt in 0..max_attempts {
             let mut u = if path_or_url.starts_with("http") {
                 Url::parse(path_or_url).map_err(|e| e.to_string())?
             } else {
@@ -911,9 +916,10 @@ impl SoundCloudClient {
             };
             {
                 // Replace any stale client_id already present in paginated next_href URLs
+                let param_keys: HashSet<&str> = params.iter().map(|(k, _)| *k).collect();
                 let existing: Vec<(String, String)> = u
                     .query_pairs()
-                    .filter(|(k, _)| k != "client_id")
+                    .filter(|(k, _)| k != "client_id" && !param_keys.contains(k.as_ref()))
                     .map(|(k, v)| (k.into_owned(), v.into_owned()))
                     .collect();
                 let mut pairs = u.query_pairs_mut();
@@ -927,21 +933,36 @@ impl SoundCloudClient {
                 }
             }
 
+            let mut headers = HeaderMap::new();
+            headers.insert(USER_AGENT, HeaderValue::from_static(UA));
+            if !omit_auth {
+                if let Some(ref tok) = *self.auth_token.lock().unwrap() {
+                    if let Ok(val) = HeaderValue::from_str(&format!("OAuth {}", tok)) {
+                        headers.insert(AUTHORIZATION, val);
+                    }
+                }
+            }
+
             let resp = self
                 .http
                 .get(u)
-                .headers(self.auth_headers())
+                .headers(headers)
                 .send()
                 .await
                 .map_err(|e| format!("Ошибка сети SoundCloud: {}", e))?;
 
-            if resp.status().as_u16() == 401 && attempt == 0 {
+            let code = resp.status().as_u16();
+            if code == 401 && attempt == 0 {
                 // Always refresh client_id first (SoundCloud rotates client_id regularly even for logged-in sessions!)
                 cid = self.get_client_id(true).await?;
                 continue;
             }
+            if code == 401 && attempt == 1 && allow_unauth_fallback && !omit_auth && self.has_auth() {
+                // Keep public endpoints (tracks, streams, search) working even if OAuth session expired
+                omit_auth = true;
+                continue;
+            }
             if !resp.status().is_success() {
-                let code = resp.status().as_u16();
                 if code == 401 && self.has_auth() {
                     return Err("Сессия SoundCloud истекла (401) — нажми «Выйти» и войди заново".to_string());
                 }
@@ -1748,7 +1769,7 @@ impl SoundCloudClient {
             }
         }
 
-        let data = self.api_get(&format!("/tracks/{}", sc_id), &[]).await?;
+        let data = self.api_get_public(&format!("/tracks/{}", sc_id), &[]).await?;
         let policy = data.get("policy").and_then(|v| v.as_str()).unwrap_or("");
         let duration_ms = data
             .get("duration")
@@ -1757,6 +1778,11 @@ impl SoundCloudClient {
             .unwrap_or(0);
         let permalink_url = data
             .get("permalink_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let track_auth = data
+            .get("track_authorization")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
@@ -1782,7 +1808,7 @@ impl SoundCloudClient {
             .unwrap_or_default();
 
         // Filter out DRM-encrypted streams (cbc-encrypted-hls / ctr-encrypted-hls)
-        let playable: Vec<&Value> = transcodings
+        let mut playable: Vec<&Value> = transcodings
             .iter()
             .filter(|tr| {
                 let proto = tr
@@ -1795,8 +1821,110 @@ impl SoundCloudClient {
             })
             .collect();
 
-        if playable.is_empty() {
-            return Ok(StreamInfo {
+        // Score transcodings: prefer full (non-snipped), progressive MP3, HLS MP4 (AAC), HLS MP3; avoid ogg/opus
+        playable.sort_by(|a, b| {
+            let score = |tr: &Value| -> i32 {
+                let mut s = 0i32;
+                if tr.get("snipped").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    s -= 120;
+                }
+                let p = tr
+                    .pointer("/format/protocol")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                let m = tr
+                    .pointer("/format/mime_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                if p == "progressive" {
+                    s += 55;
+                } else if p == "hls" {
+                    s += 25;
+                }
+                if m.contains("audio/mp4") {
+                    s += 35;
+                } else if m.contains("audio/mpeg") {
+                    s += 30;
+                } else if m.contains("ogg") || m.contains("opus") {
+                    s -= 25;
+                }
+                s
+            };
+            score(b).cmp(&score(a))
+        });
+
+        let auth_params: Vec<(&str, String)> = if track_auth.is_empty() {
+            Vec::new()
+        } else {
+            vec![("track_authorization", track_auth.clone())]
+        };
+
+        let mut resolved_stream: Option<(String, String, String)> = None;
+        for tr in &playable {
+            let Some(tr_url) = tr.get("url").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let protocol = tr
+                .pointer("/format/protocol")
+                .and_then(|v| v.as_str())
+                .unwrap_or("hls")
+                .to_string();
+            let mime_type = tr
+                .pointer("/format/mime_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("audio/mp4")
+                .to_string();
+
+            if let Ok(resolved) = self.api_get_public(tr_url, &auth_params).await {
+                if let Some(media_url) = resolved
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    resolved_stream = Some((media_url.to_string(), protocol, mime_type));
+                    break;
+                }
+            }
+        }
+
+        // Official free-download fallback when author enabled direct downloads on SoundCloud
+        if resolved_stream.is_none()
+            && data.get("downloadable").and_then(|v| v.as_bool()).unwrap_or(false)
+            && data.get("has_downloads_left").and_then(|v| v.as_bool()).unwrap_or(true)
+        {
+            if let Ok(dl) = self
+                .api_get_public(&format!("/tracks/{}/download", sc_id), &[])
+                .await
+            {
+                if let Some(uri) = dl
+                    .get("redirectUri")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    resolved_stream = Some((
+                        uri.to_string(),
+                        "progressive".to_string(),
+                        "audio/mpeg".to_string(),
+                    ));
+                }
+            }
+        }
+
+        let info = if let Some((media_url, protocol, mime_type)) = resolved_stream {
+            StreamInfo {
+                blocked: false,
+                reason: None,
+                drm_only: false,
+                url: Some(media_url),
+                protocol,
+                mime_type,
+                duration_ms,
+                permalink_url,
+            }
+        } else {
+            StreamInfo {
                 blocked: false,
                 reason: None,
                 drm_only: true,
@@ -1805,64 +1933,7 @@ impl SoundCloudClient {
                 mime_type: String::new(),
                 duration_ms,
                 permalink_url,
-            });
-        }
-
-        // Priority: progressive mp3 -> hls mp4 (AAC) -> hls mpeg -> any other unencrypted
-        let chosen = playable
-            .iter()
-            .find(|tr| {
-                let p = tr.pointer("/format/protocol").and_then(|v| v.as_str()).unwrap_or("");
-                p == "progressive"
-            })
-            .or_else(|| {
-                playable.iter().find(|tr| {
-                    let p = tr.pointer("/format/protocol").and_then(|v| v.as_str()).unwrap_or("");
-                    let m = tr.pointer("/format/mime_type").and_then(|v| v.as_str()).unwrap_or("");
-                    p == "hls" && m.contains("mp4")
-                })
-            })
-            .or_else(|| {
-                playable.iter().find(|tr| {
-                    let p = tr.pointer("/format/protocol").and_then(|v| v.as_str()).unwrap_or("");
-                    let m = tr.pointer("/format/mime_type").and_then(|v| v.as_str()).unwrap_or("");
-                    p == "hls" && m.contains("mpeg")
-                })
-            })
-            .or_else(|| playable.first())
-            .copied()
-            .unwrap();
-
-        let tr_url = chosen
-            .get("url")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "Не найден URL потока".to_string())?;
-        let protocol = chosen
-            .pointer("/format/protocol")
-            .and_then(|v| v.as_str())
-            .unwrap_or("hls")
-            .to_string();
-        let mime_type = chosen
-            .pointer("/format/mime_type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("audio/mp4")
-            .to_string();
-
-        let resolved = self.api_get(tr_url, &[]).await?;
-        let media_url = resolved
-            .get("url")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-
-        let info = StreamInfo {
-            blocked: false,
-            reason: None,
-            drm_only: media_url.is_none(),
-            url: media_url,
-            protocol,
-            mime_type,
-            duration_ms,
-            permalink_url,
+            }
         };
 
         {

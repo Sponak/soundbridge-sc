@@ -268,16 +268,28 @@ impl OfflineManager {
                     .map(|seg_url| {
                         let c = http.clone();
                         async move {
-                            let r = c
-                                .get(&seg_url)
-                                .header(USER_AGENT, UA)
-                                .send()
-                                .await
-                                .map_err(|e| e.to_string())?;
-                            if !r.status().is_success() {
-                                return Err(format!("Ошибка сегмента {}", r.status().as_u16()));
+                            let mut last_err = String::new();
+                            for attempt in 0..2 {
+                                match c.get(&seg_url).header(USER_AGENT, UA).send().await {
+                                    Ok(r) if r.status().is_success() => {
+                                        match r.bytes().await {
+                                            Ok(b) if !b.is_empty() => return Ok(b.to_vec()),
+                                            Ok(_) => last_err = "Пустой сегмент HLS".to_string(),
+                                            Err(e) => last_err = e.to_string(),
+                                        }
+                                    }
+                                    Ok(r) => {
+                                        last_err = format!("Ошибка сегмента {}", r.status().as_u16());
+                                    }
+                                    Err(e) => {
+                                        last_err = e.to_string();
+                                    }
+                                }
+                                if attempt == 0 {
+                                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                                }
                             }
-                            Ok(r.bytes().await.map_err(|e| e.to_string())?.to_vec())
+                            Err(last_err)
                         }
                     })
                     .buffered(6)

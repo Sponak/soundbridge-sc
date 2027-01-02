@@ -454,12 +454,22 @@
           <div class="card-title"><span>👤 Аккаунт SoundCloud</span></div>
           <div id="mUserBox" class="muted" style="margin-bottom:10px;">Проверка входа...</div>
           <div id="mLoginBox" class="hidden">
-            <button class="btn btn-sc" id="mOpenLoginWinBtn" style="width:100%;margin-bottom:10px;">☁️ Войти в SoundCloud</button>
-            <div class="muted" style="margin-bottom:6px;">Или вставь <code>oauth_token</code> из cookie SoundCloud:</div>
-            <div class="row">
-              <input type="password" id="mTokenInput" placeholder="oauth_token..." />
-              <button class="btn btn-sm btn-sc" id="mTokenSaveBtn">Войти</button>
+            <button class="btn btn-sc" id="mOpenLoginWinBtn" style="width:100%;margin-bottom:8px;">☁️ Войти через окно на ПК</button>
+            <div style="font-size:12px;color:var(--muted);line-height:1.45;padding:9px 10px;border-radius:10px;margin-bottom:10px;background:rgba(var(--sc-rgb),0.12);border:1px solid rgba(var(--sc-rgb),0.32);">
+              Вход через <strong>Google</strong>, <strong>регистрация</strong> и обход ошибки <em>«This request didn't pass our check»</em> работают в обычном браузере (Chrome / Firefox / Safari). Если мешает проверка — временно выключи VPN.
             </div>
+            <a class="btn" id="mOpenBrowserLoginLink" href="https://soundcloud.com/signin" target="_blank" rel="noopener" style="width:100%;margin-bottom:10px;">🌐 Открыть SoundCloud в браузере ↗</a>
+            <div class="muted" style="margin-bottom:8px;line-height:1.45;">
+              1. Войди или зарегистрируйся на <b>soundcloud.com</b> в браузере.<br/>
+              2. Скопируй значение cookie <code>oauth_token</code> (на ПК: F12 → Application → Cookies → soundcloud.com).<br/>
+              3. Вставь <code>oauth_token</code> ниже:
+            </div>
+            <div class="row" style="margin-bottom:8px;">
+              <input type="password" id="mTokenInput" placeholder="Вставь oauth_token..." autocomplete="off" spellcheck="false" />
+              <button class="btn btn-sm" id="mTokenToggleBtn" type="button" title="Показать / скрыть">👁</button>
+            </div>
+            <button class="btn btn-sc" id="mTokenSaveBtn" style="width:100%;">✓ Войти по токену</button>
+            <div class="muted" style="font-size:11px;margin-top:7px;">🔒 Токен сохраняется только локально на устройстве.</div>
           </div>
           <div id="mLoggedInActions" class="hidden row">
             <button class="btn btn-sm" id="mRefreshUserBtn" style="flex:1;">↻ Обновить профиль</button>
