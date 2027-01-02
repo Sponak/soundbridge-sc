@@ -352,11 +352,14 @@ final class AppUpdater: ObservableObject {
         if !status.publishedAt.isEmpty {
             UserDefaults.standard.set(status.publishedAt, forKey: "sb_ios_seen_release_ts")
         }
-        if let altUrl = URL(string: "altstore://"), UIApplication.shared.canOpenURL(altUrl) {
+        let target = status.ipaDownloadUrl.isEmpty ? ipaURL : status.ipaDownloadUrl
+        if let encoded = target.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+           let installUrl = URL(string: "altstore://install?url=\(encoded)") {
+            UIApplication.shared.open(installUrl)
+            return
+        }
+        if let altUrl = URL(string: "altstore://") {
             UIApplication.shared.open(altUrl)
-        } else if let encoded = altStoreSourceURL.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-                  let srcUrl = URL(string: "altstore://source?url=\(encoded)") {
-            UIApplication.shared.open(srcUrl)
         }
     }
 
