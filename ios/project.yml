@@ -14,10 +14,9 @@ targets:
       - path: SoundBridge
         excludes:
           - Info.plist
-    info:
-      path: SoundBridge/Info.plist
     settings:
       base:
+        INFOPLIST_FILE: SoundBridge/Info.plist
         PRODUCT_NAME: SoundBridge
         PRODUCT_BUNDLE_IDENTIFIER: com.sponak.soundbridge
         MARKETING_VERSION: "2.0.0"
