@@ -2022,10 +2022,13 @@ async fn api_sc_like(State(ctx): State<Arc<AppContext>>, Json(body): Json<Value>
             .into_response();
     }
 
-    let _ = ctx.tauri_tx.send(TauriAction::OpenSoundCloudTrack {
-        url: permalink.clone(),
-        title,
-    });
+    let local_only = body.get("localOnly").and_then(|v| v.as_bool()).unwrap_or(false);
+    if !local_only {
+        let _ = ctx.tauri_tx.send(TauriAction::OpenSoundCloudTrack {
+            url: permalink.clone(),
+            title,
+        });
+    }
     Json(json!({ "ok": true, "openedWindow": true, "permalinkUrl": permalink })).into_response()
 }
 
@@ -2167,6 +2170,7 @@ async fn api_sc_resolve(State(ctx): State<Arc<AppContext>>, Json(body): Json<Val
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Вставьте ссылку SoundCloud" }))).into_response();
     };
     let play_now = body.get("playNow").and_then(|v| v.as_bool()).unwrap_or(true);
+    let local_only = body.get("localOnly").and_then(|v| v.as_bool()).unwrap_or(false);
     match ctx.sc.resolve_url(url).await {
         Ok(resolved) => {
             let tracks: Vec<Track> = resolved
@@ -2177,7 +2181,9 @@ async fn api_sc_resolve(State(ctx): State<Arc<AppContext>>, Json(body): Json<Val
                 return (StatusCode::NOT_FOUND, Json(json!({ "error": "Треки по этой ссылке не найдены" }))).into_response();
             }
             let cnt = tracks.len();
-            ctx.enqueue_tracks(tracks.clone(), play_now);
+            if !local_only {
+                ctx.enqueue_tracks(tracks.clone(), play_now);
+            }
             Json(json!({
                 "ok": true,
                 "kind": resolved.get("kind"),

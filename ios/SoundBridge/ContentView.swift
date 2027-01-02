@@ -63,7 +63,7 @@ struct ContentView: View {
             }
             .tint(audio.accentColor)
 
-            // Sticky Mini-Player right above TabBar
+            // Floating Mini-Player safely lifted above iOS TabBar (works cleanly on iOS 16–26 Liquid Glass)
             if audio.currentTrack != nil {
                 MiniPlayerBar(
                     audio: audio,
@@ -71,7 +71,7 @@ struct ContentView: View {
                     showEQ: $showEQ,
                     showQueue: $showQueue
                 )
-                .padding(.bottom, 49)
+                .padding(.bottom, 64)
             }
 
             // Toast Overlay
@@ -84,7 +84,7 @@ struct ContentView: View {
                     .background(Color.black.opacity(0.9))
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(audio.accentColor.opacity(0.65), lineWidth: 1))
                     .cornerRadius(10)
-                    .padding(.bottom, audio.currentTrack != nil ? 116 : 64)
+                    .padding(.bottom, audio.currentTrack != nil ? 136 : 74)
                     .transition(.opacity)
             }
         }
@@ -426,15 +426,13 @@ private struct LibraryTab: View {
 
     @State private var segment = 0
     @State private var filterText = ""
-    @State private var hidePlayed = false
     @State private var showFileImporter = false
 
     private var filteredLikes: [SCTrack] {
         let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty { return audio.likes }
         return audio.likes.filter { t in
-            if hidePlayed && shuffleStore.isPlayed(t) { return false }
-            if q.isEmpty { return true }
-            return t.title.lowercased().contains(q) || t.artist.lowercased().contains(q)
+            t.title.lowercased().contains(q) || t.artist.lowercased().contains(q)
         }
     }
 
@@ -522,9 +520,8 @@ private struct LibraryTab: View {
                             LazyVStack(spacing: 8) {
                                 ForEach(filteredLikes) { track in
                                     TrackRowView(track: track, audio: audio) {
-                                        let pool = hidePlayed ? audio.likes.filter { !shuffleStore.isPlayed($0) } : audio.likes
-                                        let start = pool.firstIndex(where: { $0.scId == track.scId }) ?? 0
-                                        audio.playCollection(pool, startIndex: start, title: "Мои любимые")
+                                        let start = audio.likes.firstIndex(where: { $0.scId == track.scId }) ?? 0
+                                        audio.playCollection(audio.likes, startIndex: start, title: "Мои любимые")
                                     }
                                 }
                             }
@@ -907,6 +904,9 @@ private struct SettingsAndPCTab: View {
             }
             .scrollContentBackground(.hidden)
             .background(AppTheme.bg.ignoresSafeArea())
+            .safeAreaInset(edge: .bottom) {
+                Color.clear.frame(height: audio.currentTrack != nil ? 96 : 20)
+            }
             .navigationTitle("Настройки")
         }
     }

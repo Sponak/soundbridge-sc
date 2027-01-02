@@ -78,9 +78,12 @@ struct MiniPlayerBar: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .background(AppTheme.card)
+                .background(AppTheme.card.opacity(0.97))
             }
-            .overlay(Rectangle().frame(height: 1).foregroundColor(AppTheme.border), alignment: .top)
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(audio.accentColor.opacity(0.35), lineWidth: 1))
+            .shadow(color: .black.opacity(0.45), radius: 14, y: 4)
+            .padding(.horizontal, 10)
         }
     }
 }
@@ -156,22 +159,22 @@ struct NowPlayingSheet: View {
                                 .offset(x: artDragX)
                                 .rotationEffect(.degrees(Double(artDragX) / 28.0))
                                 .opacity(max(0.45, 1.0 - Double(abs(artDragX)) / 260.0))
-                                .gesture(
-                                    DragGesture(minimumDistance: 16, coordinateSpace: .local)
+                                .simultaneousGesture(
+                                    DragGesture(minimumDistance: 20, coordinateSpace: .local)
                                         .onChanged { val in
-                                            if abs(val.translation.width) > abs(val.translation.height) {
+                                            if abs(val.translation.width) > abs(val.translation.height) * 1.35 {
                                                 artDragX = max(-150, min(150, val.translation.width))
                                             }
                                         }
                                         .onEnded { val in
                                             let threshold: CGFloat = 72
-                                            if val.translation.width < -threshold {
+                                            if abs(val.translation.width) > abs(val.translation.height) * 1.2 && val.translation.width < -threshold {
                                                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                                                 withAnimation(.easeOut(duration: 0.14)) { artDragX = -220 }
                                                 audio.nextTrack(manual: true)
                                                 artDragX = 120
                                                 withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) { artDragX = 0 }
-                                            } else if val.translation.width > threshold {
+                                            } else if abs(val.translation.width) > abs(val.translation.height) * 1.2 && val.translation.width > threshold {
                                                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                                                 withAnimation(.easeOut(duration: 0.14)) { artDragX = 220 }
                                                 audio.prevTrack()
@@ -344,13 +347,22 @@ struct NowPlayingSheet: View {
                             }
                             .padding(.horizontal, 18)
 
-                            Picker("Вывод звука", selection: $audio.outputTarget) {
-                                Text("🎧 На iPhone").tag(OutputTarget.iphone)
-                                Text("🖥 В наушники ПК").tag(OutputTarget.pcRemote)
+                            if audio.outputTarget == .pcRemote {
+                                Button {
+                                    audio.outputTarget = .iphone
+                                    audio.showToast("🎧 Вывод переключён на iPhone")
+                                } label: {
+                                    Label("Сейчас вывод на ПК — нажми, чтобы вернуть звук на iPhone", systemImage: "iphone")
+                                        .font(.caption.weight(.bold))
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 9)
+                                        .background(Color.orange.opacity(0.22))
+                                        .foregroundColor(.orange)
+                                        .cornerRadius(10)
+                                }
+                                .padding(.horizontal, 20)
                             }
-                            .pickerStyle(.segmented)
-                            .padding(.horizontal, 20)
-                            .padding(.bottom, 16)
+                            Spacer(minLength: 16)
                         } else {
                             Text("Ничего не играет").foregroundColor(.gray).padding(.top, 80)
                         }

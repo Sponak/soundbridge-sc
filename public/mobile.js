@@ -841,7 +841,10 @@
     try {
       const res = await fetch('/api/sc/recs');
       recsCache = await res.json();
-      const pls = recsCache.playlists || recsCache.mixes || [];
+      const shelfItems = Array.isArray(recsCache.shelves)
+        ? recsCache.shelves.flatMap((s) => Array.isArray(s.items) ? s.items : [])
+        : [];
+      const pls = shelfItems.length ? shelfItems : (recsCache.playlists || recsCache.mixes || []);
       renderPlaylists($('mRecsPlaylists'), pls);
     } catch {}
   }
@@ -991,7 +994,7 @@
         const res = await fetch('/api/sc/resolve', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: q }),
+          body: JSON.stringify({ url: q, localOnly: true }),
         });
         const data = await res.json();
         const tracks = data.tracks || (data.track ? [data.track] : []);
@@ -1252,6 +1255,38 @@
     $('npPrev').addEventListener('click', () => playPrev());
     $('npNext').addEventListener('click', () => playNext());
 
+    // Swipe cover left/right to switch tracks on Android / mobile browsers
+    let artStartX = 0;
+    let artStartY = 0;
+    let artSwiping = false;
+    $('npArt').addEventListener('touchstart', (e) => {
+      if (!e.touches || e.touches.length !== 1) return;
+      artStartX = e.touches[0].clientX;
+      artStartY = e.touches[0].clientY;
+      artSwiping = true;
+      $('npArt').style.transition = 'none';
+    }, { passive: true });
+    $('npArt').addEventListener('touchmove', (e) => {
+      if (!artSwiping || !e.touches || e.touches.length !== 1) return;
+      const dx = e.touches[0].clientX - artStartX;
+      const dy = e.touches[0].clientY - artStartY;
+      if (Math.abs(dx) > Math.abs(dy) * 1.2) {
+        const clamped = Math.max(-140, Math.min(140, dx));
+        $('npArt').style.transform = `translateX(${clamped}px) rotate(${clamped / 26}deg)`;
+        $('npArt').style.opacity = String(Math.max(0.5, 1 - Math.abs(clamped) / 240));
+      }
+    }, { passive: true });
+    $('npArt').addEventListener('touchend', (e) => {
+      if (!artSwiping) return;
+      artSwiping = false;
+      const dx = ((e.changedTouches && e.changedTouches[0]) ? e.changedTouches[0].clientX : artStartX) - artStartX;
+      $('npArt').style.transition = 'transform .22s ease, opacity .22s ease';
+      $('npArt').style.transform = '';
+      $('npArt').style.opacity = '';
+      if (dx < -65) playNext();
+      else if (dx > 65) playPrev();
+    }, { passive: true });
+
     $('npShuffle').addEventListener('click', () => {
       appState.shuffle = !appState.shuffle;
       if (appState.shuffle && appState.queue.length > 2) {
@@ -1313,6 +1348,7 @@
             liked: nextLiked,
             permalinkUrl: tr.permalinkUrl || '',
             title: tr.title || '',
+            localOnly: true,
           }),
         });
         const data = await res.json();

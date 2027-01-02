@@ -975,7 +975,7 @@ body:not(.desktop-app) .drawer { top: 52px; }
   padding: 5px 12px; border-radius: 99px; font-size: 12px; font-weight: 600;
   background: var(--bg-elev); color: var(--text-muted); border: 1px solid var(--border);
 }
-.chip:hover { color: #fff; border-color: var(--sc); background: var(--sc-soft); }
+.chip:hover, .chip.active { color: #fff; border-color: var(--sc); background: var(--sc-soft); }
 
 .empty-state { text-align: center; padding: 36px 16px; color: var(--text-muted); font-size: 13.5px; }
 
