@@ -1,0 +1,42 @@
+{
+  "name": "SoundBridge",
+  "identifier": "com.sponak.soundbridge.source",
+  "subtitle": "SoundCloud клиент с Моей волной, Офлайн-кэшем, 10-полосным EQ & Авто-ИИ и FX",
+  "description": "Официальный репозиторий SoundBridge для SideStore / AltStore. Новые версии появляются прямо во вкладке Updates!",
+  "iconURL": "https://raw.githubusercontent.com/Sponak/soundbridge-sc/main/assets/icon.png",
+  "website": "https://github.com/Sponak/soundbridge-sc",
+  "tintColor": "#FF5500",
+  "featuredApps": [
+    "com.sponak.soundbridge"
+  ],
+  "apps": [
+    {
+      "name": "SoundBridge",
+      "bundleIdentifier": "com.sponak.soundbridge",
+      "developerName": "Krigan (@Sponak)",
+      "subtitle": "SoundCloud + Моя волна + Офлайн + EQ & FX",
+      "localizedDescription": "Лёгкий open-source SoundCloud клиент для iPhone:\n• Бесконечные «Моя волна» и «Волна по треку» с выбором настроения\n• Офлайн-режим: скачивание треков и плейлистов в память iPhone (работает без интернета и VPN)\n• Умная перемешка любимых без повторов\n• 10-полосный эквалайзер + локальный FFT «Авто ИИ»\n• Аудио-эффекты FX: Slowed + Reverb, Nightcore, Концертный зал, Underwater, Радио Lo-Fi, скорость и Pitch\n• Синхронизированные тексты песен (Караоке LRCLIB)\n• Статистика Mini-Wrapped, история, таймер сна и RGB-акцент\n• Честный фоновый звук, экран блокировки и AirPods",
+      "iconURL": "https://raw.githubusercontent.com/Sponak/soundbridge-sc/main/assets/icon.png",
+      "tintColor": "#FF5500",
+      "category": "entertainment",
+      "versions": [
+        {
+          "version": "2.0.0",
+          "buildVersion": "2",
+          "date": "2027-01-02T13:01:23Z",
+          "localizedDescription": "Полный паритет с ПК-версией: офлайн-скачивание треков в память iPhone, бесконечные Моя волна и Волна по треку, эффекты FX (Slowed+Reverb, Nightcore, Зал, Underwater, Lo-Fi), караоке-тексты LRCLIB, статистика Mini-Wrapped, RGB-акцент и автообновление.",
+          "downloadURL": "https://github.com/Sponak/soundbridge-sc/releases/download/ios-latest/SoundBridge.ipa",
+          "size": 1099948,
+          "minOSVersion": "16.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSLocalNetworkUsageDescription": "SoundBridge использует локальную сеть для опционального управления воспроизведением на ПК."
+        }
+      }
+    }
+  ],
+  "news": []
+}

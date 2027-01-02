@@ -21,12 +21,15 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Stamp build commit into Info.plist
+      - name: Stamp build commit & build number into Info.plist
         working-directory: ios
         run: |
           SHORT_SHA="${GITHUB_SHA:0:8}"
+          BUILD_NUM="${GITHUB_RUN_NUMBER}"
           /usr/libexec/PlistBuddy -c "Set :SBBuildCommit $SHORT_SHA" SoundBridge/Info.plist
-          echo "Stamped SBBuildCommit=$SHORT_SHA"
+          sed -i '' "s/MARKETING_VERSION: \".*\"/MARKETING_VERSION: \"2.0.$BUILD_NUM\"/" project.yml
+          sed -i '' "s/CURRENT_PROJECT_VERSION: \".*\"/CURRENT_PROJECT_VERSION: \"$BUILD_NUM\"/" project.yml
+          echo "Stamped SBBuildCommit=$SHORT_SHA VERSION=2.0.$BUILD_NUM BUILD_NUM=$BUILD_NUM"
 
       - name: Generate Xcode project
         working-directory: ios
@@ -72,4 +75,34 @@ jobs:
           SHORT_SHA="${GITHUB_SHA:0:8}"
           gh release create ios-latest ios/dist/SoundBridge.ipa \
             --title "SoundBridge iOS (.ipa) — Latest" \
-            --notes "Нативное iOS-приложение **SoundBridge** (build:${SHORT_SHA}): бесконечные «Моя волна» и «Волна по треку», офлайн-скачивание треков в память iPhone (без интернета и VPN), умная перемешка без повторов, 10-полосный EQ + локальный Авто-ИИ + FX (Slowed+Reverb, Nightcore, Зал, Underwater, Lo-Fi), караоке-тексты LRCLIB, статистика Mini-Wrapped, RGB-акцент, таймер сна и обновление в 1 тап через **TrollStore** / SideStore."
+            --notes "Нативное iOS-приложение **SoundBridge** (build:${SHORT_SHA}): бесконечные «Моя волна» и «Волна по треку», офлайн-скачивание треков в память iPhone (без интернета и VPN), умная перемешка без повторов, 10-полосный EQ + локальный Авто-ИИ + FX (Slowed+Reverb, Nightcore, Зал, Underwater, Lo-Fi), караоке-тексты LRCLIB, статистика Mini-Wrapped, RGB-акцент, таймер сна и обновление в 1 тап через **SideStore** / **TrollStore**.
+
+**SideStore Source URL:** \`https://raw.githubusercontent.com/Sponak/soundbridge-sc/main/sidestore-source.json\`"
+
+      - name: Update SideStore source JSON (auto-updates in SideStore)
+        run: |
+          IPA_SIZE=$(stat -f%z ios/dist/SoundBridge.ipa)
+          NOW_ISO=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          BUILD_NUM="${GITHUB_RUN_NUMBER}"
+          SHORT_SHA="${GITHUB_SHA:0:8}"
+          python3 - <<PY
+          import json
+          with open("sidestore-source.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+          v = data["apps"][0]["versions"][0]
+          v["version"] = "2.0.${BUILD_NUM}"
+          v["buildVersion"] = "${BUILD_NUM}"
+          v["date"] = "${NOW_ISO}"
+          v["size"] = ${IPA_SIZE}
+          v["localizedDescription"] = "Обновление SoundBridge (build ${SHORT_SHA}): бесконечные Моя волна и Волна по треку, офлайн-режим, 10-полосный EQ + Авто ИИ + FX, караоке-тексты LRCLIB и статистика."
+          with open("sidestore-source.json", "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add sidestore-source.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update sidestore-source.json for build ${BUILD_NUM} [skip ci]"
+            git push origin main
+          fi

@@ -77,9 +77,10 @@
 
 ## 📱 Listen on Phone (iPhone & Android)
 
-- **iPhone & Android (PWA via PC / Tailscale):** Open **📲 Remote (QR)** in SoundBridge → **Listen on Phone** → scan the QR code. Add to Home Screen in Safari or install in Chrome; works away from home via free **Tailscale**.
+- **iPhone Standalone (No PC):** Native **[SoundBridge.ipa](https://github.com/Sponak/soundbridge-sc/releases/tag/ios-latest)** — step-by-step setup & Wi-Fi auto-refresh guide for **SideStore** / **TrollStore**: **[📖 iPhone Install Guide](docs/IOS_INSTALL.md)**
+  - **SideStore Source URL:** `https://raw.githubusercontent.com/Sponak/soundbridge-sc/main/sidestore-source.json`
 - **Android Standalone (No PC):** Download **[SoundBridge-Android.apk](https://github.com/Sponak/soundbridge-sc/releases/tag/android-latest)** (built automatically via GitHub Actions on Rust + Tauri v2).
-- **iPhone Standalone (No PC):** Native **[SoundBridge.ipa](https://github.com/Sponak/soundbridge-sc/releases/tag/ios-latest)** (install via free SideStore / Sideloadly).
+- **iPhone & Android (PWA via PC / Tailscale):** Open **📲 Remote (QR)** in SoundBridge → **Listen on Phone** → scan the QR code. Add to Home Screen in Safari or install in Chrome; works away from home via free **Tailscale**.
 
 ---
 
