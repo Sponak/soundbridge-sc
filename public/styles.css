@@ -81,7 +81,7 @@ body.desktop-app .app-frame {
   padding: 0 18px;
   flex-shrink: 0;
   position: relative;
-  z-index: 80;
+  z-index: 85;
 }
 
 .sc-logo {
@@ -201,8 +201,25 @@ body.desktop-app .app-frame {
   border-radius: 12px;
   padding: 6px;
   box-shadow: 0 14px 38px rgba(0, 0, 0, 0.68);
-  z-index: 120;
+  z-index: 150;
   display: flex; flex-direction: column; gap: 2px;
+}
+.pm-item.pm-donate {
+  color: #e9d5ff;
+}
+.pm-item.pm-donate:hover {
+  background: rgba(168, 85, 247, 0.18);
+  color: #fff;
+}
+.btn-donate {
+  background: linear-gradient(135deg, rgba(168, 85, 247, 0.28), rgba(236, 72, 153, 0.24));
+  border-color: rgba(192, 132, 252, 0.55);
+  color: #fff;
+  font-weight: 700;
+}
+.btn-donate:hover {
+  background: linear-gradient(135deg, rgba(168, 85, 247, 0.44), rgba(236, 72, 153, 0.36));
+  border-color: #c084fc;
 }
 .pm-item {
   width: 100%;

@@ -2397,6 +2397,13 @@
     openExternalSafe('https://github.com/kirillagut666/soundbridge-sc');
     toast('Спасибо за ⭐ на GitHub! Это помогает развивать SoundBridge ♥', 'ok');
   });
+  const openDonatePage = () => {
+    closeProfileMenu();
+    openExternalSafe('https://www.donationalerts.com/r/soundbridge');
+    toast('Спасибо за поддержку SoundBridge! 💜', 'ok');
+  };
+  $('openDonateBtn')?.addEventListener('click', openDonatePage);
+  $('devDonateBtn')?.addEventListener('click', openDonatePage);
   $('openDevBtn')?.addEventListener('click', () => { closeProfileMenu(); openDrawer('drawer-dev'); });
 
   // ---------- Rare GitHub Star Rating Prompt ----------

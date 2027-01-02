@@ -1,7 +1,7 @@
 # 🎧 SoundBridge v2 — SoundCloud Desktop Mod (Rust + Tauri v2)
 
 > **Создатель / Автор:** **Krigan** ([Sponak](https://github.com/Sponak))  
-> **Лицензия:** [MIT](LICENSE)
+> **Лицензия:** [MIT](LICENSE) · **Поддержать проект:** [💜 DonationAlerts](https://www.donationalerts.com/r/soundbridge)
 
 Лёгкий тёмный десктоп-клиент (мод) для **SoundCloud** на Windows, переписанный на **Rust + Tauri v2** (без Electron, без встроенного Chromium и без Node.js!): офлайн-режим, мини-виджет поверх всех окон, умная перемешка без повторов, 10-полосный эквалайзер со встроенным локальным Авто-ИИ, пульт с телефона по Wi-Fi и Bluetooth-приёмник звука с телефона в наушники ПК.
 
