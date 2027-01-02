@@ -21,11 +21,34 @@ final class AudioEngineManager: ObservableObject {
     @Published var repeatMode: RepeatMode = .off
     @Published var toastMessage: String? = nil
 
+    // Infinite Waves State
+    @Published var waveMode: WaveMode = .discovery {
+        didSet { UserDefaults.standard.set(waveMode.rawValue, forKey: "sb_wave_mode") }
+    }
+    @Published var waveMood: WaveMood = .all {
+        didSet { UserDefaults.standard.set(waveMood.rawValue, forKey: "sb_wave_mood") }
+    }
+    @Published var activeWaveKind: ActiveWaveKind = .none
+    @Published var isStartingWave: Bool = false
+
+    // Accent Color (synced across whole iOS UI)
+    @Published var accentHex: String = "#ff5500" {
+        didSet { UserDefaults.standard.set(accentHex, forKey: "sb_accent_hex") }
+    }
+    var accentColor: Color { Color(hex: accentHex) }
+
+    // Sleep Timer
+    @Published var sleepTimerEnd: Date? = nil
+    @Published var sleepMinutesRemaining: Int = 0
+
+    // Fallback WebView track for honest SoundCloud like when API returns 403/DataDome
+    @Published var pendingLikeWebTrack: SCTrack? = nil
+
     // Output mode: iPhone native vs PC SoundBridge Remote
     @Published var outputTarget: OutputTarget = .iphone {
         didSet { UserDefaults.standard.set(outputTarget.rawValue, forKey: "sb_output_target") }
     }
-    @Published var pcHost: String = "http://192.168.31.29:3456" {
+    @Published var pcHost: String = "http://192.168.1.100:3456" {
         didSet { UserDefaults.standard.set(pcHost, forKey: "sb_pc_host") }
     }
 
@@ -42,24 +65,31 @@ final class AudioEngineManager: ObservableObject {
     // 10-Band Equalizer & Local Auto-AI State
     static let eqFreqs: [Float] = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
     static let eqLabels: [String] = ["32", "64", "125", "250", "500", "1K", "2K", "4K", "8K", "16K"]
-    @Published var eqEnabled: Bool = true
+    @Published var eqEnabled: Bool = false
     @Published var eqPreset: EQPresetKey = .auto
     @Published var eqBands: [Float] = Array(repeating: 0, count: 10)
-    @Published var aiSummary: String = "Включи трек — ИИ подстроит эквалайзер автоматически."
+    @Published var aiSummary: String = "Эквалайзер выключен. Включи его для пресетов или Авто ИИ."
     @Published var aiZoneSub: Double = 0.15
     @Published var aiZoneLow: Double = 0.15
     @Published var aiZoneMid: Double = 0.15
     @Published var aiZoneHigh: Double = 0.15
+
+    // Native Audio FX State (Slowed + Reverb, Nightcore, Hall, Underwater, Lo-Fi, Speed & Pitch)
+    @Published var fxPreset: FXPresetKey = .none
+    @Published var playbackSpeed: Float = 1.0
+    @Published var pitchCents: Float = 0.0
 
     var currentTrack: SCTrack? {
         guard currentIndex >= 0 && currentIndex < queue.count else { return nil }
         return queue[currentIndex]
     }
 
-    // Private audio engine objects
+    // Private audio engine objects: playerNode -> timePitchNode -> eqNode -> reverbNode -> mainMixerNode
     private let engine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
+    private let timePitchNode = AVAudioUnitTimePitch()
     private let eqNode = AVAudioUnitEQ(numberOfBands: 10)
+    private let reverbNode = AVAudioUnitReverb()
     private var currentAudioFile: AVAudioFile?
     private var fileSampleRate: Double = 44100
     private var fileLengthFrames: AVAudioFramePosition = 0
@@ -76,6 +106,8 @@ final class AudioEngineManager: ObservableObject {
     private var consecutiveSkips = 0
     private var cachedArtworkImage: UIImage?
     private var cachedArtworkTrackId: String?
+    private var isExtendingWave = false
+    private var prefetchedTrackId: String?
 
     // Auto-AI spectrum tracking
     private var aiBaseBands: [Float] = Array(repeating: 0, count: 10)
@@ -87,21 +119,33 @@ final class AudioEngineManager: ObservableObject {
     private var aiAvgHigh: Float = 0
     private var aiLastUpdate: Date = .distantPast
 
+    private var sessionFileURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("sb_last_session.json")
+    }
+
     private init() {
-        if let savedTarget = UserDefaults.standard.string(forKey: "sb_output_target"),
+        let d = UserDefaults.standard
+        if let savedTarget = d.string(forKey: "sb_output_target"),
            let t = OutputTarget(rawValue: savedTarget) { outputTarget = t }
-        if let savedHost = UserDefaults.standard.string(forKey: "sb_pc_host"), !savedHost.isEmpty {
+        if let savedHost = d.string(forKey: "sb_pc_host"), !savedHost.isEmpty {
             pcHost = savedHost
         }
+        if let wm = d.string(forKey: "sb_wave_mode"), let m = WaveMode(rawValue: wm) { waveMode = m }
+        if let md = d.string(forKey: "sb_wave_mood"), let m = WaveMood(rawValue: md) { waveMood = m }
+        if let hex = d.string(forKey: "sb_accent_hex"), hex.count == 7 { accentHex = hex }
+
         loadSavedEQ()
         setupAudioSession()
         setupEngine()
         setupRemoteCommands()
         loadLocalFiles()
+        restoreLastSession()
         startProgressTimer()
 
         Task {
             await refreshAccountAndFeeds()
+            await AppUpdater.shared.checkForUpdates(manual: false)
         }
     }
 
@@ -113,6 +157,33 @@ final class AudioEngineManager: ObservableObject {
             try? await Task.sleep(nanoseconds: 2_800_000_000)
             if self.toastMessage == msg { self.toastMessage = nil }
         }
+    }
+
+    // MARK: - Session Persistence (Restores Last Track Paused)
+
+    func persistSession() {
+        guard !queue.isEmpty && currentIndex >= 0 else {
+            try? FileManager.default.removeItem(at: sessionFileURL)
+            return
+        }
+        let limited = Array(queue.prefix(160))
+        let safeIdx = min(currentIndex, max(0, limited.count - 1))
+        let sess = SavedSession(queue: limited, currentIndex: safeIdx, queueTitle: queueTitle)
+        if let data = try? JSONEncoder().encode(sess) {
+            try? data.write(to: sessionFileURL, options: .atomic)
+        }
+    }
+
+    private func restoreLastSession() {
+        guard let data = try? Data(contentsOf: sessionFileURL),
+              let sess = try? JSONDecoder().decode(SavedSession.self, from: data),
+              !sess.queue.isEmpty,
+              sess.currentIndex >= 0 && sess.currentIndex < sess.queue.count else { return }
+        queue = sess.queue
+        originalQueueOrder = sess.queue
+        currentIndex = sess.currentIndex
+        queueTitle = sess.queueTitle
+        duration = sess.queue[sess.currentIndex].durationSec
     }
 
     // MARK: - Audio Session, Engine & Lock Screen
@@ -140,11 +211,21 @@ final class AudioEngineManager: ObservableObject {
             band.bypass = false
         }
 
+        reverbNode.loadFactoryPreset(.largeHall2)
+        reverbNode.wetDryMix = 0
+
         engine.attach(playerNode)
+        engine.attach(timePitchNode)
         engine.attach(eqNode)
-        engine.connect(playerNode, to: eqNode, format: nil)
-        engine.connect(eqNode, to: engine.mainMixerNode, format: nil)
+        engine.attach(reverbNode)
+
+        engine.connect(playerNode, to: timePitchNode, format: nil)
+        engine.connect(timePitchNode, to: eqNode, format: nil)
+        engine.connect(eqNode, to: reverbNode, format: nil)
+        engine.connect(reverbNode, to: engine.mainMixerNode, format: nil)
+
         applyEQToNode()
+        applyFXToNode()
 
         // Install real-time FFT tap on mainMixerNode for Auto-AI EQ!
         let mixerFormat = engine.mainMixerNode.outputFormat(forBus: 0)
@@ -192,11 +273,19 @@ final class AudioEngineManager: ObservableObject {
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: track.title,
             MPMediaItemPropertyArtist: track.artist,
+            MPMediaItemPropertyAlbumTitle: queueTitle.isEmpty ? "SoundBridge" : queueTitle,
             MPMediaItemPropertyPlaybackDuration: duration > 0 ? duration : track.durationSec,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: position,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(playbackSpeed) : 0.0,
         ]
         if let img = cachedArtworkImage, cachedArtworkTrackId == track.uid {
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
+        } else if !track.scId.isEmpty,
+                  let localArt = OfflineStore.shared.artworkURL(for: track.scId),
+                  let data = try? Data(contentsOf: localArt),
+                  let img = UIImage(data: data) {
+            cachedArtworkImage = img
+            cachedArtworkTrackId = track.uid
             info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
         } else if let artStr = track.artworkUrl, let artUrl = URL(string: artStr) {
             let uid = track.uid
@@ -228,6 +317,13 @@ final class AudioEngineManager: ObservableObject {
         let recs = await recsTask
         recShelves = recs.shelves
         waveTracks = recs.waveTracks
+    }
+
+    func refreshLikesAfterWebView() async {
+        if let loadedLikes = try? await SoundCloudAPI.shared.getMyLikes(force: true) {
+            likes = loadedLikes
+            likedIds = Set(loadedLikes.map { $0.scId })
+        }
     }
 
     func handleLoginToken(_ token: String) async {
@@ -266,7 +362,95 @@ final class AudioEngineManager: ObservableObject {
             if nextLiked { likedIds.insert(track.scId) } else { likedIds.remove(track.scId) }
             showToast(nextLiked ? "♥ Добавлено в любимые" : "Убрано из любимых")
         } catch {
-            showToast("Ошибка лайка: \(error.localizedDescription)")
+            // Honest fallback: SoundCloud api-v2 often returns 403/DataDome on likes -> open real track page in logged-in WebView!
+            if !track.permalinkUrl.isEmpty {
+                pendingLikeWebTrack = track
+                showToast("Нажми ♥ на странице SoundCloud — синхронизируется само")
+            } else {
+                showToast("Ошибка лайка: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    // MARK: - Infinite My Wave & Track Wave
+
+    func startMyWave() {
+        guard !isStartingWave else { return }
+        isStartingWave = true
+        showToast("🌊 Запускаю Мою волну...")
+        Task {
+            defer { isStartingWave = false }
+            do {
+                let tracks = try await SoundCloudAPI.shared.generateMyWave(mode: waveMode, mood: waveMood)
+                guard !tracks.isEmpty else {
+                    showToast("Не удалось собрать волну — проверь связь")
+                    return
+                }
+                activeWaveKind = .myWave
+                replaceQueueAndPlay(tracks, startIndex: 0, title: "🌊 Моя волна (\(waveMood.title))", forceShuffle: false)
+                showToast("🌊 Моя волна: \(tracks.count) треков")
+            } catch {
+                showToast("Ошибка волны: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func startTrackWave(_ track: SCTrack) {
+        guard track.source == .soundcloud && !track.scId.isEmpty else {
+            showToast("Волна по треку работает для треков SoundCloud")
+            return
+        }
+        showToast("🌊 Волна по треку: \(track.title)")
+        Task {
+            let tracks = await SoundCloudAPI.shared.generateTrackWave(seed: track, includeSeed: true)
+            guard !tracks.isEmpty else {
+                showToast("Не удалось найти похожие треки")
+                return
+            }
+            activeWaveKind = .trackWave(track)
+            replaceQueueAndPlay(tracks, startIndex: 0, title: "🌊 Волна: \(track.title)", forceShuffle: false)
+        }
+    }
+
+    private func extendWaveIfNeeded() {
+        guard activeWaveKind != .none, !isExtendingWave else { return }
+        let remaining = queue.count - 1 - currentIndex
+        guard remaining <= 5 else { return }
+
+        isExtendingWave = true
+        let kind = activeWaveKind
+        let existingIds = Set(queue.map { $0.scId })
+        let wMode = waveMode
+        let wMood = waveMood
+
+        Task {
+            defer { isExtendingWave = false }
+            var more: [SCTrack] = []
+            switch kind {
+            case .none: return
+            case .myWave:
+                more = (try? await SoundCloudAPI.shared.generateMyWave(mode: wMode, mood: wMood, excludeIds: existingIds)) ?? []
+            case .trackWave(let seed):
+                let anchor = queue.last ?? seed
+                more = await SoundCloudAPI.shared.generateTrackWave(seed: anchor, includeSeed: false, excludeIds: existingIds)
+            }
+
+            guard activeWaveKind == kind, !more.isEmpty else { return }
+            let fresh = more.map { t -> SCTrack in
+                var copy = t
+                copy.uid = "sc-\(t.scId)-\(UUID().uuidString.prefix(6))"
+                return copy
+            }
+            queue.append(contentsOf: fresh)
+            originalQueueOrder.append(contentsOf: fresh)
+
+            // Trim queue head beyond 220 tracks to keep RAM lean
+            if queue.count > 220 && currentIndex > 60 {
+                let cut = currentIndex - 20
+                queue.removeFirst(cut)
+                currentIndex -= cut
+            }
+            persistSession()
         }
     }
 
@@ -282,6 +466,7 @@ final class AudioEngineManager: ObservableObject {
             return
         }
         consecutiveSkips = 0
+        activeWaveKind = .none
         if includePlayed {
             let shuffled = SmartShuffleStore.shared.fisherYates(likes)
             replaceQueueAndPlay(shuffled, startIndex: 0, title: "Все любимые (Умная перемешка)", forceShuffle: true)
@@ -302,6 +487,7 @@ final class AudioEngineManager: ObservableObject {
             return
         }
         consecutiveSkips = 0
+        activeWaveKind = .none
         if smartShuffle {
             let shuffled = SmartShuffleStore.shared.fisherYates(tracks)
             replaceQueueAndPlay(shuffled, startIndex: 0, title: title, forceShuffle: true)
@@ -333,10 +519,11 @@ final class AudioEngineManager: ObservableObject {
             queue = fresh
             currentIndex = safeStart
         }
+        persistSession()
         loadCurrentTrack(autoplay: true)
     }
 
-    func addToQueue(_ track: SCTrack, playNow: Bool = false) {
+    func addToQueue(_ track: SCTrack, playNow: Bool = false, playNext: Bool = false) {
         if outputTarget == .pcRemote {
             Task { await sendPCRemotePlayTrack(track) }
             return
@@ -347,15 +534,26 @@ final class AudioEngineManager: ObservableObject {
             queue = [copy]
             originalQueueOrder = [copy]
             currentIndex = 0
+            persistSession()
             loadCurrentTrack(autoplay: true)
         } else if playNow {
             let ins = currentIndex + 1
             queue.insert(copy, at: ins)
+            originalQueueOrder.append(copy)
             currentIndex = ins
+            persistSession()
             loadCurrentTrack(autoplay: true)
+        } else if playNext {
+            let ins = min(currentIndex + 1, queue.count)
+            queue.insert(copy, at: ins)
+            originalQueueOrder.append(copy)
+            persistSession()
+            showToast("Следующим: \(track.title)")
         } else {
             queue.append(copy)
-            showToast("В очереди: \(track.title)")
+            originalQueueOrder.append(copy)
+            persistSession()
+            showToast("В конец очереди: \(track.title)")
         }
     }
 
@@ -382,12 +580,15 @@ final class AudioEngineManager: ObservableObject {
                 currentIndex = idx
             }
         }
+        persistSession()
     }
 
     func removeTrack(at index: Int) {
         guard index >= 0 && index < queue.count else { return }
+        let removedUid = queue[index].uid
         let removingCur = (index == currentIndex)
         queue.remove(at: index)
+        originalQueueOrder.removeAll { $0.uid == removedUid }
         if queue.isEmpty {
             stopAllPlayback()
             currentIndex = -1
@@ -397,6 +598,7 @@ final class AudioEngineManager: ObservableObject {
             if currentIndex >= queue.count { currentIndex = 0 }
             loadCurrentTrack(autoplay: isPlaying)
         }
+        persistSession()
     }
 
     func clearQueue() {
@@ -405,16 +607,40 @@ final class AudioEngineManager: ObservableObject {
         originalQueueOrder = []
         queueTitle = ""
         currentIndex = -1
+        activeWaveKind = .none
+        persistSession()
     }
 
     func playIndex(_ index: Int) {
         guard index >= 0 && index < queue.count else { return }
         consecutiveSkips = 0
         currentIndex = index
+        persistSession()
         loadCurrentTrack(autoplay: true)
     }
 
-    // MARK: - Playback Transport (Strict Queue Order!)
+    // MARK: - Sleep Timer
+
+    func setSleepTimer(minutes: Int) {
+        if minutes <= 0 {
+            sleepTimerEnd = nil
+            sleepMinutesRemaining = 0
+            showToast("Таймер сна выключен")
+            return
+        }
+        sleepTimerEnd = Date().addingTimeInterval(Double(minutes * 60))
+        sleepMinutesRemaining = minutes
+        showToast("😴 Таймер сна: \(minutes) мин")
+    }
+
+    func cycleSleepTimer() {
+        let steps = [0, 15, 30, 45, 60]
+        let cur = sleepMinutesRemaining
+        let next = steps.first { $0 > cur } ?? 0
+        setSleepTimer(minutes: next)
+    }
+
+    // MARK: - Playback Transport
 
     func togglePlayPause() {
         if outputTarget == .pcRemote {
@@ -435,8 +661,12 @@ final class AudioEngineManager: ObservableObject {
             loadCurrentTrack(autoplay: true)
             return
         }
+        if !usingAVPlayer && currentAudioFile == nil {
+            loadCurrentTrack(autoplay: true)
+            return
+        }
         if usingAVPlayer {
-            avPlayer?.play()
+            avPlayer?.rate = playbackSpeed
             isPlaying = true
         } else {
             do {
@@ -500,6 +730,7 @@ final class AudioEngineManager: ObservableObject {
             }
         }
         currentIndex = nextIdx
+        persistSession()
         loadCurrentTrack(autoplay: true)
     }
 
@@ -516,6 +747,7 @@ final class AudioEngineManager: ObservableObject {
         }
         let prevIdx = currentIndex <= 0 ? queue.count - 1 : currentIndex - 1
         currentIndex = prevIdx
+        persistSession()
         loadCurrentTrack(autoplay: true)
     }
 
@@ -531,7 +763,20 @@ final class AudioEngineManager: ObservableObject {
         updateNowPlayingInfo()
     }
 
-    // MARK: - Track Loading (AVAudioEngine + 10-Band EQ + AVPlayer Fallback)
+    // MARK: - Track Loading (Offline First -> Local -> SoundCloud + Prefetch)
+
+    private func prefetchNextTrack() {
+        let nextIdx = currentIndex + 1
+        guard nextIdx >= 0 && nextIdx < queue.count else { return }
+        let next = queue[nextIdx]
+        guard next.source == .soundcloud && !next.scId.isEmpty else { return }
+        guard !OfflineStore.shared.isOffline(next.scId) else { return }
+        guard prefetchedTrackId != next.scId else { return }
+        prefetchedTrackId = next.scId
+        Task.detached(priority: .utility) {
+            _ = try? await SoundCloudAPI.shared.resolvePlayableAudio(for: next)
+        }
+    }
 
     private func stopAllPlayback() {
         loadTask?.cancel()
@@ -569,6 +814,7 @@ final class AudioEngineManager: ObservableObject {
         isLoadingTrack = true
         resetAIForTrack(track)
         updateNowPlayingInfo()
+        extendWaveIfNeeded()
 
         let expectedUid = track.uid
         loadTask = Task {
@@ -578,9 +824,25 @@ final class AudioEngineManager: ObservableObject {
                     try startLocalEngineFile(fileUrl, autoplay: autoplay)
                     isLoadingTrack = false
                     consecutiveSkips = 0
+                    StatsStore.shared.recordPlay(track)
                     return
                 }
 
+                // 1. Instant Offline Playback (works with zero internet & no VPN!)
+                if !track.scId.isEmpty, let offlineUrl = OfflineStore.shared.audioURL(for: track.scId) {
+                    do {
+                        try startLocalEngineFile(offlineUrl, autoplay: autoplay)
+                    } catch {
+                        startAVPlayer(url: offlineUrl, autoplay: autoplay)
+                    }
+                    isLoadingTrack = false
+                    consecutiveSkips = 0
+                    StatsStore.shared.recordPlay(track)
+                    prefetchNextTrack()
+                    return
+                }
+
+                // 2. Online SoundCloud stream resolution
                 let resolved = try await SoundCloudAPI.shared.resolvePlayableAudio(for: track)
                 guard !Task.isCancelled, self.currentTrack?.uid == expectedUid else { return }
 
@@ -599,19 +861,20 @@ final class AudioEngineManager: ObservableObject {
                 case .localAudioFile(let localUrl):
                     do {
                         try startLocalEngineFile(localUrl, autoplay: autoplay)
-                        isLoadingTrack = false
-                        consecutiveSkips = 0
                     } catch {
-                        // Fallback to AVPlayer on the local file
                         startAVPlayer(url: localUrl, autoplay: autoplay)
-                        isLoadingTrack = false
-                        consecutiveSkips = 0
                     }
+                    isLoadingTrack = false
+                    consecutiveSkips = 0
+                    StatsStore.shared.recordPlay(track)
+                    prefetchNextTrack()
 
                 case .hlsStreamURL(let streamUrl):
                     startAVPlayer(url: streamUrl, autoplay: autoplay)
                     isLoadingTrack = false
                     consecutiveSkips = 0
+                    StatsStore.shared.recordPlay(track)
+                    prefetchNextTrack()
                 }
             } catch {
                 guard !Task.isCancelled, self.currentTrack?.uid == expectedUid else { return }
@@ -629,10 +892,10 @@ final class AudioEngineManager: ObservableObject {
         duration = Double(fileLengthFrames) / max(1, fileSampleRate)
         usingAVPlayer = false
 
-        // Reconnect playerNode with this file's native format so pitch/speed are always exact
         engine.disconnectNodeOutput(playerNode)
-        engine.connect(playerNode, to: eqNode, format: file.processingFormat)
+        engine.connect(playerNode, to: timePitchNode, format: file.processingFormat)
         applyEQToNode()
+        applyFXToNode()
 
         if !engine.isRunning { try engine.start() }
         scheduleFileFromFrame(file, startFrame: 0, autoPlay: autoplay)
@@ -677,7 +940,7 @@ final class AudioEngineManager: ObservableObject {
             Task { @MainActor in self?.nextTrack(manual: false) }
         }
         if autoplay {
-            player.play()
+            player.rate = playbackSpeed
             isPlaying = true
         }
         updateNowPlayingInfo()
@@ -690,7 +953,22 @@ final class AudioEngineManager: ObservableObject {
     }
 
     private func tickProgress() {
+        // Sleep timer countdown
+        if let end = sleepTimerEnd {
+            let left = end.timeIntervalSinceNow
+            if left <= 0 {
+                sleepTimerEnd = nil
+                sleepMinutesRemaining = 0
+                if isPlaying { pause() }
+                showToast("😴 Таймер сна остановил музыку")
+            } else {
+                sleepMinutesRemaining = max(1, Int(ceil(left / 60.0)))
+            }
+        }
+
         guard isPlaying && !isLoadingTrack else { return }
+        StatsStore.shared.addListeningSeconds(0.4)
+
         if usingAVPlayer, let p = avPlayer {
             let cur = p.currentTime().seconds
             if cur.isFinite && cur >= 0 { position = cur }
@@ -708,6 +986,74 @@ final class AudioEngineManager: ObservableObject {
                 markedCurrentPlayed = true
                 SmartShuffleStore.shared.markPlayed(cur)
             }
+        }
+    }
+
+    // MARK: - Native Audio FX (Slowed + Reverb, Nightcore, Hall, Underwater, Lo-Fi, Speed & Pitch)
+
+    func selectFXPreset(_ preset: FXPresetKey) {
+        fxPreset = preset
+        switch preset {
+        case .none:
+            playbackSpeed = 1.0
+            pitchCents = 0
+        case .slowed:
+            playbackSpeed = 0.84
+            pitchCents = -260
+        case .nightcore:
+            playbackSpeed = 1.22
+            pitchCents = 300
+        case .hall:
+            playbackSpeed = 1.0
+            pitchCents = 0
+        case .underwater:
+            playbackSpeed = 0.96
+            pitchCents = 0
+        case .lofi:
+            playbackSpeed = 0.97
+            pitchCents = 0
+        }
+        applyFXToNode()
+        applyEQToNode()
+        updateNowPlayingInfo()
+    }
+
+    func setSpeed(_ speed: Float) {
+        playbackSpeed = max(0.5, min(2.0, speed))
+        if fxPreset == .slowed || fxPreset == .nightcore { fxPreset = .none }
+        applyFXToNode()
+        updateNowPlayingInfo()
+    }
+
+    func setPitch(_ cents: Float) {
+        pitchCents = max(-600, min(600, cents))
+        if fxPreset == .slowed || fxPreset == .nightcore { fxPreset = .none }
+        applyFXToNode()
+    }
+
+    func applyFXToNode() {
+        timePitchNode.rate = max(0.5, min(2.0, playbackSpeed))
+        timePitchNode.pitch = max(-600, min(600, pitchCents))
+
+        switch fxPreset {
+        case .none, .nightcore:
+            reverbNode.wetDryMix = 0
+        case .slowed:
+            reverbNode.loadFactoryPreset(.largeHall2)
+            reverbNode.wetDryMix = 36
+        case .hall:
+            reverbNode.loadFactoryPreset(.cathedral)
+            reverbNode.wetDryMix = 42
+        case .underwater:
+            reverbNode.loadFactoryPreset(.mediumRoom)
+            reverbNode.wetDryMix = 24
+        case .lofi:
+            reverbNode.loadFactoryPreset(.smallRoom)
+            reverbNode.wetDryMix = 14
+        }
+
+        if usingAVPlayer, isPlaying {
+            avPlayer?.rate = playbackSpeed
         }
     }
 
@@ -730,15 +1076,25 @@ final class AudioEngineManager: ObservableObject {
     }
 
     func applyEQToNode() {
+        let fxShaping: [Float]
+        switch fxPreset {
+        case .underwater:
+            fxShaping = [3, 2, 1, -2, -6, -11, -12, -12, -12, -12]
+        case .lofi:
+            fxShaping = [-10, -7, -2, 2, 4, 4, 1, -5, -9, -12]
+        default:
+            fxShaping = Array(repeating: 0, count: 10)
+        }
+
         let active = eqEnabled
         var maxBoost: Float = 0
         for i in 0..<10 {
-            let g = active ? max(-12, min(12, eqBands[i])) : 0
+            let base = active ? eqBands[i] : 0
+            let g = max(-12, min(12, base + fxShaping[i]))
             eqNode.bands[i].gain = g
             if g > maxBoost { maxBoost = g }
         }
-        // Soft headroom protection prevents headphone clipping when bass/highs are boosted
-        eqNode.globalGain = active ? max(-6.0, -(maxBoost * 0.38)) : 0
+        eqNode.globalGain = (active || fxPreset != .none) ? max(-6.0, -(maxBoost * 0.38)) : 0
     }
 
     func selectEQPreset(_ preset: EQPresetKey) {
@@ -768,15 +1124,24 @@ final class AudioEngineManager: ObservableObject {
 
     func toggleEQEnabled(_ enabled: Bool) {
         eqEnabled = enabled
+        if !enabled {
+            aiSummary = "Эквалайзер выключен."
+        } else if eqPreset == .auto {
+            resetAIForTrack(currentTrack)
+        }
         applyEQToNode()
         persistEQ()
     }
 
     func resetEQ() {
-        eqEnabled = true
+        eqEnabled = false
         eqPreset = .flat
         eqBands = Array(repeating: 0, count: 10)
+        fxPreset = .none
+        playbackSpeed = 1.0
+        pitchCents = 0
         applyEQToNode()
+        applyFXToNode()
         persistEQ()
     }
 

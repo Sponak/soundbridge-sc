@@ -1,15 +1,19 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct ContentView: View {
     @ObservedObject var audio = AudioEngineManager.shared
     @ObservedObject var shuffleStore = SmartShuffleStore.shared
+    @ObservedObject var offline = OfflineStore.shared
+    @ObservedObject var updater = AppUpdater.shared
 
     @State private var selectedTab: Int = 0
     @State private var showLogin = false
     @State private var showNowPlaying = false
     @State private var showEQ = false
     @State private var showQueue = false
+    @State private var showStats = false
     @State private var showLogoutConfirm = false
     @State private var openedPlaylist: SCPlaylist? = nil
     @State private var openedPlaylistTracks: [SCTrack] = []
@@ -20,10 +24,11 @@ struct ContentView: View {
             TabView(selection: $selectedTab) {
                 HomeRecsTab(
                     audio: audio,
+                    updater: updater,
                     showLogin: $showLogin,
                     onOpenPlaylist: openPlaylist
                 )
-                .tabItem { Label("Главная", systemImage: "house.fill") }
+                .tabItem { Label("Волна", systemImage: "water.waves") }
                 .tag(0)
 
                 FeedTab(audio: audio, showLogin: $showLogin)
@@ -33,6 +38,7 @@ struct ContentView: View {
                 LibraryTab(
                     audio: audio,
                     shuffleStore: shuffleStore,
+                    offline: offline,
                     showLogin: $showLogin,
                     onOpenPlaylist: openPlaylist
                 )
@@ -45,14 +51,17 @@ struct ContentView: View {
 
                 SettingsAndPCTab(
                     audio: audio,
+                    offline: offline,
+                    updater: updater,
                     showLogin: $showLogin,
                     showLogoutConfirm: $showLogoutConfirm,
-                    showEQ: $showEQ
+                    showEQ: $showEQ,
+                    showStats: $showStats
                 )
-                .tabItem { Label("ПК / Акк", systemImage: "headphones") }
+                .tabItem { Label("Настройки", systemImage: "gearshape.fill") }
                 .tag(4)
             }
-            .tint(AppTheme.scOrange)
+            .tint(audio.accentColor)
 
             // Sticky Mini-Player right above TabBar
             if audio.currentTrack != nil {
@@ -72,8 +81,8 @@ struct ContentView: View {
                     .foregroundColor(.white)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 9)
-                    .background(Color.black.opacity(0.88))
-                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(AppTheme.scOrange.opacity(0.6), lineWidth: 1))
+                    .background(Color.black.opacity(0.9))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(audio.accentColor.opacity(0.65), lineWidth: 1))
                     .cornerRadius(10)
                     .padding(.bottom, audio.currentTrack != nil ? 116 : 64)
                     .transition(.opacity)
@@ -93,6 +102,14 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showQueue) {
             QueueSheet(audio: audio)
+        }
+        .sheet(isPresented: $showStats) {
+            StatsAndHistorySheet(audio: audio)
+        }
+        .sheet(item: $audio.pendingLikeWebTrack) { tr in
+            TrackWebViewSheet(track: tr) {
+                Task { await audio.refreshLikesAfterWebView() }
+            }
         }
         .sheet(item: $openedPlaylist) { pl in
             PlaylistDetailSheet(
@@ -120,22 +137,132 @@ struct ContentView: View {
     }
 }
 
-// MARK: - Tab 1: Home / Recommendations
+// MARK: - Tab 1: My Wave & Recommendations
 
 private struct HomeRecsTab: View {
     @ObservedObject var audio: AudioEngineManager
+    @ObservedObject var updater: AppUpdater
     @Binding var showLogin: Bool
     var onOpenPlaylist: (SCPlaylist) -> Void
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 16) {
+                    // Update banner (1-tap TrollStore / SideStore update!)
+                    if updater.status.available {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("🔄 Доступно обновление SoundBridge")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundColor(.white)
+                                Text("Нажми, чтобы обновить поверх без потери данных")
+                                    .font(.caption2)
+                                    .foregroundColor(.gray)
+                            }
+                            Spacer()
+                            Button("Обновить") {
+                                if updater.canOpenTrollStore {
+                                    updater.installViaTrollStore()
+                                } else if updater.canOpenSideStore {
+                                    updater.installViaSideStore()
+                                } else {
+                                    updater.openDirectIPADownload()
+                                }
+                            }
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 12).padding(.vertical, 7)
+                            .background(audio.accentColor)
+                            .foregroundColor(.white)
+                            .cornerRadius(9)
+                        }
+                        .padding(12)
+                        .background(audio.accentColor.opacity(0.16))
+                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(audio.accentColor.opacity(0.5), lineWidth: 1))
+                        .cornerRadius(12)
+                    }
+
+                    // Infinite My Wave Hero Card (matching PC)
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("🌊 Моя волна")
+                                    .font(.title3.weight(.heavy))
+                                    .foregroundColor(.white)
+                                Text("Бесконечный поток под твой вкус")
+                                    .font(.caption)
+                                    .foregroundColor(.gray)
+                            }
+                            Spacer()
+                            Button {
+                                audio.startMyWave()
+                            } label: {
+                                if audio.isStartingWave {
+                                    ProgressView().tint(.white).frame(width: 88, height: 38)
+                                } else {
+                                    Label("Старт", systemImage: "play.fill")
+                                        .font(.subheadline.weight(.bold))
+                                        .padding(.horizontal, 16).padding(.vertical, 10)
+                                }
+                            }
+                            .background(audio.accentColor)
+                            .foregroundColor(.white)
+                            .cornerRadius(99)
+                            .shadow(color: audio.accentColor.opacity(0.4), radius: 10)
+                        }
+
+                        // Wave Mode selector
+                        HStack(spacing: 8) {
+                            ForEach(WaveMode.allCases) { mode in
+                                Button {
+                                    audio.waveMode = mode
+                                } label: {
+                                    Text(mode.title)
+                                        .font(.caption.weight(.bold))
+                                        .padding(.horizontal, 10).padding(.vertical, 6)
+                                        .background(audio.waveMode == mode ? audio.accentColor.opacity(0.28) : AppTheme.elev)
+                                        .overlay(RoundedRectangle(cornerRadius: 99).stroke(audio.waveMode == mode ? audio.accentColor : Color.clear, lineWidth: 1))
+                                        .foregroundColor(.white)
+                                        .cornerRadius(99)
+                                }
+                            }
+                        }
+
+                        // Wave Mood selector
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(WaveMood.allCases) { mood in
+                                    Button {
+                                        audio.waveMood = mood
+                                    } label: {
+                                        Text(mood.title)
+                                            .font(.caption.weight(.semibold))
+                                            .padding(.horizontal, 10).padding(.vertical, 6)
+                                            .background(audio.waveMood == mood ? audio.accentColor.opacity(0.28) : AppTheme.elev)
+                                            .overlay(RoundedRectangle(cornerRadius: 99).stroke(audio.waveMood == mood ? audio.accentColor : Color.clear, lineWidth: 1))
+                                            .foregroundColor(.white)
+                                            .cornerRadius(99)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(16)
+                    .background(
+                        LinearGradient(
+                            colors: [audio.accentColor.opacity(0.22), AppTheme.card],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .overlay(RoundedRectangle(cornerRadius: 18).stroke(audio.accentColor.opacity(0.42), lineWidth: 1))
+                    .cornerRadius(18)
+
                     if audio.scUser == nil {
                         VStack(alignment: .leading, spacing: 10) {
                             Text("Войди в свой SoundCloud ☁️")
                                 .font(.headline.weight(.bold))
-                            Text("Подтянутся все твои любимые треки, плейлисты, лента и персональные реки + умная перемешка без повторов и 10-полосный Авто-ИИ эквалайзер.")
+                            Text("Подтянутся все твои любимые треки, плейлисты, лента, персональная Моя волна и офлайн-скачивание.")
                                 .font(.caption)
                                 .foregroundColor(.gray)
                             Button {
@@ -145,7 +272,7 @@ private struct HomeRecsTab: View {
                                     .font(.subheadline.weight(.bold))
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 11)
-                                    .background(AppTheme.scOrange)
+                                    .background(audio.accentColor)
                                     .foregroundColor(.white)
                                     .cornerRadius(10)
                             }
@@ -162,7 +289,7 @@ private struct HomeRecsTab: View {
                                     .font(.caption.weight(.bold))
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 11)
-                                    .background(AppTheme.scOrange)
+                                    .background(audio.accentColor)
                                     .foregroundColor(.white)
                                     .cornerRadius(10)
                             }
@@ -192,7 +319,7 @@ private struct HomeRecsTab: View {
                                             onOpenPlaylist(item)
                                         } label: {
                                             VStack(alignment: .leading, spacing: 6) {
-                                                ArtworkView(url: item.artworkUrl, size: 138, cornerRadius: 10)
+                                                ArtworkView(url: item.artworkUrl, size: 138, accent: audio.accentColor, cornerRadius: 10)
                                                 Text(item.title)
                                                     .font(.caption.weight(.bold))
                                                     .foregroundColor(.white)
@@ -213,32 +340,32 @@ private struct HomeRecsTab: View {
                     if !audio.waveTracks.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack {
-                                Text("🌊 Волна по твоим любимым")
+                                Text("✨ Похожие на твои лайки")
                                     .font(.headline.weight(.bold))
                                 Spacer()
-                                Button("🔀 Волна") {
-                                    audio.playCollection(audio.waveTracks, title: "Волна по любимым", smartShuffle: true)
+                                Button("🔀 Играть") {
+                                    audio.playCollection(audio.waveTracks, title: "Похожие треки", smartShuffle: true)
                                 }
                                 .font(.caption.weight(.bold))
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
-                                .background(AppTheme.scOrange)
+                                .background(audio.accentColor)
                                 .foregroundColor(.white)
                                 .cornerRadius(8)
                             }
                             ForEach(Array(audio.waveTracks.enumerated()), id: \.element.uid) { idx, track in
                                 TrackRowView(track: track, audio: audio) {
-                                    audio.playCollection(audio.waveTracks, startIndex: idx, title: "Волна по любимым")
+                                    audio.playCollection(audio.waveTracks, startIndex: idx, title: "Похожие треки")
                                 }
                             }
                         }
                     }
                 }
                 .padding(16)
-                .padding(.bottom, 80)
+                .padding(.bottom, 84)
             }
             .background(AppTheme.bg.ignoresSafeArea())
-            .navigationTitle("SoundBridge ☁️")
+            .navigationTitle("SoundBridge")
             .refreshable { await audio.refreshAccountAndFeeds() }
         }
     }
@@ -258,7 +385,7 @@ private struct FeedTab: View {
                         Text("Войди в SoundCloud, чтобы видеть ленту подписок").foregroundColor(.gray)
                         Button("Войти") { showLogin = true }
                             .padding(.horizontal, 18).padding(.vertical, 9)
-                            .background(AppTheme.scOrange).foregroundColor(.white).cornerRadius(9)
+                            .background(audio.accentColor).foregroundColor(.white).cornerRadius(9)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(AppTheme.bg)
@@ -272,7 +399,7 @@ private struct FeedTab: View {
                             }
                         }
                         .padding(14)
-                        .padding(.bottom, 80)
+                        .padding(.bottom, 84)
                     }
                     .background(AppTheme.bg.ignoresSafeArea())
                 }
@@ -292,11 +419,12 @@ private struct FeedTab: View {
     }
 }
 
-// MARK: - Tab 3: Library (Likes + Playlists + Local iPhone Files)
+// MARK: - Tab 3: Library (Likes + Playlists + Offline + Local iPhone Files)
 
 private struct LibraryTab: View {
     @ObservedObject var audio: AudioEngineManager
     @ObservedObject var shuffleStore: SmartShuffleStore
+    @ObservedObject var offline: OfflineStore
     @Binding var showLogin: Bool
     var onOpenPlaylist: (SCPlaylist) -> Void
 
@@ -319,18 +447,35 @@ private struct LibraryTab: View {
             VStack(spacing: 10) {
                 Picker("Раздел", selection: $segment) {
                     Text("♥ Любимые").tag(0)
-                    Text("📀 Плейлисты").tag(1)
-                    Text("📂 Файлы").tag(2)
+                    Text("💿 Плейлисты").tag(1)
+                    Text("📥 Офлайн").tag(2)
+                    Text("📂 Файлы").tag(3)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 14)
+
+                if offline.batchDownloading {
+                    HStack(spacing: 8) {
+                        ProgressView().tint(audio.accentColor)
+                        Text(offline.batchProgressText)
+                            .font(.caption2)
+                            .lineLimit(1)
+                        Spacer()
+                        Button("Стоп") { offline.cancelBatchDownload() }
+                            .font(.caption2.weight(.bold))
+                            .foregroundColor(.red)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(AppTheme.card)
+                }
 
                 if segment == 0 {
                     if audio.scUser == nil {
                         Spacer()
                         Button("Войти в SoundCloud") { showLogin = true }
                             .padding(.horizontal, 20).padding(.vertical, 11)
-                            .background(AppTheme.scOrange).foregroundColor(.white).cornerRadius(10)
+                            .background(audio.accentColor).foregroundColor(.white).cornerRadius(10)
                         Spacer()
                     } else {
                         let st = shuffleStore.stats(for: audio.likes)
@@ -339,9 +484,15 @@ private struct LibraryTab: View {
                                 Text("Новых: \(st.remaining) из \(st.total)")
                                     .font(.caption.weight(.bold))
                                 Spacer()
-                                Toggle("Скрыть просл.", isOn: $hidePlayed)
-                                    .labelsHidden()
-                                    .tint(AppTheme.scOrange)
+                                Button("⬇ Всё офлайн") {
+                                    offline.downloadCollection(audio.likes)
+                                }
+                                .font(.caption2.weight(.bold))
+                                .padding(.horizontal, 8).padding(.vertical, 5)
+                                .background(Color.green.opacity(0.2))
+                                .foregroundColor(.green)
+                                .cornerRadius(6)
+
                                 Button("↺ Сброс") {
                                     shuffleStore.resetAll()
                                     audio.showToast("История прослушанных сброшена")
@@ -351,11 +502,15 @@ private struct LibraryTab: View {
                                 .background(AppTheme.elev).cornerRadius(6)
                             }
                             HStack(spacing: 8) {
-                                Button("🔀 Перемешать ВСЕ") { audio.playLikesSmartShuffle(includePlayed: true) }
+                                Button("▶ По порядку") { audio.playCollection(audio.likes, startIndex: 0, title: "Мои любимые", forceOrder: true) }
                                     .font(.caption.weight(.bold))
                                     .frame(maxWidth: .infinity).padding(.vertical, 9)
-                                    .background(AppTheme.scOrange).foregroundColor(.white).cornerRadius(8)
-                                Button("✨ Только новые") { audio.playLikesSmartShuffle(includePlayed: false) }
+                                    .background(AppTheme.elev).foregroundColor(.white).cornerRadius(8)
+                                Button("🔀 Перемешать") { audio.playLikesSmartShuffle(includePlayed: true) }
+                                    .font(.caption.weight(.bold))
+                                    .frame(maxWidth: .infinity).padding(.vertical, 9)
+                                    .background(audio.accentColor).foregroundColor(.white).cornerRadius(8)
+                                Button("✨ Новые") { audio.playLikesSmartShuffle(includePlayed: false) }
                                     .font(.caption.weight(.bold))
                                     .frame(maxWidth: .infinity).padding(.vertical, 9)
                                     .background(AppTheme.elev).foregroundColor(.white).cornerRadius(8)
@@ -378,7 +533,7 @@ private struct LibraryTab: View {
                                 }
                             }
                             .padding(.horizontal, 14)
-                            .padding(.bottom, 80)
+                            .padding(.bottom, 84)
                         }
                     }
                 } else if segment == 1 {
@@ -390,7 +545,7 @@ private struct LibraryTab: View {
                                 ForEach(audio.playlists) { pl in
                                     Button { onOpenPlaylist(pl) } label: {
                                         VStack(alignment: .leading, spacing: 6) {
-                                            ArtworkView(url: pl.artworkUrl, size: 160, cornerRadius: 10)
+                                            ArtworkView(url: pl.artworkUrl, size: 160, accent: audio.accentColor, cornerRadius: 10)
                                             Text(pl.title).font(.caption.weight(.bold)).foregroundColor(.white).lineLimit(1)
                                             Text("\(pl.trackCount) трек.").font(.caption2).foregroundColor(.gray)
                                         }
@@ -398,7 +553,51 @@ private struct LibraryTab: View {
                                 }
                             }
                             .padding(14)
-                            .padding(.bottom, 80)
+                            .padding(.bottom, 84)
+                        }
+                    }
+                } else if segment == 2 {
+                    VStack(spacing: 10) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("📥 Офлайн (\(offline.entries.count) треков)")
+                                    .font(.subheadline.weight(.bold))
+                                Text("Работают без интернета и VPN · \(formatBytes(offline.totalBytes))")
+                                    .font(.caption2)
+                                    .foregroundColor(.gray)
+                            }
+                            Spacer()
+                            if !offline.entries.isEmpty {
+                                Button("▶ Играть") {
+                                    audio.playCollection(offline.offlineTracks, startIndex: 0, title: "📥 Офлайн-треки", forceOrder: true)
+                                }
+                                .font(.caption.weight(.bold))
+                                .padding(.horizontal, 12).padding(.vertical, 7)
+                                .background(audio.accentColor).foregroundColor(.white).cornerRadius(8)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+
+                        if offline.entries.isEmpty {
+                            Spacer()
+                            Text("Пока нет скачанных треков.\nНажми ⋮ → «Сохранить офлайн» или «⬇ Всё офлайн» в Любимых.")
+                                .font(.caption)
+                                .foregroundColor(.gray)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 28)
+                            Spacer()
+                        } else {
+                            ScrollView {
+                                LazyVStack(spacing: 8) {
+                                    ForEach(Array(offline.offlineTracks.enumerated()), id: \.element.uid) { idx, track in
+                                        TrackRowView(track: track, audio: audio) {
+                                            audio.playCollection(offline.offlineTracks, startIndex: idx, title: "📥 Офлайн-треки")
+                                        }
+                                    }
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.bottom, 84)
+                            }
                         }
                     }
                 } else {
@@ -410,7 +609,7 @@ private struct LibraryTab: View {
                                 .font(.subheadline.weight(.bold))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 12)
-                                .background(AppTheme.scOrange)
+                                .background(audio.accentColor)
                                 .foregroundColor(.white)
                                 .cornerRadius(10)
                         }
@@ -432,7 +631,7 @@ private struct LibraryTab: View {
                                 }
                             }
                             .padding(.horizontal, 14)
-                            .padding(.bottom, 80)
+                            .padding(.bottom, 84)
                         }
                     }
                 }
@@ -460,7 +659,7 @@ private struct SearchTab: View {
     @State private var results: [SCTrack] = []
     @State private var searching = false
 
-    private let chips = ["phonk", "lofi chill", "deep house", "russian rap", "drum and bass"]
+    private let chips = ["phonk", "lofi chill", "deep house", "russian rap", "drum and bass", "slowed reverb"]
 
     var body: some View {
         NavigationStack {
@@ -476,7 +675,7 @@ private struct SearchTab: View {
                     Button("Найти") { runSearch() }
                         .font(.subheadline.weight(.bold))
                         .padding(.horizontal, 14).padding(.vertical, 10)
-                        .background(AppTheme.scOrange).foregroundColor(.white).cornerRadius(9)
+                        .background(audio.accentColor).foregroundColor(.white).cornerRadius(9)
                 }
                 .padding(.horizontal, 14)
 
@@ -496,7 +695,7 @@ private struct SearchTab: View {
                 }
 
                 if searching {
-                    ProgressView().tint(AppTheme.scOrange).padding(.top, 30)
+                    ProgressView().tint(audio.accentColor).padding(.top, 30)
                     Spacer()
                 } else {
                     ScrollView {
@@ -508,7 +707,7 @@ private struct SearchTab: View {
                             }
                         }
                         .padding(.horizontal, 14)
-                        .padding(.bottom, 80)
+                        .padding(.bottom, 84)
                     }
                 }
             }
@@ -549,46 +748,121 @@ private struct SearchTab: View {
     }
 }
 
-// MARK: - Tab 5: Account, Output Mode (iPhone vs PC) & EQ
+// MARK: - Tab 5: Settings, TrollStore/SideStore Updater, Theme, Stats & Account
 
 private struct SettingsAndPCTab: View {
     @ObservedObject var audio: AudioEngineManager
+    @ObservedObject var offline: OfflineStore
+    @ObservedObject var updater: AppUpdater
     @Binding var showLogin: Bool
     @Binding var showLogoutConfirm: Bool
     @Binding var showEQ: Bool
+    @Binding var showStats: Bool
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Вывод звука") {
-                    Picker("Где играть музыку", selection: $audio.outputTarget) {
-                        Text("🎧 Прямо на iPhone (автономно)").tag(OutputTarget.iphone)
-                        Text("🖥 Отправлять в наушники ПК").tag(OutputTarget.pcRemote)
-                    }
-                    .pickerStyle(.inline)
-
-                    TextField("Адрес ПК SoundBridge", text: $audio.pcHost)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                        .font(.footnote.monospaced())
+                // In-App Updater (TrollStore 1-Tap / SideStore / Direct IPA)
+                Section("🔄 Обновления SoundBridge") {
                     HStack {
-                        Button("Wi-Fi ПК") { audio.pcHost = "http://192.168.31.29:3456" }
-                            .font(.caption.weight(.semibold))
+                        Text("Версия")
                         Spacer()
-                        Button("Tailscale ПК") { audio.pcHost = "http://100.107.166.0:3456" }
-                            .font(.caption.weight(.semibold))
+                        let commit = updater.installedBuildCommit.isEmpty ? "" : " (\(updater.installedBuildCommit))"
+                        Text("v\(updater.installedVersion)\(commit)")
+                            .font(.caption.monospaced())
+                            .foregroundColor(.gray)
+                    }
+
+                    Button {
+                        Task { await updater.checkForUpdates(manual: true) }
+                    } label: {
+                        HStack {
+                            Label("Проверить обновления", systemImage: "arrow.clockwise")
+                            Spacer()
+                            if updater.isChecking { ProgressView().tint(audio.accentColor) }
+                        }
+                    }
+
+                    if !updater.lastCheckMessage.isEmpty {
+                        Text(updater.lastCheckMessage)
+                            .font(.caption)
+                            .foregroundColor(updater.status.available ? audio.accentColor : .green)
+                    }
+
+                    Button {
+                        updater.installViaTrollStore()
+                    } label: {
+                        Label("⚡ Обновить через TrollStore (1 тап)", systemImage: "bolt.circle.fill")
+                            .foregroundColor(audio.accentColor)
+                            .font(.subheadline.weight(.bold))
+                    }
+
+                    Button {
+                        updater.installViaSideStore()
+                    } label: {
+                        Label("📲 Обновить через SideStore", systemImage: "arrow.down.app")
+                    }
+
+                    Button {
+                        updater.openDirectIPADownload()
+                    } label: {
+                        Label("⬇ Скачать последний .ipa в Safari", systemImage: "safari")
                     }
                 }
 
-                Section("Звук и Эквалайзер") {
+                Section("🎨 Тема и Акцент") {
+                    ColorPicker("Свой RGB-акцент", selection: Binding(
+                        get: { audio.accentColor },
+                        set: { audio.accentHex = $0.toHexString() }
+                    ))
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(AppTheme.accentPresets, id: \.hex) { preset in
+                                Button {
+                                    audio.accentHex = preset.hex
+                                } label: {
+                                    Circle()
+                                        .fill(Color(hex: preset.hex))
+                                        .frame(width: 28, height: 28)
+                                        .overlay(
+                                            Circle().stroke(Color.white, lineWidth: audio.accentHex.lowercased() == preset.hex ? 2.5 : 0)
+                                        )
+                                }
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                Section("Звук, EQ, FX и Статистика") {
                     Button {
                         showEQ = true
                     } label: {
                         HStack {
-                            Label("10-полосный EQ & Авто ИИ", systemImage: "slider.vertical.3")
+                            Label("10-полосный EQ, Авто ИИ & FX", systemImage: "slider.vertical.3")
                             Spacer()
-                            Text(audio.eqEnabled ? audio.eqPreset.shortTitle : "Выкл")
-                                .foregroundColor(AppTheme.scOrange)
+                            Text(audio.eqEnabled ? audio.eqPreset.shortTitle : (audio.fxPreset != .none ? audio.fxPreset.shortTitle : "Выкл"))
+                                .foregroundColor(audio.accentColor)
+                        }
+                    }
+
+                    Button {
+                        showStats = true
+                    } label: {
+                        Label("📊 Статистика (Mini-Wrapped) и История", systemImage: "chart.bar.fill")
+                    }
+
+                    HStack {
+                        Label("📥 Офлайн-треки", systemImage: "arrow.down.circle")
+                        Spacer()
+                        Text("\(offline.entries.count) · \(formatBytes(offline.totalBytes))")
+                            .font(.caption)
+                            .foregroundColor(.gray)
+                    }
+                    if !offline.entries.isEmpty {
+                        Button("Очистить офлайн-кэш", role: .destructive) {
+                            offline.clearAll()
+                            audio.showToast("Офлайн-кэш очищен")
                         }
                     }
                 }
@@ -596,7 +870,7 @@ private struct SettingsAndPCTab: View {
                 Section("Аккаунт SoundCloud") {
                     if let user = audio.scUser {
                         HStack(spacing: 12) {
-                            ArtworkView(url: user.avatarUrl, size: 44, fallbackIcon: "person.fill", cornerRadius: 22)
+                            ArtworkView(url: user.avatarUrl, size: 44, accent: audio.accentColor, fallbackIcon: "person.fill", cornerRadius: 22)
                             VStack(alignment: .leading) {
                                 Text(user.username).font(.headline)
                                 Text("Любимых треков: \(audio.likes.count)").font(.caption).foregroundColor(.gray)
@@ -607,13 +881,42 @@ private struct SettingsAndPCTab: View {
                         }
                     } else {
                         Button("Войти в SoundCloud") { showLogin = true }
-                            .foregroundColor(AppTheme.scOrange)
+                            .foregroundColor(audio.accentColor)
+                    }
+                }
+
+                Section("Вывод звука (опционально: Пульт для ПК)") {
+                    Picker("Где играть музыку", selection: $audio.outputTarget) {
+                        Text("🎧 Прямо на iPhone (автономно)").tag(OutputTarget.iphone)
+                        Text("🖥 Отправлять в наушники ПК").tag(OutputTarget.pcRemote)
+                    }
+                    .pickerStyle(.inline)
+
+                    TextField("http://192.168.1.100:3456", text: $audio.pcHost)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .font(.footnote.monospaced())
+                }
+
+                Section("👤 О разработчике") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("SoundBridge · open-source (MIT)")
+                            .font(.subheadline.weight(.bold))
+                        Text("Создатель: Krigan (@Sponak)")
+                            .font(.caption)
+                            .foregroundColor(.gray)
+                    }
+                    if let gh = URL(string: "https://github.com/Sponak/soundbridge-sc") {
+                        Link("⭐ GitHub репозиторий SoundBridge", destination: gh)
+                    }
+                    if let hob = URL(string: "https://hobsec.top/") {
+                        Link("🛡 Другой проект автора: НОВ (hobsec.top)", destination: hob)
                     }
                 }
             }
             .scrollContentBackground(.hidden)
             .background(AppTheme.bg.ignoresSafeArea())
-            .navigationTitle("ПК и Настройки")
+            .navigationTitle("Настройки")
         }
     }
 }
@@ -624,19 +927,27 @@ private struct TrackRowView: View {
     let track: SCTrack
     @ObservedObject var audio: AudioEngineManager
     @ObservedObject var shuffleStore = SmartShuffleStore.shared
+    @ObservedObject var offline = OfflineStore.shared
     var onPlay: () -> Void
 
     var body: some View {
         let isNow = audio.currentTrack?.canonicalKey == track.canonicalKey
         let isPl = shuffleStore.isPlayed(track)
         let isLiked = audio.likedIds.contains(track.scId)
+        let isOff = offline.isOffline(track.scId)
 
         HStack(spacing: 10) {
-            ArtworkView(url: track.artworkUrl, size: 50, fallbackIcon: track.source == .local ? "music.note" : "cloud.fill")
+            ArtworkView(
+                url: track.artworkUrl,
+                scId: track.scId,
+                size: 50,
+                accent: audio.accentColor,
+                fallbackIcon: track.source == .local ? "music.note" : "cloud.fill"
+            )
             VStack(alignment: .leading, spacing: 3) {
-                Text(track.title)
+                Text("\(isOff ? "📥 " : "")\(track.title)")
                     .font(.subheadline.weight(.bold))
-                    .foregroundColor(isNow ? AppTheme.scOrange : .white)
+                    .foregroundColor(isNow ? audio.accentColor : .white)
                     .lineLimit(1)
                 HStack(spacing: 6) {
                     Text(track.artist)
@@ -652,23 +963,60 @@ private struct TrackRowView: View {
             }
             Spacer()
             if track.source == .soundcloud {
-                Button {
-                    Task { await audio.toggleLike(track) }
+                Menu {
+                    Button {
+                        audio.startTrackWave(track)
+                    } label: {
+                        Label("🌊 Волна по треку", systemImage: "water.waves")
+                    }
+                    Button {
+                        audio.addToQueue(track, playNext: true)
+                    } label: {
+                        Label("⏭ Включить следующим", systemImage: "text.insert")
+                    }
+                    Button {
+                        audio.addToQueue(track, playNow: false)
+                    } label: {
+                        Label("➕ В конец очереди", systemImage: "text.append")
+                    }
+                    Button {
+                        if isOff {
+                            offline.removeTrack(scId: track.scId)
+                            audio.showToast("Удалено из офлайна")
+                        } else {
+                            audio.showToast("⬇ Скачиваю офлайн...")
+                            Task {
+                                let ok = await offline.downloadTrack(track)
+                                audio.showToast(ok ? "✅ Сохранено офлайн!" : "Не удалось скачать")
+                            }
+                        }
+                    } label: {
+                        Label(isOff ? "🗑 Удалить из офлайна" : "⬇ Сохранить офлайн", systemImage: isOff ? "trash" : "arrow.down.circle")
+                    }
+                    Button {
+                        Task { await audio.toggleLike(track) }
+                    } label: {
+                        Label(isLiked ? "💔 Убрать лайк" : "♥ Лайкнуть", systemImage: isLiked ? "heart.slash" : "heart")
+                    }
+                    if !track.permalinkUrl.isEmpty {
+                        Button {
+                            UIPasteboard.general.string = track.permalinkUrl
+                            audio.showToast("Ссылка скопирована 🔗")
+                        } label: {
+                            Label("🔗 Копировать ссылку", systemImage: "link")
+                        }
+                    }
                 } label: {
-                    Image(systemName: isLiked ? "heart.fill" : "heart")
-                        .foregroundColor(isLiked ? AppTheme.scOrange : .gray)
-                        .padding(6)
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundColor(.gray)
+                        .frame(width: 32, height: 32)
                 }
-            }
-            Button { audio.addToQueue(track, playNow: false) } label: {
-                Image(systemName: "plus.circle")
-                    .foregroundColor(.gray)
-                    .padding(4)
             }
         }
         .padding(10)
-        .background(isNow ? AppTheme.scOrange.opacity(0.14) : AppTheme.card)
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(isNow ? AppTheme.scOrange.opacity(0.5) : AppTheme.border, lineWidth: 1))
+        .background(isNow ? audio.accentColor.opacity(0.14) : AppTheme.card)
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(isNow ? audio.accentColor.opacity(0.5) : AppTheme.border, lineWidth: 1))
         .cornerRadius(10)
         .contentShape(Rectangle())
         .onTapGesture {
@@ -682,24 +1030,25 @@ private struct PlaylistDetailSheet: View {
     let tracks: [SCTrack]
     let isLoading: Bool
     @ObservedObject var audio: AudioEngineManager
+    @ObservedObject var offline = OfflineStore.shared
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 14) {
-                    ArtworkView(url: playlist.artworkUrl, size: 170, cornerRadius: 14)
+                    ArtworkView(url: playlist.artworkUrl, size: 170, accent: audio.accentColor, cornerRadius: 14)
                     Text(playlist.title).font(.title3.weight(.bold)).multilineTextAlignment(.center)
                     Text("\(playlist.subtitle) · \(tracks.count) трек.").font(.caption).foregroundColor(.gray)
 
-                    HStack(spacing: 10) {
+                    HStack(spacing: 8) {
                         Button("▶ По порядку") {
                             audio.playCollection(tracks, startIndex: 0, title: playlist.title, forceOrder: true)
                             dismiss()
                         }
                         .font(.caption.weight(.bold))
                         .frame(maxWidth: .infinity).padding(.vertical, 10)
-                        .background(AppTheme.scOrange).foregroundColor(.white).cornerRadius(9)
+                        .background(audio.accentColor).foregroundColor(.white).cornerRadius(9)
 
                         Button("🔀 Перемешать") {
                             audio.playCollection(tracks, title: playlist.title, smartShuffle: true)
@@ -708,10 +1057,17 @@ private struct PlaylistDetailSheet: View {
                         .font(.caption.weight(.bold))
                         .frame(maxWidth: .infinity).padding(.vertical, 10)
                         .background(AppTheme.elev).foregroundColor(.white).cornerRadius(9)
+
+                        Button("⬇ Офлайн") {
+                            offline.downloadCollection(tracks)
+                        }
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 12).padding(.vertical, 10)
+                        .background(Color.green.opacity(0.2)).foregroundColor(.green).cornerRadius(9)
                     }
 
                     if isLoading && tracks.isEmpty {
-                        ProgressView().tint(AppTheme.scOrange).padding(.top, 20)
+                        ProgressView().tint(audio.accentColor).padding(.top, 20)
                     } else {
                         LazyVStack(spacing: 8) {
                             ForEach(Array(tracks.enumerated()), id: \.element.uid) { idx, t in
@@ -727,7 +1083,7 @@ private struct PlaylistDetailSheet: View {
             .background(AppTheme.bg.ignoresSafeArea())
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Закрыть") { dismiss() }.foregroundColor(AppTheme.scOrange)
+                    Button("Закрыть") { dismiss() }.foregroundColor(audio.accentColor)
                 }
             }
         }

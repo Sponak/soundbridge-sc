@@ -1,4 +1,6 @@
 import SwiftUI
+import UIKit
+import WebKit
 
 struct MiniPlayerBar: View {
     @ObservedObject var audio: AudioEngineManager
@@ -9,18 +11,23 @@ struct MiniPlayerBar: View {
     var body: some View {
         if let track = audio.currentTrack {
             VStack(spacing: 0) {
-                // Thin orange SoundCloud progress line
                 GeometryReader { geo in
                     let frac = audio.duration > 0 ? min(1, max(0, audio.position / audio.duration)) : 0
                     ZStack(alignment: .leading) {
                         Rectangle().fill(Color.white.opacity(0.12))
-                        Rectangle().fill(AppTheme.scOrange).frame(width: geo.size.width * frac)
+                        Rectangle().fill(audio.accentColor).frame(width: geo.size.width * frac)
                     }
                 }
                 .frame(height: 2.5)
 
                 HStack(spacing: 11) {
-                    ArtworkView(url: track.artworkUrl, size: 42, fallbackIcon: track.source == .local ? "music.note" : "cloud.fill")
+                    ArtworkView(
+                        url: track.artworkUrl,
+                        scId: track.scId,
+                        size: 42,
+                        accent: audio.accentColor,
+                        fallbackIcon: track.source == .local ? "music.note" : "cloud.fill"
+                    )
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(track.title)
@@ -37,12 +44,13 @@ struct MiniPlayerBar: View {
                     .onTapGesture { showNowPlaying = true }
 
                     Button { showEQ = true } label: {
-                        Text("EQ")
+                        let active = (audio.eqEnabled && audio.eqPreset != .flat) || audio.fxPreset != .none
+                        Text(audio.fxPreset != .none ? "FX" : "EQ")
                             .font(.caption2.weight(.bold))
                             .padding(.horizontal, 7)
                             .padding(.vertical, 5)
-                            .background(audio.eqEnabled && audio.eqPreset != .flat ? AppTheme.scOrange.opacity(0.22) : AppTheme.elev)
-                            .foregroundColor(audio.eqEnabled && audio.eqPreset != .flat ? AppTheme.scOrange : .gray)
+                            .background(active ? audio.accentColor.opacity(0.22) : AppTheme.elev)
+                            .foregroundColor(active ? audio.accentColor : .gray)
                             .cornerRadius(6)
                     }
 
@@ -50,13 +58,13 @@ struct MiniPlayerBar: View {
                         audio.togglePlayPause()
                     } label: {
                         if audio.isLoadingTrack {
-                            ProgressView().tint(AppTheme.scOrange).frame(width: 34, height: 34)
+                            ProgressView().tint(audio.accentColor).frame(width: 34, height: 34)
                         } else {
                             Image(systemName: audio.isPlaying ? "pause.fill" : "play.fill")
                                 .font(.system(size: 16, weight: .bold))
                                 .foregroundColor(.white)
                                 .frame(width: 34, height: 34)
-                                .background(AppTheme.scOrange)
+                                .background(audio.accentColor)
                                 .clipShape(Circle())
                         }
                     }
@@ -79,286 +87,474 @@ struct MiniPlayerBar: View {
 
 struct NowPlayingSheet: View {
     @ObservedObject var audio: AudioEngineManager
+    @ObservedObject var offline = OfflineStore.shared
     @Binding var showEQ: Bool
     @Binding var showQueue: Bool
     @Environment(\.dismiss) private var dismiss
     @State private var dragPos: Double? = nil
+    @State private var showLyrics = false
 
     var body: some View {
         NavigationStack {
             ZStack {
-                AppTheme.bg.ignoresSafeArea()
-                VStack(spacing: 18) {
-                    if let track = audio.currentTrack {
-                        Spacer(minLength: 4)
+                LinearGradient(
+                    colors: [audio.accentColor.opacity(0.24), AppTheme.bg, AppTheme.bg],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .ignoresSafeArea()
 
-                        ArtworkView(url: track.artworkUrl, size: 270, fallbackIcon: "cloud.fill", cornerRadius: 18)
-                            .shadow(color: .black.opacity(0.55), radius: 22, y: 10)
+                ScrollView {
+                    VStack(spacing: 16) {
+                        if let track = audio.currentTrack {
+                            // Source badge
+                            HStack(spacing: 6) {
+                                if offline.isOffline(track.scId) {
+                                    Label("Офлайн · без интернета", systemImage: "arrow.down.circle.fill")
+                                        .font(.caption2.weight(.bold))
+                                        .padding(.horizontal, 10).padding(.vertical, 4)
+                                        .background(Color.green.opacity(0.18))
+                                        .foregroundColor(.green)
+                                        .cornerRadius(99)
+                                } else if !audio.queueTitle.isEmpty {
+                                    Text(audio.queueTitle)
+                                        .font(.caption2.weight(.bold))
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 10).padding(.vertical, 4)
+                                        .background(audio.accentColor.opacity(0.18))
+                                        .foregroundColor(.white)
+                                        .cornerRadius(99)
+                                }
+                            }
+                            .padding(.top, 4)
 
-                        VStack(spacing: 6) {
-                            Text(track.title)
-                                .font(.title3.weight(.bold))
-                                .foregroundColor(.white)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.center)
-                            Text(track.artist)
-                                .font(.subheadline)
-                                .foregroundColor(.gray)
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 20)
+                            ArtworkView(
+                                url: track.artworkUrl,
+                                scId: track.scId,
+                                size: 265,
+                                accent: audio.accentColor,
+                                fallbackIcon: "cloud.fill",
+                                cornerRadius: 20
+                            )
+                            .shadow(color: audio.accentColor.opacity(0.32), radius: 24, y: 8)
 
-                        // Scrubber
-                        VStack(spacing: 4) {
-                            Slider(
-                                value: Binding(
-                                    get: { dragPos ?? audio.position },
-                                    set: { dragPos = $0 }
-                                ),
-                                in: 0...max(1, audio.duration),
-                                onEditingChanged: { editing in
-                                    if !editing, let target = dragPos {
-                                        audio.seek(to: target)
-                                        dragPos = nil
+                            VStack(spacing: 5) {
+                                Text(track.title)
+                                    .font(.title3.weight(.bold))
+                                    .foregroundColor(.white)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.center)
+                                Text(track.artist)
+                                    .font(.subheadline)
+                                    .foregroundColor(.gray)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 20)
+
+                            // Scrubber
+                            VStack(spacing: 4) {
+                                Slider(
+                                    value: Binding(
+                                        get: { dragPos ?? audio.position },
+                                        set: { dragPos = $0 }
+                                    ),
+                                    in: 0...max(1, audio.duration),
+                                    onEditingChanged: { editing in
+                                        if !editing, let target = dragPos {
+                                            audio.seek(to: target)
+                                            dragPos = nil
+                                        }
+                                    }
+                                )
+                                .tint(audio.accentColor)
+
+                                HStack {
+                                    Text(formatDuration(dragPos ?? audio.position))
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundColor(audio.accentColor)
+                                    Spacer()
+                                    if audio.playbackSpeed != 1.0 {
+                                        Text(String(format: "%.2gx", audio.playbackSpeed))
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundColor(audio.accentColor)
+                                    }
+                                    Spacer()
+                                    Text(formatDuration(audio.duration))
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundColor(.gray)
+                                }
+                            }
+                            .padding(.horizontal, 24)
+
+                            // Main Transport Controls
+                            HStack(spacing: 24) {
+                                Button { audio.toggleShuffle() } label: {
+                                    Image(systemName: "shuffle")
+                                        .font(.system(size: 19, weight: .semibold))
+                                        .foregroundColor(audio.shuffleEnabled ? audio.accentColor : .gray)
+                                }
+
+                                Button { audio.prevTrack() } label: {
+                                    Image(systemName: "backward.end.fill")
+                                        .font(.system(size: 26))
+                                        .foregroundColor(.white)
+                                }
+
+                                Button { audio.togglePlayPause() } label: {
+                                    Image(systemName: audio.isPlaying ? "pause.fill" : "play.fill")
+                                        .font(.system(size: 28, weight: .bold))
+                                        .foregroundColor(.white)
+                                        .frame(width: 68, height: 68)
+                                        .background(audio.accentColor)
+                                        .clipShape(Circle())
+                                        .shadow(color: audio.accentColor.opacity(0.45), radius: 14)
+                                }
+
+                                Button { audio.nextTrack(manual: true) } label: {
+                                    Image(systemName: "forward.end.fill")
+                                        .font(.system(size: 26))
+                                        .foregroundColor(.white)
+                                }
+
+                                Button { audio.repeatMode.cycle() } label: {
+                                    Image(systemName: audio.repeatMode == .one ? "repeat.1" : "repeat")
+                                        .font(.system(size: 19, weight: .semibold))
+                                        .foregroundColor(audio.repeatMode == .off ? .gray : audio.accentColor)
+                                }
+                            }
+
+                            // 8-Button Pro Tool Grid (PC Parity)
+                            let isLiked = audio.likedIds.contains(track.scId)
+                            let isOff = offline.isOffline(track.scId)
+                            let isDownloading = offline.downloadingIds.contains(track.scId)
+
+                            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 8) {
+                                NPToolButton(icon: "water.waves", label: "Волна", active: false, accent: audio.accentColor) {
+                                    audio.startTrackWave(track)
+                                }
+
+                                NPToolButton(
+                                    icon: isOff ? "checkmark.circle.fill" : (isDownloading ? "arrow.triangle.2.circlepath" : "arrow.down.circle"),
+                                    label: isOff ? "Офлайн" : (isDownloading ? "Качаю" : "Офлайн"),
+                                    active: isOff,
+                                    accent: isOff ? .green : audio.accentColor
+                                ) {
+                                    if isOff {
+                                        offline.removeTrack(scId: track.scId)
+                                        audio.showToast("Удалено из офлайна")
+                                    } else {
+                                        audio.showToast("⬇ Скачиваю офлайн...")
+                                        Task {
+                                            let ok = await offline.downloadTrack(track)
+                                            audio.showToast(ok ? "✅ Сохранено офлайн!" : "Не удалось скачать")
+                                        }
                                     }
                                 }
-                            )
-                            .tint(AppTheme.scOrange)
 
-                            HStack {
-                                Text(formatDuration(dragPos ?? audio.position))
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundColor(AppTheme.scOrange)
-                                Spacer()
-                                Text(formatDuration(audio.duration))
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundColor(.gray)
-                            }
-                        }
-                        .padding(.horizontal, 24)
+                                NPToolButton(
+                                    icon: "slider.vertical.3",
+                                    label: audio.fxPreset != .none ? audio.fxPreset.shortTitle : "EQ & FX",
+                                    active: audio.eqEnabled || audio.fxPreset != .none,
+                                    accent: audio.accentColor
+                                ) {
+                                    showEQ = true
+                                }
 
-                        // Main Transport Controls
-                        HStack(spacing: 24) {
-                            Button { audio.toggleShuffle() } label: {
-                                Image(systemName: "shuffle")
-                                    .font(.system(size: 19, weight: .semibold))
-                                    .foregroundColor(audio.shuffleEnabled ? AppTheme.scOrange : .gray)
-                            }
+                                NPToolButton(icon: "quote.bubble", label: "Текст", active: false, accent: audio.accentColor) {
+                                    showLyrics = true
+                                }
 
-                            Button { audio.prevTrack() } label: {
-                                Image(systemName: "backward.end.fill")
-                                    .font(.system(size: 26))
-                                    .foregroundColor(.white)
-                            }
-
-                            Button { audio.togglePlayPause() } label: {
-                                Image(systemName: audio.isPlaying ? "pause.fill" : "play.fill")
-                                    .font(.system(size: 28, weight: .bold))
-                                    .foregroundColor(.white)
-                                    .frame(width: 68, height: 68)
-                                    .background(AppTheme.scOrange)
-                                    .clipShape(Circle())
-                                    .shadow(color: AppTheme.scOrange.opacity(0.45), radius: 14)
-                            }
-
-                            Button { audio.nextTrack(manual: true) } label: {
-                                Image(systemName: "forward.end.fill")
-                                    .font(.system(size: 26))
-                                    .foregroundColor(.white)
-                            }
-
-                            Button { audio.repeatMode.cycle() } label: {
-                                Image(systemName: audio.repeatMode == .one ? "repeat.1" : "repeat")
-                                    .font(.system(size: 19, weight: .semibold))
-                                    .foregroundColor(audio.repeatMode == .off ? .gray : AppTheme.scOrange)
-                            }
-                        }
-
-                        // Action Strip: Like / EQ / Output / Queue
-                        HStack(spacing: 12) {
-                            if track.source == .soundcloud {
-                                let isLiked = audio.likedIds.contains(track.scId)
-                                Button {
+                                NPToolButton(
+                                    icon: isLiked ? "heart.fill" : "heart",
+                                    label: isLiked ? "Лайк" : "Лайк",
+                                    active: isLiked,
+                                    accent: audio.accentColor
+                                ) {
                                     Task { await audio.toggleLike(track) }
-                                } label: {
-                                    Label(isLiked ? "В любимых" : "Лайк", systemImage: isLiked ? "heart.fill" : "heart")
-                                        .font(.caption.weight(.semibold))
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 8)
-                                        .background(isLiked ? AppTheme.scOrange.opacity(0.2) : AppTheme.card)
-                                        .foregroundColor(isLiked ? AppTheme.scOrange : .white)
-                                        .cornerRadius(10)
+                                }
+
+                                NPToolButton(
+                                    icon: "moon.zzz",
+                                    label: audio.sleepMinutesRemaining > 0 ? "\(audio.sleepMinutesRemaining)м" : "Сон",
+                                    active: audio.sleepMinutesRemaining > 0,
+                                    accent: audio.accentColor
+                                ) {
+                                    audio.cycleSleepTimer()
+                                }
+
+                                NPToolButton(icon: "list.bullet", label: "Очередь (\(audio.queue.count))", active: false, accent: audio.accentColor) {
+                                    showQueue = true
+                                }
+
+                                NPToolButton(icon: "link", label: "Ссылка", active: false, accent: audio.accentColor) {
+                                    if !track.permalinkUrl.isEmpty {
+                                        UIPasteboard.general.string = track.permalinkUrl
+                                        audio.showToast("Ссылка скопирована 🔗")
+                                    } else {
+                                        audio.showToast("Локальный трек")
+                                    }
                                 }
                             }
+                            .padding(.horizontal, 18)
 
-                            Button { showEQ = true } label: {
-                                Label("EQ · \(audio.eqPreset.shortTitle)", systemImage: "slider.vertical.3")
-                                    .font(.caption.weight(.semibold))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 8)
-                                    .background(audio.eqEnabled && audio.eqPreset != .flat ? AppTheme.scOrange.opacity(0.2) : AppTheme.card)
-                                    .foregroundColor(.white)
-                                    .cornerRadius(10)
+                            Picker("Вывод звука", selection: $audio.outputTarget) {
+                                Text("🎧 На iPhone").tag(OutputTarget.iphone)
+                                Text("🖥 В наушники ПК").tag(OutputTarget.pcRemote)
                             }
-
-                            Button { showQueue = true } label: {
-                                Label("\(audio.queue.count)", systemImage: "list.bullet")
-                                    .font(.caption.weight(.semibold))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 8)
-                                    .background(AppTheme.card)
-                                    .foregroundColor(.white)
-                                    .cornerRadius(10)
-                            }
+                            .pickerStyle(.segmented)
+                            .padding(.horizontal, 20)
+                            .padding(.bottom, 16)
+                        } else {
+                            Text("Ничего не играет").foregroundColor(.gray).padding(.top, 80)
                         }
-                        .padding(.top, 4)
-
-                        // Output Target Picker (iPhone vs PC)
-                        Picker("Вывод звука", selection: $audio.outputTarget) {
-                            Text("🎧 На iPhone").tag(OutputTarget.iphone)
-                            Text("🖥 В наушники ПК").tag(OutputTarget.pcRemote)
-                        }
-                        .pickerStyle(.segmented)
-                        .padding(.horizontal, 24)
-
-                        Spacer()
-                    } else {
-                        Text("Ничего не играет").foregroundColor(.gray)
                     }
                 }
             }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Готово") { dismiss() }
-                        .foregroundColor(AppTheme.scOrange)
+                        .foregroundColor(audio.accentColor)
                 }
+            }
+            .sheet(isPresented: $showLyrics) {
+                LyricsSheet(audio: audio)
             }
         }
     }
 }
 
+private struct NPToolButton: View {
+    let icon: String
+    let label: String
+    let active: Bool
+    let accent: Color
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 16, weight: .semibold))
+                Text(label)
+                    .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 9)
+            .background(active ? accent.opacity(0.22) : AppTheme.card)
+            .overlay(RoundedRectangle(cornerRadius: 11).stroke(active ? accent : AppTheme.border, lineWidth: 1))
+            .foregroundColor(active ? .white : .white.opacity(0.88))
+            .cornerRadius(11)
+        }
+    }
+}
+
+// MARK: - Equalizer & Audio FX Sheet
+
 struct EqualizerSheet: View {
     @ObservedObject var audio: AudioEngineManager
     @Environment(\.dismiss) private var dismiss
+    @State private var tab = 0
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
-                    // Toggle & Reset
-                    HStack {
-                        Toggle("Эквалайзер включён", isOn: Binding(
-                            get: { audio.eqEnabled },
-                            set: { audio.toggleEQEnabled($0) }
-                        ))
-                        .tint(AppTheme.scOrange)
-                        .font(.subheadline.weight(.bold))
-
-                        Button("Сброс") { audio.resetEQ() }
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(AppTheme.elev)
-                            .cornerRadius(8)
+                    Picker("Режим", selection: $tab) {
+                        Text("🎚 10-полосный EQ").tag(0)
+                        Text("🎛 Эффекты FX & Скорость").tag(1)
                     }
-                    .padding(14)
-                    .background(AppTheme.card)
-                    .cornerRadius(12)
+                    .pickerStyle(.segmented)
 
-                    // Local Auto-AI Status Card
-                    VStack(alignment: .leading, spacing: 8) {
+                    if tab == 0 {
                         HStack {
-                            Text("✨ Авто ИИ — адаптивный звук")
-                                .font(.caption.weight(.heavy))
-                                .foregroundColor(AppTheme.scOrange)
-                            Spacer()
-                            Text("Локальный FFT")
-                                .font(.caption2)
-                                .foregroundColor(.gray)
-                        }
-                        Text(audio.aiSummary)
-                            .font(.caption)
-                            .foregroundColor(.white)
+                            Toggle("Эквалайзер включён", isOn: Binding(
+                                get: { audio.eqEnabled },
+                                set: { audio.toggleEQEnabled($0) }
+                            ))
+                            .tint(audio.accentColor)
+                            .font(.subheadline.weight(.bold))
 
-                        HStack(spacing: 10) {
-                            AIZoneMeter(label: "Саб", value: audio.aiZoneSub)
-                            AIZoneMeter(label: "Низ", value: audio.aiZoneLow)
-                            AIZoneMeter(label: "Вокал", value: audio.aiZoneMid)
-                            AIZoneMeter(label: "Верха", value: audio.aiZoneHigh)
+                            Button("Сброс") { audio.resetEQ() }
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(AppTheme.elev)
+                                .cornerRadius(8)
                         }
-                    }
-                    .padding(14)
-                    .background(
-                        LinearGradient(
-                            colors: [AppTheme.scOrange.opacity(0.18), AppTheme.btBlue.opacity(0.12)],
-                            startPoint: .topLeading, endPoint: .bottomTrailing
-                        )
-                    )
-                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(AppTheme.scOrange.opacity(0.45), lineWidth: 1))
-                    .cornerRadius(12)
+                        .padding(14)
+                        .background(AppTheme.card)
+                        .cornerRadius(12)
 
-                    // Presets Grid
-                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                        ForEach(EQPresetKey.allCases) { preset in
-                            Button {
-                                audio.selectEQPreset(preset)
-                            } label: {
-                                Text(preset.title)
-                                    .font(.caption.weight(.semibold))
-                                    .lineLimit(1)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 10)
-                                    .background(audio.eqPreset == preset ? AppTheme.scOrange.opacity(0.24) : AppTheme.card)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 9)
-                                            .stroke(audio.eqPreset == preset ? AppTheme.scOrange : AppTheme.border, lineWidth: 1)
-                                    )
-                                    .foregroundColor(.white)
-                                    .cornerRadius(9)
+                        // Local Auto-AI Status Card
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("✨ Авто ИИ — адаптивный звук")
+                                    .font(.caption.weight(.heavy))
+                                    .foregroundColor(audio.accentColor)
+                                Spacer()
+                                Text("Локальный FFT")
+                                    .font(.caption2)
+                                    .foregroundColor(.gray)
+                            }
+                            Text(audio.aiSummary)
+                                .font(.caption)
+                                .foregroundColor(.white)
+
+                            HStack(spacing: 10) {
+                                AIZoneMeter(label: "Саб", value: audio.aiZoneSub, accent: audio.accentColor)
+                                AIZoneMeter(label: "Низ", value: audio.aiZoneLow, accent: audio.accentColor)
+                                AIZoneMeter(label: "Вокал", value: audio.aiZoneMid, accent: audio.accentColor)
+                                AIZoneMeter(label: "Верха", value: audio.aiZoneHigh, accent: audio.accentColor)
                             }
                         }
-                    }
+                        .padding(14)
+                        .background(
+                            LinearGradient(
+                                colors: [audio.accentColor.opacity(0.18), AppTheme.btBlue.opacity(0.12)],
+                                startPoint: .topLeading, endPoint: .bottomTrailing
+                            )
+                        )
+                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(audio.accentColor.opacity(0.45), lineWidth: 1))
+                        .cornerRadius(12)
 
-                    // 10-Band Sliders (clean horizontal rows so all 10 fit comfortably on any iPhone screen!)
-                    VStack(spacing: 10) {
-                        ForEach(0..<10, id: \.self) { idx in
-                            HStack(spacing: 10) {
-                                Text(AudioEngineManager.eqLabels[idx])
-                                    .font(.caption2.monospaced().weight(.bold))
-                                    .foregroundColor(.gray)
-                                    .frame(width: 34, alignment: .leading)
+                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                            ForEach(EQPresetKey.allCases) { preset in
+                                Button {
+                                    audio.selectEQPreset(preset)
+                                } label: {
+                                    Text(preset.title)
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 10)
+                                        .background(audio.eqEnabled && audio.eqPreset == preset ? audio.accentColor.opacity(0.24) : AppTheme.card)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 9)
+                                                .stroke(audio.eqEnabled && audio.eqPreset == preset ? audio.accentColor : AppTheme.border, lineWidth: 1)
+                                        )
+                                        .foregroundColor(.white)
+                                        .cornerRadius(9)
+                                }
+                            }
+                        }
 
+                        VStack(spacing: 10) {
+                            ForEach(0..<10, id: \.self) { idx in
+                                HStack(spacing: 10) {
+                                    Text(AudioEngineManager.eqLabels[idx])
+                                        .font(.caption2.monospaced().weight(.bold))
+                                        .foregroundColor(.gray)
+                                        .frame(width: 34, alignment: .leading)
+
+                                    Slider(
+                                        value: Binding(
+                                            get: { Double(audio.eqBands[idx]) },
+                                            set: { audio.setEQBand(idx, gain: Float($0)) }
+                                        ),
+                                        in: -12...12,
+                                        step: 0.5
+                                    )
+                                    .tint(audio.accentColor)
+
+                                    Text(String(format: "%+.1f", audio.eqBands[idx]))
+                                        .font(.caption2.monospacedDigit().weight(.bold))
+                                        .foregroundColor(audio.accentColor)
+                                        .frame(width: 40, alignment: .trailing)
+                                }
+                            }
+                        }
+                        .padding(14)
+                        .background(AppTheme.card)
+                        .cornerRadius(12)
+                    } else {
+                        // FX Presets Grid
+                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                            ForEach(FXPresetKey.allCases) { fx in
+                                Button {
+                                    audio.selectFXPreset(fx)
+                                } label: {
+                                    Text(fx.title)
+                                        .font(.caption.weight(.bold))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 12)
+                                        .background(audio.fxPreset == fx ? audio.accentColor.opacity(0.24) : AppTheme.card)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10)
+                                                .stroke(audio.fxPreset == fx ? audio.accentColor : AppTheme.border, lineWidth: 1)
+                                        )
+                                        .foregroundColor(.white)
+                                        .cornerRadius(10)
+                                }
+                            }
+                        }
+
+                        // Manual Speed & Pitch sliders
+                        VStack(spacing: 14) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text("Скорость воспроизведения").font(.caption.weight(.bold))
+                                    Spacer()
+                                    Text(String(format: "%.2f×", audio.playbackSpeed))
+                                        .font(.caption.monospacedDigit().weight(.bold))
+                                        .foregroundColor(audio.accentColor)
+                                }
                                 Slider(
                                     value: Binding(
-                                        get: { Double(audio.eqBands[idx]) },
-                                        set: { audio.setEQBand(idx, gain: Float($0)) }
+                                        get: { Double(audio.playbackSpeed) },
+                                        set: { audio.setSpeed(Float($0)) }
                                     ),
-                                    in: -12...12,
-                                    step: 0.5
+                                    in: 0.5...2.0,
+                                    step: 0.02
                                 )
-                                .tint(AppTheme.scOrange)
-
-                                Text(String(format: "%+.1f", audio.eqBands[idx]))
-                                    .font(.caption2.monospacedDigit().weight(.bold))
-                                    .foregroundColor(AppTheme.scOrange)
-                                    .frame(width: 40, alignment: .trailing)
+                                .tint(audio.accentColor)
                             }
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text("Тональность (Pitch)").font(.caption.weight(.bold))
+                                    Spacer()
+                                    Text(String(format: "%+.0f центов", audio.pitchCents))
+                                        .font(.caption.monospacedDigit().weight(.bold))
+                                        .foregroundColor(audio.accentColor)
+                                }
+                                Slider(
+                                    value: Binding(
+                                        get: { Double(audio.pitchCents) },
+                                        set: { audio.setPitch(Float($0)) }
+                                    ),
+                                    in: -600...600,
+                                    step: 20
+                                )
+                                .tint(audio.accentColor)
+                            }
+
+                            Button("Сбросить FX и скорость") {
+                                audio.selectFXPreset(.none)
+                            }
+                            .font(.caption.weight(.bold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(AppTheme.elev)
+                            .foregroundColor(.white)
+                            .cornerRadius(10)
                         }
+                        .padding(14)
+                        .background(AppTheme.card)
+                        .cornerRadius(12)
                     }
-                    .padding(14)
-                    .background(AppTheme.card)
-                    .cornerRadius(12)
                 }
                 .padding(16)
             }
             .background(AppTheme.bg.ignoresSafeArea())
-            .navigationTitle("Эквалайзер & Авто ИИ")
+            .navigationTitle("Эквалайзер & FX")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Готово") { dismiss() }
-                        .foregroundColor(AppTheme.scOrange)
+                        .foregroundColor(audio.accentColor)
                 }
             }
         }
@@ -368,6 +564,7 @@ struct EqualizerSheet: View {
 private struct AIZoneMeter: View {
     let label: String
     let value: Double
+    let accent: Color
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -375,13 +572,294 @@ private struct AIZoneMeter: View {
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.white.opacity(0.1))
-                    Capsule().fill(AppTheme.scOrange).frame(width: geo.size.width * min(1, max(0.06, value)))
+                    Capsule().fill(accent).frame(width: geo.size.width * min(1, max(0.06, value)))
                 }
             }
             .frame(height: 5)
         }
     }
 }
+
+// MARK: - Karaoke Synced Lyrics Sheet (LRCLIB)
+
+struct LyricsSheet: View {
+    @ObservedObject var audio: AudioEngineManager
+    @Environment(\.dismiss) private var dismiss
+    @State private var loading = true
+    @State private var result: LyricsResult? = nil
+
+    private var activeLineId: Int? {
+        guard let lines = result?.synced, !lines.isEmpty else { return nil }
+        var cur: Int? = nil
+        for line in lines {
+            if audio.position >= line.time - 0.15 { cur = line.id }
+            else { break }
+        }
+        return cur
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if loading {
+                    VStack(spacing: 12) {
+                        ProgressView().tint(audio.accentColor)
+                        Text("Ищу синхронизированный текст (LRCLIB)...").font(.caption).foregroundColor(.gray)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(AppTheme.bg)
+                } else if let res = result, res.found {
+                    if !res.synced.isEmpty {
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                LazyVStack(alignment: .leading, spacing: 12) {
+                                    ForEach(res.synced) { line in
+                                        let isActive = (line.id == activeLineId)
+                                        Text(line.text)
+                                            .font(isActive ? .title3.weight(.heavy) : .body.weight(.medium))
+                                            .foregroundColor(isActive ? .white : .gray)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 6)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .background(isActive ? audio.accentColor.opacity(0.22) : Color.clear)
+                                            .cornerRadius(10)
+                                            .id(line.id)
+                                            .onTapGesture {
+                                                audio.seek(to: line.time)
+                                            }
+                                    }
+                                }
+                                .padding(16)
+                            }
+                            .background(AppTheme.bg)
+                            .onChange(of: activeLineId) { newId in
+                                if let id = newId {
+                                    withAnimation(.easeInOut(duration: 0.25)) {
+                                        proxy.scrollTo(id, anchor: .center)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        ScrollView {
+                            Text(res.plain)
+                                .font(.body)
+                                .foregroundColor(.white.opacity(0.9))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(18)
+                        }
+                        .background(AppTheme.bg)
+                    }
+                } else {
+                    VStack(spacing: 8) {
+                        Text("🎤 Текст не найден").font(.headline).foregroundColor(.white)
+                        Text("Попробуй для другого трека").font(.caption).foregroundColor(.gray)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(AppTheme.bg)
+                }
+            }
+            .navigationTitle("Текст песни")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Готово") { dismiss() }.foregroundColor(audio.accentColor)
+                }
+            }
+            .task(id: audio.currentTrack?.uid) {
+                loading = true
+                if let tr = audio.currentTrack {
+                    result = await SoundCloudAPI.shared.fetchLyrics(
+                        title: tr.title,
+                        artist: tr.artist,
+                        durationSec: audio.duration > 0 ? audio.duration : tr.durationSec
+                    )
+                }
+                loading = false
+            }
+        }
+    }
+}
+
+// MARK: - Local Stats (Mini-Wrapped) & Recent History Sheet
+
+struct StatsAndHistorySheet: View {
+    @ObservedObject var audio: AudioEngineManager
+    @ObservedObject var stats = StatsStore.shared
+    @Environment(\.dismiss) private var dismiss
+    @State private var segment = 0
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                Picker("Раздел", selection: $segment) {
+                    Text("📊 Mini-Wrapped").tag(0)
+                    Text("🕒 История (\(stats.data.recentHistory.count))").tag(1)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+
+                if segment == 0 {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            HStack(spacing: 10) {
+                                StatTile(title: "Время", value: "\(Int(stats.data.totalSeconds / 60)) мин", accent: audio.accentColor)
+                                StatTile(title: "Прослушиваний", value: "\(stats.data.totalPlays)", accent: audio.accentColor)
+                            }
+
+                            let artists = stats.topArtists()
+                            if !artists.isEmpty {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text("🎤 Топ артистов").font(.headline)
+                                    ForEach(Array(artists.enumerated()), id: \.offset) { idx, item in
+                                        HStack {
+                                            Text("\(idx + 1). \(item.artist)").font(.subheadline.weight(.semibold))
+                                            Spacer()
+                                            Text("\(item.count) ▶").font(.caption).foregroundColor(audio.accentColor)
+                                        }
+                                        .padding(10)
+                                        .background(AppTheme.card)
+                                        .cornerRadius(9)
+                                    }
+                                }
+                            }
+
+                            let topTr = stats.topTracks()
+                            if !topTr.isEmpty {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text("🔥 Топ треков").font(.headline)
+                                    ForEach(Array(topTr.enumerated()), id: \.element.id) { idx, t in
+                                        HStack(spacing: 10) {
+                                            ArtworkView(url: t.artworkUrl, size: 40, accent: audio.accentColor)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text("\(idx + 1). \(t.title)").font(.subheadline.weight(.bold)).lineLimit(1)
+                                                Text(t.artist).font(.caption).foregroundColor(.gray).lineLimit(1)
+                                            }
+                                            Spacer()
+                                            Text("\(t.playCount)×").font(.caption.weight(.bold)).foregroundColor(audio.accentColor)
+                                        }
+                                        .padding(8)
+                                        .background(AppTheme.card)
+                                        .cornerRadius(9)
+                                    }
+                                }
+                            }
+
+                            Button("Сбросить статистику", role: .destructive) {
+                                stats.resetAll()
+                                audio.showToast("Статистика очищена")
+                            }
+                            .font(.caption.weight(.bold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(Color.red.opacity(0.15))
+                            .cornerRadius(10)
+                        }
+                        .padding(16)
+                    }
+                } else {
+                    if stats.data.recentHistory.isEmpty {
+                        Spacer()
+                        Text("История прослушиваний пуста").foregroundColor(.gray)
+                        Spacer()
+                    } else {
+                        ScrollView {
+                            LazyVStack(spacing: 8) {
+                                ForEach(stats.data.recentHistory) { item in
+                                    HStack(spacing: 10) {
+                                        ArtworkView(url: item.track.artworkUrl, scId: item.track.scId, size: 44, accent: audio.accentColor)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(item.track.title).font(.subheadline.weight(.bold)).foregroundColor(.white).lineLimit(1)
+                                            Text(item.track.artist).font(.caption).foregroundColor(.gray).lineLimit(1)
+                                        }
+                                        Spacer()
+                                        Image(systemName: "play.circle.fill").foregroundColor(audio.accentColor)
+                                    }
+                                    .padding(10)
+                                    .background(AppTheme.card)
+                                    .cornerRadius(10)
+                                    .onTapGesture {
+                                        audio.addToQueue(item.track, playNow: true)
+                                        dismiss()
+                                    }
+                                }
+                            }
+                            .padding(16)
+                        }
+                    }
+                }
+            }
+            .background(AppTheme.bg.ignoresSafeArea())
+            .navigationTitle("Статистика и История")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Готово") { dismiss() }.foregroundColor(audio.accentColor)
+                }
+            }
+        }
+    }
+}
+
+private struct StatTile: View {
+    let title: String
+    let value: String
+    let accent: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption).foregroundColor(.gray)
+            Text(value).font(.title2.weight(.heavy)).foregroundColor(accent)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(AppTheme.card)
+        .cornerRadius(12)
+    }
+}
+
+// MARK: - Honest SoundCloud Track WebView Sheet (for DataDome-protected likes)
+
+struct TrackWebViewSheet: View {
+    let track: SCTrack
+    var onClose: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            TrackWebViewWrapper(urlString: track.permalinkUrl)
+                .navigationTitle("Нажми ♥ и закрой")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Готово") {
+                            onClose()
+                            dismiss()
+                        }
+                    }
+                }
+        }
+        .onDisappear { onClose() }
+    }
+}
+
+private struct TrackWebViewWrapper: UIViewRepresentable {
+    let urlString: String
+
+    func makeUIView(context: Context) -> WKWebView {
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = .default()
+        let wv = WKWebView(frame: .zero, configuration: cfg)
+        if let u = URL(string: urlString) {
+            wv.load(URLRequest(url: u))
+        }
+        return wv
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+
+// MARK: - Queue Sheet
 
 struct QueueSheet: View {
     @ObservedObject var audio: AudioEngineManager
@@ -394,7 +872,7 @@ struct QueueSheet: View {
                 if audio.queue.isEmpty {
                     VStack(spacing: 8) {
                         Text("Очередь пуста").font(.headline).foregroundColor(.gray)
-                        Text("Включи любой трек или умную перемешку любимых").font(.caption).foregroundColor(.gray)
+                        Text("Запусти Мою волну или умную перемешку любимых").font(.caption).foregroundColor(.gray)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(AppTheme.bg)
@@ -405,11 +883,11 @@ struct QueueSheet: View {
                                 let isCur = (idx == audio.currentIndex)
                                 let isPl = shuffleStore.isPlayed(track)
                                 HStack(spacing: 10) {
-                                    ArtworkView(url: track.artworkUrl, size: 42, fallbackIcon: track.source == .local ? "music.note" : "cloud.fill")
+                                    ArtworkView(url: track.artworkUrl, scId: track.scId, size: 42, accent: audio.accentColor, fallbackIcon: track.source == .local ? "music.note" : "cloud.fill")
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text("\(isCur ? "▶ " : "\(idx + 1). ")\(track.title)")
                                             .font(.subheadline.weight(isCur ? .bold : .semibold))
-                                            .foregroundColor(isCur ? AppTheme.scOrange : .white)
+                                            .foregroundColor(isCur ? audio.accentColor : .white)
                                             .lineLimit(1)
                                         Text("\(track.artist)\(isPl ? " · ✓ прослушан" : "")")
                                             .font(.caption)
@@ -419,7 +897,7 @@ struct QueueSheet: View {
                                     Spacer()
                                 }
                                 .id(idx)
-                                .listRowBackground(isCur ? AppTheme.scOrange.opacity(0.14) : AppTheme.card)
+                                .listRowBackground(isCur ? audio.accentColor.opacity(0.14) : AppTheme.card)
                                 .contentShape(Rectangle())
                                 .onTapGesture { audio.playIndex(idx) }
                             }
@@ -448,22 +926,32 @@ struct QueueSheet: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Готово") { dismiss() }
-                        .foregroundColor(AppTheme.scOrange)
+                        .foregroundColor(audio.accentColor)
                 }
             }
         }
     }
 }
 
+// MARK: - Artwork View (Supports Offline Local Image + AsyncImage Fallback)
+
 struct ArtworkView: View {
     let url: String?
+    var scId: String = ""
     let size: CGFloat
+    var accent: Color = AppTheme.scOrange
     var fallbackIcon: String = "cloud.fill"
     var cornerRadius: CGFloat = 8
 
     var body: some View {
         Group {
-            if let s = url, let u = URL(string: s) {
+            if !scId.isEmpty,
+               let localUrl = OfflineStore.shared.artworkURL(for: scId),
+               let img = UIImage(contentsOfFile: localUrl.path) {
+                Image(uiImage: img)
+                    .resizable()
+                    .scaledToFill()
+            } else if let s = url, let u = URL(string: s) {
                 AsyncImage(url: u) { phase in
                     switch phase {
                     case .success(let img):
@@ -485,7 +973,7 @@ struct ArtworkView: View {
             AppTheme.elev
             Image(systemName: fallbackIcon)
                 .font(.system(size: size * 0.36))
-                .foregroundColor(AppTheme.scOrange.opacity(0.8))
+                .foregroundColor(accent.opacity(0.85))
         }
     }
 }

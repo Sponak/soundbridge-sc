@@ -558,4 +558,287 @@ final class SoundCloudAPI {
         try combined.write(to: dest, options: .atomic)
         return dest
     }
+
+    // MARK: - Permanent Offline Download (Progressive or HLS Assembly)
+
+    func downloadAudioForOffline(track: SCTrack) async throws -> (url: URL, ext: String) {
+        guard let d = try await apiRequest("https://api-v2.soundcloud.com/tracks/\(track.scId)") as? [String: Any] else {
+            throw NSError(domain: "SoundCloud", code: 404, userInfo: [NSLocalizedDescriptionKey: "Трек недоступен"])
+        }
+        if (d["policy"] as? String) == "BLOCK" {
+            throw NSError(domain: "SoundCloud", code: 403, userInfo: [NSLocalizedDescriptionKey: "Трек заблокирован"])
+        }
+        let media = d["media"] as? [String: Any]
+        let transcodings = (media?["transcodings"] as? [[String: Any]]) ?? []
+        let playable = transcodings.filter { t in
+            let proto = ((t["format"] as? [String: Any])?["protocol"] as? String)?.lowercased() ?? ""
+            return proto == "progressive" || proto == "hls"
+        }
+        let sorted = playable.sorted { a, b in
+            let pa = ((a["format"] as? [String: Any])?["protocol"] as? String) == "progressive" ? 1 : 0
+            let pb = ((b["format"] as? [String: Any])?["protocol"] as? String) == "progressive" ? 1 : 0
+            return pa > pb
+        }
+
+        let cid = try await getClientId()
+        let auth = (d["track_authorization"] as? String).map { "&track_authorization=\($0)" } ?? ""
+
+        for t in sorted {
+            guard let tUrlStr = t["url"] as? String else { continue }
+            let sep = tUrlStr.contains("?") ? "&" : "?"
+            guard let reqUrl = URL(string: "\(tUrlStr)\(sep)client_id=\(cid)\(auth)") else { continue }
+            var req = URLRequest(url: reqUrl)
+            req.setValue(desktopUA, forHTTPHeaderField: "User-Agent")
+            if let token = oauthToken { req.setValue("OAuth \(token)", forHTTPHeaderField: "Authorization") }
+
+            guard let (sdata, sresp) = try? await URLSession.shared.data(for: req),
+                  ((sresp as? HTTPURLResponse)?.statusCode ?? 0) == 200,
+                  let sjson = try? JSONSerialization.jsonObject(with: sdata) as? [String: Any],
+                  let mediaUrlStr = sjson["url"] as? String,
+                  let mediaUrl = URL(string: mediaUrlStr) else { continue }
+
+            let fmt = t["format"] as? [String: Any]
+            let proto = (fmt?["protocol"] as? String) ?? "hls"
+            let mime = (fmt?["mime_type"] as? String) ?? ""
+
+            if proto == "progressive" {
+                let file = try await downloadFile(from: mediaUrl, ext: "mp3", id: track.scId)
+                return (file, "mp3")
+            } else if proto == "hls" {
+                let ext = mime.contains("mp4") ? "m4a" : "mp3"
+                let file = try await assembleHlsToLocalFile(m3u8Url: mediaUrl, ext: ext, id: track.scId)
+                return (file, ext)
+            }
+        }
+        throw NSError(domain: "SoundCloud", code: 500, userInfo: [NSLocalizedDescriptionKey: "Не удалось скачать трек"])
+    }
+
+    // MARK: - Infinite My Wave & Track Wave (with Mode & Mood filtering)
+
+    private func isPlayableWaveTrack(_ dict: [String: Any]) -> Bool {
+        if (dict["policy"] as? String) == "BLOCK" { return false }
+        let media = dict["media"] as? [String: Any]
+        if let transcodings = media?["transcodings"] as? [[String: Any]], !transcodings.isEmpty {
+            let hasPlayable = transcodings.contains { t in
+                let proto = ((t["format"] as? [String: Any])?["protocol"] as? String)?.lowercased() ?? ""
+                let snipped = (t["snipped"] as? Bool) ?? false
+                return (proto == "progressive" || proto == "hls") && !snipped
+            }
+            if !hasPlayable { return false }
+        }
+        let dur = (dict["duration"] as? Int) ?? 0
+        return dur >= 25_000 && dur <= 20 * 60 * 1000
+    }
+
+    private func matchesMood(_ track: SCTrack, mood: WaveMood) -> Bool {
+        let kws = mood.keywords
+        if kws.isEmpty { return true }
+        let hay = "\(track.title) \(track.artist) \(track.genre)".lowercased()
+        return kws.contains { hay.contains($0) }
+    }
+
+    func generateMyWave(mode: WaveMode, mood: WaveMood, excludeIds: Set<String> = []) async throws -> [SCTrack] {
+        let likes = (try? await getMyLikes(force: false)) ?? []
+        guard !likes.isEmpty else {
+            // Fallback for logged-out users: build wave from mood search
+            let query = mood == .all ? "phonk chill electronic mix" : (mood.keywords.first ?? "chill")
+            let found = (try? await searchTracks(query)) ?? []
+            return found.shuffled()
+        }
+
+        let likedIdSet = Set(likes.map { $0.scId })
+        var seen = excludeIds
+        if mode == .discovery {
+            seen.formUnion(likedIdSet)
+        }
+
+        // Pick fresh random seeds matching mood first, then random likes
+        let moodLikes = mood == .all ? likes : likes.filter { matchesMood($0, mood: mood) }
+        let seedPool = (moodLikes.count >= 3 ? moodLikes : likes).shuffled()
+        let seeds = Array(seedPool.prefix(5))
+
+        var discovered: [SCTrack] = []
+        await withTaskGroup(of: [SCTrack].self) { group in
+            for seed in seeds {
+                group.addTask {
+                    guard let rd = try? await self.apiRequest("https://api-v2.soundcloud.com/tracks/\(seed.scId)/related?limit=16") as? [String: Any],
+                          let col = rd["collection"] as? [[String: Any]] else { return [] }
+                    return col.compactMap { dict -> SCTrack? in
+                        guard self.isPlayableWaveTrack(dict) else { return nil }
+                        return self.parseTrack(dict)
+                    }
+                }
+            }
+            for await batch in group {
+                for t in batch {
+                    if seen.insert(t.scId).inserted {
+                        discovered.append(t)
+                    }
+                }
+            }
+        }
+
+        // Prioritize mood-matching tracks
+        if mood != .all {
+            let matching = discovered.filter { matchesMood($0, mood: mood) }.shuffled()
+            let others = discovered.filter { !matchesMood($0, mood: mood) }.shuffled()
+            discovered = matching + Array(others.prefix(max(0, 24 - matching.count)))
+        } else {
+            discovered.shuffle()
+        }
+
+        // In Mix mode, blend ~35% favorite tracks in between discoveries
+        if mode == .mix {
+            let favPool = (moodLikes.isEmpty ? likes : moodLikes)
+                .filter { !excludeIds.contains($0.scId) }
+                .shuffled()
+            var blended: [SCTrack] = []
+            var dIdx = 0
+            var fIdx = 0
+            while blended.count < 36 && (dIdx < discovered.count || fIdx < favPool.count) {
+                if dIdx < discovered.count { blended.append(discovered[dIdx]); dIdx += 1 }
+                if dIdx < discovered.count { blended.append(discovered[dIdx]); dIdx += 1 }
+                if fIdx < favPool.count { blended.append(favPool[fIdx]); fIdx += 1 }
+            }
+            return blended
+        }
+
+        return Array(discovered.prefix(36))
+    }
+
+    func generateTrackWave(seed: SCTrack, includeSeed: Bool, excludeIds: Set<String> = []) async -> [SCTrack] {
+        var seen = excludeIds
+        var out: [SCTrack] = []
+        if includeSeed {
+            out.append(seed)
+        }
+        seen.insert(seed.scId)
+
+        if let rd = try? await apiRequest("https://api-v2.soundcloud.com/tracks/\(seed.scId)/related?limit=35") as? [String: Any],
+           let col = rd["collection"] as? [[String: Any]] {
+            var rel: [SCTrack] = []
+            for dict in col {
+                guard isPlayableWaveTrack(dict), let t = parseTrack(dict) else { continue }
+                if seen.insert(t.scId).inserted {
+                    rel.append(t)
+                }
+            }
+            rel.shuffle()
+            out.append(contentsOf: rel)
+        }
+
+        if out.count < 8 {
+            let q = seed.genre.isEmpty ? seed.artist : "\(seed.artist) \(seed.genre)"
+            if let more = try? await searchTracks(q) {
+                for t in more.shuffled() where seen.insert(t.scId).inserted {
+                    out.append(t)
+                }
+            }
+        }
+        return Array(out.prefix(36))
+    }
+
+    // MARK: - Synced Lyrics (LRCLIB Karaoke)
+
+    func fetchLyrics(title rawTitle: String, artist rawArtist: String, durationSec: Double) async -> LyricsResult {
+        func clean(_ s: String) -> String {
+            var res = s
+            let patterns = [
+                "\\([^)]*(official|audio|video|lyric|remix|slowed|reverb|sped up|nightcore|feat\\.|ft\\.)[^)]*\\)",
+                "\\[[^\\]]*(official|audio|video|lyric|free|prod\\.)[^\\]]*\\]"
+            ]
+            for p in patterns {
+                if let rx = try? NSRegularExpression(pattern: p, options: .caseInsensitive) {
+                    res = rx.stringByReplacingMatches(in: res, range: NSRange(res.startIndex..., in: res), withTemplate: "")
+                }
+            }
+            return res.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        var artist = clean(rawArtist)
+        var title = clean(rawTitle)
+        if let range = title.range(of: " - ") {
+            let left = String(title[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
+            let right = String(title[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+            if !left.isEmpty && !right.isEmpty {
+                artist = left
+                title = right
+            }
+        }
+
+        guard !title.isEmpty else {
+            return LyricsResult(found: false, synced: [], plain: "", trackName: title, artistName: artist)
+        }
+
+        var best: [String: Any]? = nil
+
+        // 1. Direct exact lookup
+        if !artist.isEmpty,
+           let at = artist.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+           let tt = title.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            var urlStr = "https://lrclib.net/api/get?artist_name=\(at)&track_name=\(tt)"
+            if durationSec > 10 { urlStr += "&duration=\(Int(round(durationSec)))" }
+            if let u = URL(string: urlStr) {
+                var req = URLRequest(url: u)
+                req.setValue("SoundBridge/2.0 (https://github.com/Sponak/soundbridge-sc)", forHTTPHeaderField: "User-Agent")
+                if let (data, resp) = try? await URLSession.shared.data(for: req),
+                   ((resp as? HTTPURLResponse)?.statusCode ?? 0) == 200,
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    best = obj
+                }
+            }
+        }
+
+        // 2. Fallback search
+        if best == nil {
+            let q = artist.isEmpty ? title : "\(artist) \(title)"
+            if let enc = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+               let u = URL(string: "https://lrclib.net/api/search?q=\(enc)") {
+                var req = URLRequest(url: u)
+                req.setValue("SoundBridge/2.0 (https://github.com/Sponak/soundbridge-sc)", forHTTPHeaderField: "User-Agent")
+                if let (data, resp) = try? await URLSession.shared.data(for: req),
+                   ((resp as? HTTPURLResponse)?.statusCode ?? 0) == 200,
+                   let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                    best = arr.first { !(($0["syncedLyrics"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                        ?? arr.first { !(($0["plainLyrics"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                }
+            }
+        }
+
+        guard let obj = best else {
+            return LyricsResult(found: false, synced: [], plain: "", trackName: title, artistName: artist)
+        }
+        let syncedRaw = (obj["syncedLyrics"] as? String) ?? ""
+        let plainRaw = (obj["plainLyrics"] as? String) ?? ""
+        let lines = parseLrc(syncedRaw)
+        return LyricsResult(
+            found: !lines.isEmpty || !plainRaw.isEmpty,
+            synced: lines,
+            plain: plainRaw,
+            trackName: (obj["trackName"] as? String) ?? title,
+            artistName: (obj["artistName"] as? String) ?? artist
+        )
+    }
+
+    private func parseLrc(_ text: String) -> [LyricLine] {
+        guard let rx = try? NSRegularExpression(pattern: "\\[(\\d{1,2}):(\\d{2})(?:\\.(\\d{1,3}))?\\](.*)") else { return [] }
+        var parsed: [(Double, String)] = []
+        for raw in text.components(separatedBy: .newlines) {
+            let ns = raw as NSString
+            guard let m = rx.firstMatch(in: raw, range: NSRange(location: 0, length: ns.length)) else { continue }
+            let minVal = Double(ns.substring(with: m.range(at: 1))) ?? 0
+            let secVal = Double(ns.substring(with: m.range(at: 2))) ?? 0
+            var fracVal = 0.0
+            if m.range(at: 3).location != NSNotFound {
+                let f = ns.substring(with: m.range(at: 3))
+                fracVal = (Double(f) ?? 0) / pow(10.0, Double(f.count))
+            }
+            let txt = ns.substring(with: m.range(at: 4)).trimmingCharacters(in: .whitespaces)
+            if !txt.isEmpty {
+                parsed.append((minVal * 60.0 + secVal + fracVal, txt))
+            }
+        }
+        parsed.sort { $0.0 < $1.0 }
+        return parsed.enumerated().map { LyricLine(id: $0.offset, time: $0.element.0, text: $0.element.1) }
+    }
 }
