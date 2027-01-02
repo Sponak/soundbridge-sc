@@ -8,6 +8,11 @@
 
 [English](README.md) · **Русский**
 
+<br/>
+
+[![Скачать для Windows](https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C%20SoundBridge-Windows%20x64%20(3.7%20%D0%9C%D0%91)-ff5500?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/Sponak/soundbridge-sc/releases/download/windows-latest/SoundBridge-Setup.exe)
+[![Portable EXE](https://img.shields.io/badge/Portable%20.exe-%D0%91%D0%B5%D0%B7%20%D1%83%D1%81%D1%82%D0%B0%D0%BD%D0%BE%D0%B2%D0%BA%D0%B8-3b82f6?style=for-the-badge)](https://github.com/Sponak/soundbridge-sc/releases/download/windows-latest/SoundBridge-Portable.exe)
+
 [![Latest Release](https://img.shields.io/github/v/release/Sponak/soundbridge-sc?style=for-the-badge&label=Release&labelColor=18181b&color=ff5500&logo=github)](https://github.com/Sponak/soundbridge-sc/releases/tag/windows-latest)
 [![Total Downloads](https://img.shields.io/github/downloads/Sponak/soundbridge-sc/total?style=for-the-badge&label=Downloads&labelColor=18181b&color=22c55e&logo=github)](https://github.com/Sponak/soundbridge-sc/releases)
 [![GitHub Stars](https://img.shields.io/github/stars/Sponak/soundbridge-sc?style=for-the-badge&label=Stars&labelColor=18181b&color=f59e0b&logo=github)](https://github.com/Sponak/soundbridge-sc/stargazers)
@@ -27,12 +32,14 @@
 
 ---
 
-## ⬇️ Скачать для Windows (установка в 2 клика)
+## ⬇️ Как скачать и установить (Windows x64)
 
-Открой **[Releases → `windows-latest`](https://github.com/Sponak/soundbridge-sc/releases/tag/windows-latest)** и скачай:
-
-- **[SoundBridge-Setup.exe](https://github.com/Sponak/soundbridge-sc/releases/download/windows-latest/SoundBridge-Setup.exe)** (~3.7 МБ) — лёгкий установщик на Rust (ярлыки, автообновление в 1 клик, Node.js не нужен).
-- **[SoundBridge-Portable.exe](https://github.com/Sponak/soundbridge-sc/releases/download/windows-latest/SoundBridge-Portable.exe)** (~12 МБ) — портативный `.exe` без установки.
+1. **Скачай** последнюю сборку из **[Releases → `windows-latest`](https://github.com/Sponak/soundbridge-sc/releases/tag/windows-latest)**:
+   - **[SoundBridge-Setup.exe](https://github.com/Sponak/soundbridge-sc/releases/download/windows-latest/SoundBridge-Setup.exe)** (~3.7 МБ, рекомендуется) — быстрый установщик (ярлыки, автообновление в 1 клик, Node.js не нужен).
+   - **[SoundBridge-Portable.exe](https://github.com/Sponak/soundbridge-sc/releases/download/windows-latest/SoundBridge-Portable.exe)** (~12 МБ) — портативный `.exe` без установки.
+2. **Запусти файл.**
+   > **Подсказка (Windows SmartScreen):** так как это бесплатная open-source сборка без платного сертификата, Windows может показать *«Система Windows защитила ваш компьютер»* — нажми **Подробнее → Выполнить в любом случае** (все сборки компилируются открыто в GitHub Actions, хэши лежат в [`SHA256SUMS.txt`](https://github.com/Sponak/soundbridge-sc/releases/download/windows-latest/SHA256SUMS.txt)).
+3. **Войди в SoundCloud и слушай!** Язык интерфейса (**Русский / English**) определяется автоматически и меняется в **⚙️ Настройки → Язык**.
 
 ---
 

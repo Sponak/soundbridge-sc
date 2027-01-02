@@ -8,6 +8,11 @@
 
 **English** · [Русский](README.ru.md)
 
+<br/>
+
+[![Download for Windows](https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20Download%20SoundBridge-Windows%20x64%20(3.7%20MB)-ff5500?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/Sponak/soundbridge-sc/releases/download/windows-latest/SoundBridge-Setup.exe)
+[![Portable EXE](https://img.shields.io/badge/Portable%20.exe-No%20Install-3b82f6?style=for-the-badge)](https://github.com/Sponak/soundbridge-sc/releases/download/windows-latest/SoundBridge-Portable.exe)
+
 [![Latest Release](https://img.shields.io/github/v/release/Sponak/soundbridge-sc?style=for-the-badge&label=Release&labelColor=18181b&color=ff5500&logo=github)](https://github.com/Sponak/soundbridge-sc/releases/tag/windows-latest)
 [![Total Downloads](https://img.shields.io/github/downloads/Sponak/soundbridge-sc/total?style=for-the-badge&label=Downloads&labelColor=18181b&color=22c55e&logo=github)](https://github.com/Sponak/soundbridge-sc/releases)
 [![GitHub Stars](https://img.shields.io/github/stars/Sponak/soundbridge-sc?style=for-the-badge&label=Stars&labelColor=18181b&color=f59e0b&logo=github)](https://github.com/Sponak/soundbridge-sc/stargazers)
@@ -27,14 +32,18 @@
 
 ---
 
-## ⬇️ Download for Windows (x64)
+## ⬇️ How to Download & Install (Windows x64)
 
-Grab the latest build from **[Releases → `windows-latest`](https://github.com/Sponak/soundbridge-sc/releases/tag/windows-latest)**:
+1. **Download** the latest build from **[Releases → `windows-latest`](https://github.com/Sponak/soundbridge-sc/releases/tag/windows-latest)**:
 
 | Package | Size | Description |
 | :--- | :--- | :--- |
-| **[SoundBridge-Setup.exe](https://github.com/Sponak/soundbridge-sc/releases/download/windows-latest/SoundBridge-Setup.exe)** | **~3.7 MB** | Fast NSIS installer (Start Menu & Desktop shortcuts, built-in 1-click updater) |
+| **[SoundBridge-Setup.exe](https://github.com/Sponak/soundbridge-sc/releases/download/windows-latest/SoundBridge-Setup.exe)** *(Recommended)* | **~3.7 MB** | Fast NSIS installer (Start Menu & Desktop shortcuts, built-in 1-click updater) |
 | **[SoundBridge-Portable.exe](https://github.com/Sponak/soundbridge-sc/releases/download/windows-latest/SoundBridge-Portable.exe)** | **~12 MB** | Single standalone Rust binary — run anywhere without installation |
+
+2. **Run the `.exe` file.**
+   > **Note (Windows SmartScreen):** Because this is a free open-source release currently awaiting a SignPath code-signing certificate, Windows may show *"Windows protected your PC"*. Click **More info → Run anyway** (all builds are compiled transparently on GitHub Actions; you can verify hashes in [`SHA256SUMS.txt`](https://github.com/Sponak/soundbridge-sc/releases/download/windows-latest/SHA256SUMS.txt)).
+3. **Sign in & listen!** SoundBridge automatically launches in **English** or **Russian** matching your Windows language (you can switch anytime in **⚙️ Settings → Language**).
 
 ---
 
