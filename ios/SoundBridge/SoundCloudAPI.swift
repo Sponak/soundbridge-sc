@@ -15,21 +15,61 @@ final class SoundCloudAPI {
     private let tokenKey = "sc_oauth_token_v1"
     private let userKey = "sc_cached_user_v1"
 
-    private var cachedClientId: String?
-    private var clientIdFetchedAt: Date = .distantPast
-    private var cachedLikes: [SCTrack] = []
-    private var likesFetchedAt: Date = .distantPast
+    private let stateLock = NSLock()
+    private var _cachedClientId: String?
+    private var _clientIdFetchedAt: Date = .distantPast
+    private var _cachedLikes: [SCTrack] = []
+    private var _likesFetchedAt: Date = .distantPast
+    private var _sessionExpired: Bool = false
+
+    private var cachedClientId: String? {
+        get { stateLock.withLock { _cachedClientId } }
+        set { stateLock.withLock { _cachedClientId = newValue } }
+    }
+    private var clientIdFetchedAt: Date {
+        get { stateLock.withLock { _clientIdFetchedAt } }
+        set { stateLock.withLock { _clientIdFetchedAt = newValue } }
+    }
+    private var cachedLikes: [SCTrack] {
+        get { stateLock.withLock { _cachedLikes } }
+        set { stateLock.withLock { _cachedLikes = newValue } }
+    }
+    private var likesFetchedAt: Date {
+        get { stateLock.withLock { _likesFetchedAt } }
+        set { stateLock.withLock { _likesFetchedAt = newValue } }
+    }
+    var sessionExpired: Bool {
+        get { stateLock.withLock { _sessionExpired } }
+        set { stateLock.withLock { _sessionExpired = newValue } }
+    }
+
+    private actor ClientIdGate {
+        private var inFlight: Task<String, Error>?
+
+        func run(force: Bool, work: @escaping () async throws -> String) async throws -> String {
+            if !force, let existing = inFlight {
+                return try await existing.value
+            }
+            let task = Task { try await work() }
+            inFlight = task
+            defer { inFlight = nil }
+            return try await task.value
+        }
+    }
+    private let clientIdGate = ClientIdGate()
 
     var oauthToken: String? {
         get { UserDefaults.standard.string(forKey: tokenKey) }
         set {
             if let v = newValue, !v.isEmpty {
                 UserDefaults.standard.set(v, forKey: tokenKey)
+                sessionExpired = false
             } else {
                 UserDefaults.standard.removeObject(forKey: tokenKey)
                 UserDefaults.standard.removeObject(forKey: userKey)
                 cachedLikes = []
                 likesFetchedAt = .distantPast
+                sessionExpired = false
             }
         }
     }
@@ -58,67 +98,120 @@ final class SoundCloudAPI {
         if !force, let cid = cachedClientId, Date().timeIntervalSince(clientIdFetchedAt) < 14400 {
             return cid
         }
-        guard let homeUrl = URL(string: "https://soundcloud.com") else {
-            throw URLError(.badURL)
-        }
-        var req = URLRequest(url: homeUrl)
-        req.setValue(desktopUA, forHTTPHeaderField: "User-Agent")
-        let (data, _) = try await URLSession.shared.data(for: req)
-        let html = String(data: data, encoding: .utf8) ?? ""
-
-        let jsRegex = try NSRegularExpression(pattern: "https://a-v2\\.sndcdn\\.com/assets/[0-9a-zA-Z-]+\\.js")
-        let matches = jsRegex.matches(in: html, range: NSRange(html.startIndex..., in: html))
-        let scriptUrls = matches.compactMap { Range($0.range, in: html).map { String(html[$0]) } }
-
-        let cidRegex = try NSRegularExpression(pattern: "client_id[:=][\"']([a-zA-Z0-9]{32})[\"']")
-
-        for urlStr in scriptUrls.suffix(10).reversed() {
-            guard let u = URL(string: urlStr) else { continue }
-            var jreq = URLRequest(url: u)
-            jreq.setValue(desktopUA, forHTTPHeaderField: "User-Agent")
-            if let (jdata, _) = try? await URLSession.shared.data(for: jreq),
-               let js = String(data: jdata, encoding: .utf8),
-               let m = cidRegex.firstMatch(in: js, range: NSRange(js.startIndex..., in: js)),
-               let r = Range(m.range(at: 1), in: js) {
-                let cid = String(js[r])
-                cachedClientId = cid
-                clientIdFetchedAt = Date()
+        return try await clientIdGate.run(force: force) {
+            if !force, let cid = self.cachedClientId, Date().timeIntervalSince(self.clientIdFetchedAt) < 14400 {
                 return cid
             }
+            guard let homeUrl = URL(string: "https://soundcloud.com") else {
+                throw URLError(.badURL)
+            }
+            var req = URLRequest(url: homeUrl, timeoutInterval: 12)
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            req.setValue(self.desktopUA, forHTTPHeaderField: "User-Agent")
+            let (data, _) = try await URLSession.shared.data(for: req)
+            let html = String(data: data, encoding: .utf8) ?? ""
+
+            let jsRegex = try NSRegularExpression(pattern: "https://a-v2\\.sndcdn\\.com/assets/[^\"'\\s]+\\.js")
+            let matches = jsRegex.matches(in: html, range: NSRange(html.startIndex..., in: html))
+            let scriptUrls = matches.compactMap { Range($0.range, in: html).map { String(html[$0]) } }
+
+            let cidRegex = try NSRegularExpression(pattern: "client_id\\s*[:=]\\s*[\"']([a-zA-Z0-9]{24,40})[\"']")
+
+            for urlStr in scriptUrls.suffix(14).reversed() {
+                guard let u = URL(string: urlStr) else { continue }
+                var jreq = URLRequest(url: u, timeoutInterval: 10)
+                jreq.setValue(self.desktopUA, forHTTPHeaderField: "User-Agent")
+                if let (jdata, _) = try? await URLSession.shared.data(for: jreq),
+                   let js = String(data: jdata, encoding: .utf8),
+                   let m = cidRegex.firstMatch(in: js, range: NSRange(js.startIndex..., in: js)),
+                   let r = Range(m.range(at: 1), in: js) {
+                    let cid = String(js[r])
+                    self.cachedClientId = cid
+                    self.clientIdFetchedAt = Date()
+                    return cid
+                }
+            }
+            throw NSError(domain: "SoundCloud", code: 1, userInfo: [NSLocalizedDescriptionKey: "Не удалось подключиться к SoundCloud (проверь интернет или VPN)"])
         }
-        throw NSError(domain: "SoundCloud", code: 1, userInfo: [NSLocalizedDescriptionKey: "Не удалось получить client_id SoundCloud (проверь VPN)"])
     }
 
-    private func apiRequest(_ urlStr: String, method: String = "GET", retry: Bool = true, timeout: TimeInterval = 15) async throws -> Any {
-        let cid = try await getClientId(force: !retry)
-        let fullStr: String
-        if urlStr.contains("client_id=") {
-            fullStr = urlStr
-        } else {
-            let sep = urlStr.contains("?") ? "&" : "?"
-            fullStr = "\(urlStr)\(sep)client_id=\(cid)"
-        }
-        guard let url = URL(string: fullStr) else { throw URLError(.badURL) }
+    private func urlWithClientId(_ urlStr: String, clientId cid: String) -> URL? {
+        guard var comps = URLComponents(string: urlStr) else { return URL(string: urlStr) }
+        var items = (comps.queryItems ?? []).filter { $0.name != "client_id" }
+        items.append(URLQueryItem(name: "client_id", value: cid))
+        comps.queryItems = items
+        return comps.url
+    }
+
+    private func apiRequest(
+        _ urlStr: String,
+        method: String = "GET",
+        retry: Bool = true,
+        timeout: TimeInterval = 15,
+        allowUnauthFallback: Bool = false,
+        omitAuth: Bool = false
+    ) async throws -> Any {
+        let cid = try await getClientId(force: !retry && !omitAuth)
+        guard let url = urlWithClientId(urlStr, clientId: cid) else { throw URLError(.badURL) }
 
         var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = method
         req.setValue(desktopUA, forHTTPHeaderField: "User-Agent")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let token = oauthToken {
+        let hasAuth = !omitAuth && oauthToken != nil
+        if !omitAuth, let token = oauthToken {
             req.setValue("OAuth \(token)", forHTTPHeaderField: "Authorization")
         }
 
         let (data, resp) = try await URLSession.shared.data(for: req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
 
-        if (status == 401 || status == 403) && retry {
-            return try await apiRequest(urlStr, method: method, retry: false, timeout: timeout)
+        if status == 401 {
+            if retry {
+                // Step 1: refresh SoundCloud client_id (rotates regularly even for logged-in sessions!)
+                return try await apiRequest(
+                    urlStr,
+                    method: method,
+                    retry: false,
+                    timeout: timeout,
+                    allowUnauthFallback: allowUnauthFallback,
+                    omitAuth: omitAuth
+                )
+            }
+            if hasAuth {
+                // Fresh client_id still returned 401 -> OAuth session expired!
+                sessionExpired = true
+                if allowUnauthFallback {
+                    // Keep public recs, search & track playback working even if user's session expired!
+                    return try await apiRequest(
+                        urlStr,
+                        method: method,
+                        retry: false,
+                        timeout: timeout,
+                        allowUnauthFallback: false,
+                        omitAuth: true
+                    )
+                }
+                throw NSError(domain: "SoundCloud", code: 401, userInfo: [NSLocalizedDescriptionKey: "Сессия SoundCloud истекла (401) — нажми «Выйти» и войди заново"])
+            }
+        } else if status == 403 && retry && method == "GET" {
+            return try await apiRequest(
+                urlStr,
+                method: method,
+                retry: false,
+                timeout: timeout,
+                allowUnauthFallback: allowUnauthFallback,
+                omitAuth: omitAuth
+            )
         }
         if status == 204 || data.isEmpty {
             return ["ok": true]
         }
         guard (200...299).contains(status) else {
             throw NSError(domain: "SoundCloud", code: status, userInfo: [NSLocalizedDescriptionKey: "SoundCloud API ошибка \(status)"])
+        }
+        if hasAuth {
+            sessionExpired = false
         }
         return try JSONSerialization.jsonObject(with: data, options: [])
     }
@@ -260,9 +353,9 @@ final class SoundCloudAPI {
         return out
     }
 
-    func getRecommendations() async -> (shelves: [RecShelf], waveTracks: [SCTrack]) {
+    func getRecommendations(knownLikes: [SCTrack] = []) async -> (shelves: [RecShelf], waveTracks: [SCTrack]) {
         var shelves: [RecShelf] = []
-        if let d = try? await apiRequest("https://api-v2.soundcloud.com/mixed-selections?variant_ids=&limit=20") as? [String: Any],
+        if let d = try? await apiRequest("https://api-v2.soundcloud.com/mixed-selections?variant_ids=&limit=20", allowUnauthFallback: true) as? [String: Any],
            let col = d["collection"] as? [[String: Any]] {
             for sel in col {
                 let itemsWrap = sel["items"] as? [String: Any]
@@ -296,12 +389,20 @@ final class SoundCloudAPI {
             }
         }
 
-        // Personalized Wave from recent likes
+        // Personalized Wave from recent likes (use quick seeds so recs don't block on 25 pages of likes!)
         var wave: [SCTrack] = []
-        if oauthToken != nil, let likes = try? await getMyLikes(force: false) {
-            var seen = Set(likes.map { $0.scId })
-            for seed in likes.prefix(3) {
-                if let rd = try? await apiRequest("https://api-v2.soundcloud.com/tracks/\(seed.scId)/related?limit=12") as? [String: Any],
+        let seedLikes: [SCTrack]
+        if !knownLikes.isEmpty {
+            seedLikes = knownLikes
+        } else if oauthToken != nil {
+            seedLikes = await getQuickSeedLikes()
+        } else {
+            seedLikes = []
+        }
+        if !seedLikes.isEmpty {
+            var seen = Set(seedLikes.map { $0.scId })
+            for seed in seedLikes.prefix(3) {
+                if let rd = try? await apiRequest("https://api-v2.soundcloud.com/tracks/\(seed.scId)/related?limit=12", allowUnauthFallback: true) as? [String: Any],
                    let rcol = rd["collection"] as? [[String: Any]] {
                     for td in rcol {
                         if let t = parseTrack(td), seen.insert(t.scId).inserted {
@@ -321,7 +422,7 @@ final class SoundCloudAPI {
         for start in stride(from: 0, to: limited.count, by: 40) {
             let chunk = limited[start..<min(start + 40, limited.count)]
             let joined = chunk.map(String.init).joined(separator: ",")
-            if let arr = try? await apiRequest("https://api-v2.soundcloud.com/tracks?ids=\(joined)") as? [[String: Any]] {
+            if let arr = try? await apiRequest("https://api-v2.soundcloud.com/tracks?ids=\(joined)", allowUnauthFallback: true) as? [[String: Any]] {
                 out.append(contentsOf: arr.compactMap { parseTrack($0) })
             }
         }
@@ -336,7 +437,7 @@ final class SoundCloudAPI {
         if !pl.embeddedTracks.isEmpty { return pl.embeddedTracks }
         if !pl.permalinkUrl.isEmpty,
            let encoded = pl.permalinkUrl.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-           let d = try? await apiRequest("https://api-v2.soundcloud.com/resolve?url=\(encoded)") as? [String: Any],
+           let d = try? await apiRequest("https://api-v2.soundcloud.com/resolve?url=\(encoded)", allowUnauthFallback: true) as? [String: Any],
            let rawTracks = d["tracks"] as? [[String: Any]] {
             let ids = rawTracks.compactMap { $0["id"] as? Int }
             if !ids.isEmpty {
@@ -351,7 +452,7 @@ final class SoundCloudAPI {
     func searchTracks(_ query: String) async throws -> [SCTrack] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty, let enc = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else { return [] }
-        guard let d = try await apiRequest("https://api-v2.soundcloud.com/search/tracks?q=\(enc)&limit=24") as? [String: Any],
+        guard let d = try await apiRequest("https://api-v2.soundcloud.com/search/tracks?q=\(enc)&limit=24", allowUnauthFallback: true) as? [String: Any],
               let col = d["collection"] as? [[String: Any]] else { return [] }
         return col.compactMap { parseTrack($0) }
     }
@@ -377,7 +478,7 @@ final class SoundCloudAPI {
         }
         expanded = expanded.replacingOccurrences(of: "://m.soundcloud.com/", with: "://soundcloud.com/")
         guard let enc = expanded.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let d = try await apiRequest("https://api-v2.soundcloud.com/resolve?url=\(enc)") as? [String: Any] else {
+              let d = try await apiRequest("https://api-v2.soundcloud.com/resolve?url=\(enc)", allowUnauthFallback: true) as? [String: Any] else {
             throw NSError(domain: "SoundCloud", code: 404, userInfo: [NSLocalizedDescriptionKey: "Не удалось открыть ссылку SoundCloud"])
         }
 
@@ -392,7 +493,7 @@ final class SoundCloudAPI {
             return ((d["title"] as? String) ?? "Плейлист", tracks)
         }
         if kind == "user", let uid = d["id"] {
-            if let ud = try? await apiRequest("https://api-v2.soundcloud.com/users/\(uid)/tracks?limit=30") as? [String: Any],
+            if let ud = try? await apiRequest("https://api-v2.soundcloud.com/users/\(uid)/tracks?limit=30", allowUnauthFallback: true) as? [String: Any],
                let col = ud["collection"] as? [[String: Any]] {
                 return ((d["username"] as? String) ?? "Исполнитель", col.compactMap { parseTrack($0) })
             }
@@ -413,8 +514,15 @@ final class SoundCloudAPI {
 
     // MARK: - Stream Resolution & Fast HLS Assembly for 10-Band EQ
 
+    private func resolveTranscodingMediaURL(_ tUrlStr: String, trackAuth: String) async -> URL? {
+        let baseStr = tUrlStr + (trackAuth.isEmpty ? "" : (tUrlStr.contains("?") ? "&" : "?") + "track_authorization=\(trackAuth)")
+        guard let sjson = try? await apiRequest(baseStr, timeout: 12, allowUnauthFallback: true) as? [String: Any],
+              let mediaUrlStr = sjson["url"] as? String else { return nil }
+        return URL(string: mediaUrlStr)
+    }
+
     func resolvePlayableAudio(for track: SCTrack) async throws -> StreamResolution {
-        guard let d = try await apiRequest("https://api-v2.soundcloud.com/tracks/\(track.scId)") as? [String: Any] else {
+        guard let d = try await apiRequest("https://api-v2.soundcloud.com/tracks/\(track.scId)", allowUnauthFallback: true) as? [String: Any] else {
             return .blocked("Трек недоступен")
         }
         if (d["policy"] as? String) == "BLOCK" {
@@ -446,22 +554,11 @@ final class SoundCloudAPI {
             return score(a) > score(b)
         }
 
-        let cid = try await getClientId()
-        let auth = (d["track_authorization"] as? String).map { "&track_authorization=\($0)" } ?? ""
+        let trackAuth = (d["track_authorization"] as? String) ?? ""
 
         for t in sorted {
-            guard let tUrlStr = t["url"] as? String else { continue }
-            let sep = tUrlStr.contains("?") ? "&" : "?"
-            guard let reqUrl = URL(string: "\(tUrlStr)\(sep)client_id=\(cid)\(auth)") else { continue }
-            var req = URLRequest(url: reqUrl)
-            req.setValue(desktopUA, forHTTPHeaderField: "User-Agent")
-            if let token = oauthToken { req.setValue("OAuth \(token)", forHTTPHeaderField: "Authorization") }
-
-            guard let (sdata, sresp) = try? await URLSession.shared.data(for: req),
-                  ((sresp as? HTTPURLResponse)?.statusCode ?? 0) == 200,
-                  let sjson = try? JSONSerialization.jsonObject(with: sdata) as? [String: Any],
-                  let mediaUrlStr = sjson["url"] as? String,
-                  let mediaUrl = URL(string: mediaUrlStr) else { continue }
+            guard let tUrlStr = t["url"] as? String,
+                  let mediaUrl = await resolveTranscodingMediaURL(tUrlStr, trackAuth: trackAuth) else { continue }
 
             let fmt = t["format"] as? [String: Any]
             let proto = (fmt?["protocol"] as? String) ?? "hls"
@@ -562,7 +659,7 @@ final class SoundCloudAPI {
     // MARK: - Permanent Offline Download (Progressive or HLS Assembly)
 
     func downloadAudioForOffline(track: SCTrack) async throws -> (url: URL, ext: String) {
-        guard let d = try await apiRequest("https://api-v2.soundcloud.com/tracks/\(track.scId)") as? [String: Any] else {
+        guard let d = try await apiRequest("https://api-v2.soundcloud.com/tracks/\(track.scId)", allowUnauthFallback: true) as? [String: Any] else {
             throw NSError(domain: "SoundCloud", code: 404, userInfo: [NSLocalizedDescriptionKey: "Трек недоступен"])
         }
         if (d["policy"] as? String) == "BLOCK" {
@@ -580,22 +677,11 @@ final class SoundCloudAPI {
             return pa > pb
         }
 
-        let cid = try await getClientId()
-        let auth = (d["track_authorization"] as? String).map { "&track_authorization=\($0)" } ?? ""
+        let trackAuth = (d["track_authorization"] as? String) ?? ""
 
         for t in sorted {
-            guard let tUrlStr = t["url"] as? String else { continue }
-            let sep = tUrlStr.contains("?") ? "&" : "?"
-            guard let reqUrl = URL(string: "\(tUrlStr)\(sep)client_id=\(cid)\(auth)") else { continue }
-            var req = URLRequest(url: reqUrl)
-            req.setValue(desktopUA, forHTTPHeaderField: "User-Agent")
-            if let token = oauthToken { req.setValue("OAuth \(token)", forHTTPHeaderField: "Authorization") }
-
-            guard let (sdata, sresp) = try? await URLSession.shared.data(for: req),
-                  ((sresp as? HTTPURLResponse)?.statusCode ?? 0) == 200,
-                  let sjson = try? JSONSerialization.jsonObject(with: sdata) as? [String: Any],
-                  let mediaUrlStr = sjson["url"] as? String,
-                  let mediaUrl = URL(string: mediaUrlStr) else { continue }
+            guard let tUrlStr = t["url"] as? String,
+                  let mediaUrl = await resolveTranscodingMediaURL(tUrlStr, trackAuth: trackAuth) else { continue }
 
             let fmt = t["format"] as? [String: Any]
             let proto = (fmt?["protocol"] as? String) ?? "hls"
@@ -679,7 +765,7 @@ final class SoundCloudAPI {
         await withTaskGroup(of: [SCTrack].self) { group in
             for seed in seeds {
                 group.addTask {
-                    guard let rd = try? await self.apiRequest("https://api-v2.soundcloud.com/tracks/\(seed.scId)/related?limit=18", timeout: 6) as? [String: Any],
+                    guard let rd = try? await self.apiRequest("https://api-v2.soundcloud.com/tracks/\(seed.scId)/related?limit=18", timeout: 6, allowUnauthFallback: true) as? [String: Any],
                           let col = rd["collection"] as? [[String: Any]] else { return [] }
                     return col.compactMap { dict -> SCTrack? in
                         guard self.isPlayableWaveTrack(dict) else { return nil }
@@ -738,7 +824,7 @@ final class SoundCloudAPI {
         }
         seen.insert(seed.scId)
 
-        if let rd = try? await apiRequest("https://api-v2.soundcloud.com/tracks/\(seed.scId)/related?limit=35") as? [String: Any],
+        if let rd = try? await apiRequest("https://api-v2.soundcloud.com/tracks/\(seed.scId)/related?limit=35", allowUnauthFallback: true) as? [String: Any],
            let col = rd["collection"] as? [[String: Any]] {
             var rel: [SCTrack] = []
             for dict in col {

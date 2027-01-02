@@ -301,6 +301,69 @@ private struct HomeRecsTab: View {
                         }
                     }
 
+                    if audio.sessionExpired {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("🔑 Сессия SoundCloud истекла")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundColor(.white)
+                                Text("Войди заново, чтобы подтянулись лайки, плейлисты и лента")
+                                    .font(.caption2)
+                                    .foregroundColor(.gray)
+                            }
+                            Spacer()
+                            Button("Войти") {
+                                showLogin = true
+                            }
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 12).padding(.vertical, 7)
+                            .background(audio.accentColor)
+                            .foregroundColor(.white)
+                            .cornerRadius(9)
+                        }
+                        .padding(12)
+                        .background(Color.orange.opacity(0.16))
+                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.orange.opacity(0.5), lineWidth: 1))
+                        .cornerRadius(12)
+                    }
+
+                    if let err = audio.feedError {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("⚠️ Ошибка загрузки SoundCloud")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundColor(.white)
+                                Text(err)
+                                    .font(.caption2)
+                                    .foregroundColor(.gray)
+                            }
+                            Spacer()
+                            Button("↻ Повторить") {
+                                Task { await audio.refreshAccountAndFeeds() }
+                            }
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 10).padding(.vertical, 7)
+                            .background(AppTheme.elev)
+                            .foregroundColor(.white)
+                            .cornerRadius(9)
+                        }
+                        .padding(12)
+                        .background(Color.red.opacity(0.15))
+                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.red.opacity(0.45), lineWidth: 1))
+                        .cornerRadius(12)
+                    }
+
+                    if audio.isLoadingFeeds && audio.recShelves.isEmpty && audio.waveTracks.isEmpty {
+                        HStack(spacing: 10) {
+                            ProgressView().tint(audio.accentColor)
+                            Text("Загружаю SoundCloud...")
+                                .font(.caption)
+                                .foregroundColor(.gray)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 20)
+                    }
+
                     ForEach(audio.recShelves) { shelf in
                         VStack(alignment: .leading, spacing: 10) {
                             Text(shelf.title)

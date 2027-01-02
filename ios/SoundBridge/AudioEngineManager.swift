@@ -61,6 +61,9 @@ final class AudioEngineManager: ObservableObject {
     @Published var recShelves: [RecShelf] = []
     @Published var waveTracks: [SCTrack] = []
     @Published var localFiles: [SCTrack] = []
+    @Published var isLoadingFeeds: Bool = false
+    @Published var feedError: String? = nil
+    @Published var sessionExpired: Bool = false
 
     // 10-Band Equalizer & Local Auto-AI State
     static let eqFreqs: [Float] = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
@@ -348,19 +351,84 @@ final class AudioEngineManager: ObservableObject {
     // MARK: - Account & Data Loading
 
     func refreshAccountAndFeeds() async {
-        scUser = await SoundCloudAPI.shared.getMe(force: false)
-        async let recsTask = SoundCloudAPI.shared.getRecommendations()
-        if scUser != nil {
-            if let loadedLikes = try? await SoundCloudAPI.shared.getMyLikes(force: false) {
-                likes = loadedLikes
-                likedIds = Set(loadedLikes.map { $0.scId })
-            }
-            playlists = await SoundCloudAPI.shared.getMyPlaylists()
-            streamFeed = await SoundCloudAPI.shared.getMyStream()
+        isLoadingFeeds = true
+        feedError = nil
+        defer { isLoadingFeeds = false }
+
+        if let cached = SoundCloudAPI.shared.cachedUser {
+            scUser = cached
         }
-        let recs = await recsTask
-        recShelves = recs.shelves
-        waveTracks = recs.waveTracks
+
+        // 1. Warm up client_id ONCE so parallel requests don't race or fail silently
+        do {
+            _ = try await SoundCloudAPI.shared.getClientId(force: false)
+        } catch {
+            feedError = error.localizedDescription
+            return
+        }
+
+        // 2. Verify logged-in user (keeps cachedUser on transient network glitches, detects 401 session expiry)
+        if SoundCloudAPI.shared.oauthToken != nil {
+            scUser = await SoundCloudAPI.shared.getMe(force: true)
+            sessionExpired = SoundCloudAPI.shared.sessionExpired
+        } else {
+            scUser = nil
+            sessionExpired = false
+        }
+
+        // 3. Load recs, likes, playlists & feed in parallel — each updates UI immediately as it completes!
+        let hasValidSession = (scUser != nil && !sessionExpired)
+        let knownLikes = self.likes
+
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                let recs = await SoundCloudAPI.shared.getRecommendations(knownLikes: knownLikes)
+                await MainActor.run {
+                    self.recShelves = recs.shelves
+                    self.waveTracks = recs.waveTracks
+                    if SoundCloudAPI.shared.sessionExpired {
+                        self.sessionExpired = true
+                    }
+                }
+            }
+
+            if hasValidSession {
+                group.addTask {
+                    do {
+                        let loadedLikes = try await SoundCloudAPI.shared.getMyLikes(force: false)
+                        await MainActor.run {
+                            self.likes = loadedLikes
+                            self.likedIds = Set(loadedLikes.map { $0.scId })
+                        }
+                    } catch {
+                        await MainActor.run {
+                            if SoundCloudAPI.shared.sessionExpired {
+                                self.sessionExpired = true
+                            }
+                        }
+                    }
+                }
+                group.addTask {
+                    let loadedPlaylists = await SoundCloudAPI.shared.getMyPlaylists()
+                    await MainActor.run {
+                        self.playlists = loadedPlaylists
+                    }
+                }
+                group.addTask {
+                    let loadedFeed = await SoundCloudAPI.shared.getMyStream()
+                    await MainActor.run {
+                        self.streamFeed = loadedFeed
+                    }
+                }
+            }
+        }
+
+        if SoundCloudAPI.shared.sessionExpired {
+            sessionExpired = true
+        }
+        if recShelves.isEmpty && likes.isEmpty && streamFeed.isEmpty && !sessionExpired {
+            feedError = "Не удалось загрузить данные SoundCloud (проверь интернет или VPN)"
+        }
     }
 
     func refreshLikesAfterWebView() async {
@@ -372,16 +440,21 @@ final class AudioEngineManager: ObservableObject {
 
     func handleLoginToken(_ token: String) async {
         SoundCloudAPI.shared.oauthToken = token
+        sessionExpired = false
+        feedError = nil
         scUser = await SoundCloudAPI.shared.getMe(force: true)
         if let u = scUser {
             showToast("Добро пожаловать, \(u.username)! ☁️")
             await refreshAccountAndFeeds()
+        } else {
+            showToast("Токен недействителен — попробуй войти заново")
         }
     }
 
     func logout() {
         SoundCloudAPI.shared.oauthToken = nil
         scUser = nil
+        sessionExpired = false
         likes = []
         likedIds = []
         playlists = []
