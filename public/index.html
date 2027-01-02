@@ -13,7 +13,7 @@
     <span style="color:var(--sc);">☁</span>
     <span>SoundBridge</span>
     <span style="opacity:0.4;">·</span>
-    <span style="font-weight:500;">by Krigan · SoundCloud Desktop + Телефон → Наушники ПК</span>
+    <span style="font-weight:500;">by Krigan (@Sponak) · SoundCloud Desktop + Телефон → Наушники ПК</span>
   </div>
 
   <div class="app-frame">
@@ -455,6 +455,10 @@
         <label class="settings-toggle-row" style="cursor:pointer;">
           <span>Закреплять поверх всех окон</span>
           <input type="checkbox" id="settingsWidgetTopmostCheck" checked style="width:17px;height:17px;accent-color:var(--sc);cursor:pointer;" />
+        </label>
+        <label class="settings-toggle-row" style="cursor:pointer;" title="Клики по пустому пространству виджета проходят сквозь него в окно под ним, а все кнопки и ползунки виджета нажимаются как обычно">
+          <span>Сквозные клики по пустому месту виджета</span>
+          <input type="checkbox" id="settingsWidgetClickThroughCheck" checked style="width:17px;height:17px;accent-color:var(--sc);cursor:pointer;" />
         </label>
         <div class="settings-slider-row">
           <div class="settings-slider-head">
@@ -969,6 +973,7 @@
   <div class="track-ctx-menu hidden" id="trackCtxMenu" role="menu"></div>
 
   <div id="scWidgetWrap"></div>
+  <button type="button" class="author-watermark" id="authorWatermarkBtn" title="SoundBridge — создатель Krigan (@Sponak)">SoundBridge · by Krigan (@Sponak)</button>
   <audio id="audioEl" crossorigin="anonymous" preload="auto"></audio>
   <div class="toast-container" id="toasts"></div>
 

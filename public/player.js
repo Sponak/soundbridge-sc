@@ -2153,6 +2153,7 @@
   function syncSettingsControlsFromState() {
     if (!state) return;
     if ($('settingsWidgetTopmostCheck')) $('settingsWidgetTopmostCheck').checked = state.widgetAlwaysOnTop !== false;
+    if ($('settingsWidgetClickThroughCheck')) $('settingsWidgetClickThroughCheck').checked = state.widgetClickThrough !== false;
     const wOp = Number.isFinite(Number(state.widgetOpacity)) ? Number(state.widgetOpacity) : 95;
     if ($('settingsWidgetOpacity')) $('settingsWidgetOpacity').value = String(wOp);
     if ($('settingsWidgetOpacityVal')) $('settingsWidgetOpacityVal').textContent = `${wOp}%`;
@@ -2210,6 +2211,18 @@
   $('settingsWidgetTopmostCheck')?.addEventListener('change', () => {
     const v = $('settingsWidgetTopmostCheck').checked;
     savePreferences({ widgetAlwaysOnTop: v }, v ? 'Виджет закреплён поверх всех окон' : 'Виджет больше не перекрывает другие окна');
+  });
+  $('settingsWidgetClickThroughCheck')?.addEventListener('change', () => {
+    const v = $('settingsWidgetClickThroughCheck').checked;
+    savePreferences(
+      { widgetClickThrough: v },
+      v
+        ? 'Сквозные клики по пустому месту виджета включены (перетаскивание за ⋮⋮)'
+        : 'Сквозные клики выключены — виджет полностью перехватывает клики'
+    );
+  });
+  $('authorWatermarkBtn')?.addEventListener('click', () => {
+    openDrawer('drawer-dev');
   });
   $('settingsCrossfade')?.addEventListener('input', () => {
     const v = Number($('settingsCrossfade').value);

@@ -9,6 +9,45 @@
   let volTimer = null;
   let isSeeking = false;
   let accentHex = '#ff5500';
+  let lastHitRegionsSig = '';
+
+  function reportHitRegions(force = false) {
+    const selectors = [
+      '#wTrackOpen',
+      '#wDragBtn',
+      '#wLikeBtn',
+      '#wCloseBtn',
+      '.w-scrub-wrap',
+      '#wPrev',
+      '#wPlay',
+      '#wNext',
+      '#wMute',
+      '#wVol',
+    ];
+    const regions = [];
+    for (const sel of selectors) {
+      const el = document.querySelector(sel);
+      if (!el) continue;
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      regions.push({
+        x: Math.round(r.left * 10) / 10,
+        y: Math.round(r.top * 10) / 10,
+        w: Math.round(r.width * 10) / 10,
+        h: Math.round(r.height * 10) / 10,
+      });
+    }
+    const sig = JSON.stringify(regions);
+    if (!force && sig === lastHitRegionsSig) return;
+    lastHitRegionsSig = sig;
+    fetch('/api/widget/hit-regions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ regions }),
+    }).catch(() => {});
+  }
 
   function escHtml(s) {
     return String(s || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -93,6 +132,8 @@
           const op = Math.max(40, Math.min(100, Number(state.widgetOpacity))) / 100;
           document.documentElement.style.setProperty('--w-opacity', String(op));
         }
+        const ctOn = state.widgetClickThrough !== false;
+        document.querySelector('.widget-card')?.classList.toggle('click-through', ctOn);
         if (msg.event?.kind === 'like_changed' && msg.event.trackId) {
           const idStr = String(msg.event.trackId);
           if (msg.event.liked) likedIds.add(idStr);
@@ -170,6 +211,7 @@
     if (!state.isPlaying) drawVizBars([]);
     renderVolume();
     renderProgress();
+    requestAnimationFrame(() => reportHitRegions(false));
   }
 
   $('wPrev').addEventListener('click', () => control('prev'));
@@ -191,12 +233,24 @@
     fetch('/api/app/focus', { method: 'POST' }).catch(() => {});
   });
 
-  // Native window dragging support in Tauri v2 (mousedown on card background)
+  // Dedicated drag grip button (always works even in click-through mode!)
+  $('wDragBtn')?.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    fetch('/api/widget/drag', { method: 'POST' }).catch(() => {});
+  });
+
+  // Native window dragging support in Tauri v2 (card background when click-through is OFF)
   document.querySelector('.widget-card')?.addEventListener('mousedown', (e) => {
     if (e.button !== 0) return;
+    if (state?.widgetClickThrough !== false) return;
     if (e.target.closest('button, input, a, .track-open')) return;
     fetch('/api/widget/drag', { method: 'POST' }).catch(() => {});
   });
+
+  window.addEventListener('resize', () => reportHitRegions(false));
+  window.addEventListener('load', () => setTimeout(() => reportHitRegions(true), 80));
+  setTimeout(() => reportHitRegions(true), 120);
 
   $('wVol').addEventListener('input', () => {
     const v = Number($('wVol').value);

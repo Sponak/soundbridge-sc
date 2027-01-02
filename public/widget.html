@@ -39,6 +39,38 @@
       -webkit-app-region: drag;
       transition: opacity 0.14s ease;
     }
+    .widget-card.click-through {
+      -webkit-app-region: no-drag;
+    }
+    .drag-btn {
+      -webkit-app-region: no-drag;
+      width: 24px; height: 26px;
+      border-radius: 7px;
+      border: 1px solid #2e2e36;
+      background: rgba(255, 255, 255, 0.05);
+      color: #a1a1aa;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: -1px;
+      cursor: grab;
+      display: grid; place-items: center;
+      flex-shrink: 0;
+      transition: all 0.14s;
+    }
+    .drag-btn:hover { color: #fff; background: rgba(255, 255, 255, 0.14); border-color: rgba(var(--sc-rgb), 0.55); }
+    .drag-btn:active { cursor: grabbing; }
+    .widget-wm {
+      position: absolute;
+      right: 12px;
+      bottom: 2px;
+      font-size: 8.5px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      color: rgba(255, 255, 255, 0.24);
+      pointer-events: none;
+      user-select: none;
+      line-height: 1;
+    }
     .top-row {
       display: flex;
       align-items: center;
@@ -288,6 +320,7 @@
         </div>
       </div>
       <div class="top-actions">
+        <button class="drag-btn" id="wDragBtn" title="Перетащить виджет">⋮⋮</button>
         <button class="like-btn" id="wLikeBtn" title="Лайк / убрать лайк">♥</button>
         <button class="close-btn" id="wCloseBtn" title="Закрыть мини-виджет">✕</button>
       </div>
@@ -314,6 +347,7 @@
         <span class="vol-pct" id="wVolVal">85%</span>
       </div>
     </div>
+    <div class="widget-wm">by Krigan · @Sponak</div>
   </div>
   <script src="/i18n.js"></script>
   <script src="/widget.js"></script>

@@ -1,7 +1,7 @@
 use crate::bluetooth::BluetoothManager;
 use crate::discord::DiscordRpcManager;
 use crate::lastfm::LastFmManager;
-use crate::models::{AudioVibeProfile, CustomEqPreset, EqState, LastSession, PlayerState, SavedSettings, Track, UpdateInfo, WidgetPos};
+use crate::models::{AudioVibeProfile, CustomEqPreset, EqState, LastSession, PlayerState, SavedSettings, Track, UpdateInfo, WidgetHitRect, WidgetPos};
 use crate::offline::OfflineManager;
 use crate::shuffle::{SmartShuffleManager, MAX_RECENT_HISTORY};
 use crate::soundcloud::{SoundCloudClient, UA};
@@ -86,6 +86,7 @@ pub struct AppContext {
     pub wave_extending: AtomicBool,
     pub wave_seed_track: Mutex<Option<Track>>,
     pub sleep_timer_seq: AtomicU64,
+    pub widget_hit_regions: Mutex<Vec<WidgetHitRect>>,
     pub tauri_tx: tokio::sync::mpsc::UnboundedSender<TauriAction>,
 }
 
@@ -187,6 +188,7 @@ impl AppContext {
             widget_enabled: saved.widget_enabled,
             widget_opacity: saved.widget_opacity.clamp(40, 100),
             widget_always_on_top: saved.widget_always_on_top,
+            widget_click_through: saved.widget_click_through,
             accent_color: sanitize_hex_color(&saved.accent_color),
             adaptive_theme: saved.adaptive_theme,
             discord_rpc: saved.discord_rpc,
@@ -257,6 +259,7 @@ impl AppContext {
             wave_extending: AtomicBool::new(false),
             wave_seed_track: Mutex::new(None),
             sleep_timer_seq: AtomicU64::new(0),
+            widget_hit_regions: Mutex::new(Vec::new()),
             tauri_tx,
         })
     }
@@ -274,6 +277,7 @@ impl AppContext {
         sv.widget_enabled = st.widget_enabled;
         sv.widget_opacity = st.widget_opacity.clamp(40, 100);
         sv.widget_always_on_top = st.widget_always_on_top;
+        sv.widget_click_through = st.widget_click_through;
         sv.accent_color = st.accent_color.clone();
         sv.adaptive_theme = st.adaptive_theme;
         sv.discord_rpc = st.discord_rpc;
@@ -300,6 +304,18 @@ impl AppContext {
 
     pub fn get_widget_always_on_top(&self) -> bool {
         self.state.lock().unwrap().widget_always_on_top
+    }
+
+    pub fn get_widget_click_through(&self) -> bool {
+        self.state.lock().unwrap().widget_click_through
+    }
+
+    pub fn set_widget_hit_regions(&self, rects: Vec<WidgetHitRect>) {
+        *self.widget_hit_regions.lock().unwrap() = rects;
+    }
+
+    pub fn get_widget_hit_regions(&self) -> Vec<WidgetHitRect> {
+        self.widget_hit_regions.lock().unwrap().clone()
     }
 
     pub fn set_widget_pos(&self, x: i32, y: i32) {
@@ -2499,6 +2515,9 @@ async fn api_settings_preferences(
             st.widget_always_on_top = v;
             topmost_changed = Some(v);
         }
+        if let Some(v) = body.get("widgetClickThrough").and_then(|x| x.as_bool()) {
+            st.widget_click_through = v;
+        }
         if let Some(v) = body.get("adaptiveTheme").and_then(|x| x.as_bool()) {
             st.adaptive_theme = v;
         }
@@ -2810,6 +2829,21 @@ async fn api_widget_toggle(State(ctx): State<Arc<AppContext>>, body: Option<Json
 
 async fn api_widget_drag(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
     let _ = ctx.tauri_tx.send(TauriAction::DragWidget);
+    Json(json!({ "ok": true }))
+}
+
+async fn api_widget_hit_regions(
+    State(ctx): State<Arc<AppContext>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let rects: Vec<WidgetHitRect> = body
+        .get("regions")
+        .and_then(|v| serde_json::from_value::<Vec<WidgetHitRect>>(v.clone()).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .take(32)
+        .collect();
+    ctx.set_widget_hit_regions(rects);
     Json(json!({ "ok": true }))
 }
 
@@ -3733,6 +3767,7 @@ pub fn build_router(ctx: Arc<AppContext>) -> Router {
         .route("/api/settings/eq-presets/:id", delete(api_eq_preset_delete))
         .route("/api/widget/toggle", post(api_widget_toggle))
         .route("/api/widget/drag", post(api_widget_drag))
+        .route("/api/widget/hit-regions", post(api_widget_hit_regions))
         .route("/api/open-external", post(api_open_external))
         .route("/api/bug-report", post(api_bug_report).layer(DefaultBodyLimit::max(60 * 1024 * 1024)))
         .route("/api/bug-report/open-folder", post(api_bug_report_open_folder))

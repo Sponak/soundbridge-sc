@@ -102,6 +102,15 @@ pub struct WidgetPos {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WidgetHitRect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CustomEqPreset {
     pub id: String,
     pub name: String,
@@ -150,6 +159,8 @@ pub struct SavedSettings {
     pub widget_opacity: u8,
     #[serde(default = "default_true")]
     pub widget_always_on_top: bool,
+    #[serde(default = "default_true")]
+    pub widget_click_through: bool,
     #[serde(default)]
     pub auth_profile_gen: u64,
     #[serde(default)]
@@ -228,6 +239,7 @@ impl Default for SavedSettings {
             widget_pos: None,
             widget_opacity: 95,
             widget_always_on_top: true,
+            widget_click_through: true,
             auth_profile_gen: 0,
             last_release_tag_ts: String::new(),
             accent_color: default_accent_color(),
@@ -321,6 +333,7 @@ pub struct PlayerState {
     pub widget_enabled: bool,
     pub widget_opacity: u8,
     pub widget_always_on_top: bool,
+    pub widget_click_through: bool,
     pub accent_color: String,
     pub adaptive_theme: bool,
     pub discord_rpc: bool,

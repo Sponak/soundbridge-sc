@@ -118,6 +118,8 @@
     '✨ Вайб-перемешка (продолжать вайб трека)': '✨ Vibe Flow Shuffle (continue track mood)',
     '🎚 Эквалайзер, кривая и Авто ИИ': '🎚 Equalizer, Curve & Auto AI',
     'Открыть EQ': 'Open EQ',
+    'Сквозные клики по пустому месту виджета': 'Click-through empty widget area',
+    'Перетащить виджет': 'Drag widget',
     '🌊 Настройка «Моей волны»': '🌊 "My Wave" Settings',
     '✨ Только новые открытия': '✨ New discoveries only',
     '🔀 Микс новых + любимых': '🔀 Mix new + liked tracks',

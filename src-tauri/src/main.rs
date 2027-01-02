@@ -64,6 +64,60 @@ fn assert_window_topmost(win: &tauri::WebviewWindow) {
 fn assert_window_topmost(_win: &tauri::WebviewWindow) {}
 
 #[cfg(windows)]
+fn widget_cursor_hit_state(
+    win: &tauri::WebviewWindow,
+    regions: &[models::WidgetHitRect],
+) -> Option<(bool, bool)> {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
+
+    let hwnd = win.hwnd().ok()?;
+    let mut pt = POINT { x: 0, y: 0 };
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe {
+        if GetCursorPos(&mut pt) == 0 || GetWindowRect(hwnd.0 as _, &mut rect) == 0 {
+            return None;
+        }
+        let lbtn_down = (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0;
+        let inside_win =
+            pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom;
+        if !inside_win {
+            return Some((false, lbtn_down));
+        }
+        if regions.is_empty() {
+            return Some((true, lbtn_down));
+        }
+        let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
+        let lx = (pt.x - rect.left) as f64 / scale;
+        let ly = (pt.y - rect.top) as f64 / scale;
+        let pad = 3.0;
+        let hit = regions.iter().any(|r| {
+            r.w > 0.0
+                && r.h > 0.0
+                && lx >= (r.x - pad)
+                && lx <= (r.x + r.w + pad)
+                && ly >= (r.y - pad)
+                && ly <= (r.y + r.h + pad)
+        });
+        Some((hit, lbtn_down))
+    }
+}
+
+#[cfg(not(windows))]
+fn widget_cursor_hit_state(
+    _win: &tauri::WebviewWindow,
+    _regions: &[models::WidgetHitRect],
+) -> Option<(bool, bool)> {
+    Some((true, false))
+}
+
+#[cfg(windows)]
 fn apply_window_glass(win: &tauri::WebviewWindow, enable: bool) {
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     if let Ok(hwnd) = win.hwnd() {
@@ -223,6 +277,44 @@ fn create_or_show_widget(app: &AppHandle, ctx: &Arc<AppContext>) {
                     }
                 }
                 _ => {}
+            });
+
+            // Selective click-through watcher: clicks pass straight through empty widget space
+            // to the underlying app/game while all widget buttons/sliders/drag handle stay 100% clickable!
+            let app_ct = app.clone();
+            let ctx_ct = ctx.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut last_ignored: Option<bool> = None;
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    let Some(w) = app_ct.get_webview_window("widget") else {
+                        break;
+                    };
+                    if !w.is_visible().unwrap_or(false) {
+                        continue;
+                    }
+                    let should_ignore = if !ctx_ct.get_widget_click_through() {
+                        false
+                    } else {
+                        let regions = ctx_ct.get_widget_hit_regions();
+                        if let Some((in_interactive, lbtn_down)) =
+                            widget_cursor_hit_state(&w, &regions)
+                        {
+                            // Never drop click-through state mid-drag or mid-slider scrub
+                            if last_ignored == Some(false) && lbtn_down {
+                                false
+                            } else {
+                                !in_interactive
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if last_ignored != Some(should_ignore) {
+                        let _ = w.set_ignore_cursor_events(should_ignore);
+                        last_ignored = Some(should_ignore);
+                    }
+                }
             });
 
             // Re-assert topmost gently so other windows never cover it (when enabled in Settings)
