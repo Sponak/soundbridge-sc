@@ -21,12 +21,12 @@
       "category": "entertainment",
       "versions": [
         {
-          "version": "2.0.6",
-          "buildVersion": "6",
-          "date": "2027-01-02T14:50:40Z",
-          "localizedDescription": "Обновление SoundBridge (build 88910e3a): бесконечные Моя волна и Волна по треку, офлайн-режим, 10-полосный EQ + Авто ИИ + FX, караоке-тексты LRCLIB и статистика.",
+          "version": "2.0.7",
+          "buildVersion": "7",
+          "date": "2027-01-02T15:20:31Z",
+          "localizedDescription": "Обновление SoundBridge (build 46c9e429): бесконечные Моя волна и Волна по треку, офлайн-режим, 10-полосный EQ + Авто ИИ + FX, караоке-тексты LRCLIB и статистика.",
           "downloadURL": "https://github.com/Sponak/soundbridge-sc/releases/download/ios-latest/SoundBridge.ipa",
-          "size": 1102433,
+          "size": 1121876,
           "minOSVersion": "16.0"
         }
       ],
