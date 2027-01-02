@@ -19,9 +19,9 @@
 
 <br/>
 
-<img src="docs/screenshots/main-wave.png" alt="SoundBridge Desktop UI with My Wave Hover Settings" width="900" />
+<img src="docs/screenshots/en-main-wave.png" alt="SoundBridge Desktop UI with My Wave Hover Settings" width="900" />
 <br/><br/>
-<img src="docs/screenshots/eq-fx.png" alt="SoundBridge 10-Band Drawable EQ, Auto-AI & Live Audio FX" width="900" />
+<img src="docs/screenshots/en-eq-fx.png" alt="SoundBridge 10-Band Drawable EQ, Auto-AI & Live Audio FX" width="900" />
 
 </div>
 
