@@ -88,11 +88,12 @@ struct MiniPlayerBar: View {
 struct NowPlayingSheet: View {
     @ObservedObject var audio: AudioEngineManager
     @ObservedObject var offline = OfflineStore.shared
-    @Binding var showEQ: Bool
-    @Binding var showQueue: Bool
     @Environment(\.dismiss) private var dismiss
     @State private var dragPos: Double? = nil
+    @State private var artDragX: CGFloat = 0
     @State private var showLyrics = false
+    @State private var showLocalEQ = false
+    @State private var showLocalQueue = false
 
     var body: some View {
         NavigationStack {
@@ -128,15 +129,61 @@ struct NowPlayingSheet: View {
                             }
                             .padding(.top, 4)
 
-                            ArtworkView(
-                                url: track.artworkUrl,
-                                scId: track.scId,
-                                size: 265,
-                                accent: audio.accentColor,
-                                fallbackIcon: "cloud.fill",
-                                cornerRadius: 20
-                            )
-                            .shadow(color: audio.accentColor.opacity(0.32), radius: 24, y: 8)
+                            ZStack {
+                                // Subtle side indicators when swiping cover
+                                HStack {
+                                    Image(systemName: "backward.end.fill")
+                                        .font(.system(size: 26, weight: .bold))
+                                        .foregroundColor(audio.accentColor)
+                                        .opacity(artDragX > 25 ? min(1.0, Double((artDragX - 25) / 60.0)) : 0)
+                                    Spacer()
+                                    Image(systemName: "forward.end.fill")
+                                        .font(.system(size: 26, weight: .bold))
+                                        .foregroundColor(audio.accentColor)
+                                        .opacity(artDragX < -25 ? min(1.0, Double((-artDragX - 25) / 60.0)) : 0)
+                                }
+                                .padding(.horizontal, 28)
+
+                                ArtworkView(
+                                    url: track.artworkUrl,
+                                    scId: track.scId,
+                                    size: 265,
+                                    accent: audio.accentColor,
+                                    fallbackIcon: "cloud.fill",
+                                    cornerRadius: 20
+                                )
+                                .shadow(color: audio.accentColor.opacity(0.32), radius: 24, y: 8)
+                                .offset(x: artDragX)
+                                .rotationEffect(.degrees(Double(artDragX) / 28.0))
+                                .opacity(max(0.45, 1.0 - Double(abs(artDragX)) / 260.0))
+                                .gesture(
+                                    DragGesture(minimumDistance: 16, coordinateSpace: .local)
+                                        .onChanged { val in
+                                            if abs(val.translation.width) > abs(val.translation.height) {
+                                                artDragX = max(-150, min(150, val.translation.width))
+                                            }
+                                        }
+                                        .onEnded { val in
+                                            let threshold: CGFloat = 72
+                                            if val.translation.width < -threshold {
+                                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                                withAnimation(.easeOut(duration: 0.14)) { artDragX = -220 }
+                                                audio.nextTrack(manual: true)
+                                                artDragX = 120
+                                                withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) { artDragX = 0 }
+                                            } else if val.translation.width > threshold {
+                                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                                withAnimation(.easeOut(duration: 0.14)) { artDragX = 220 }
+                                                audio.prevTrack()
+                                                artDragX = -120
+                                                withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) { artDragX = 0 }
+                                            } else {
+                                                withAnimation(.spring(response: 0.3, dampingFraction: 0.78)) { artDragX = 0 }
+                                            }
+                                        }
+                                )
+                            }
+                            .frame(maxWidth: .infinity)
 
                             VStack(spacing: 5) {
                                 Text(track.title)
@@ -257,7 +304,7 @@ struct NowPlayingSheet: View {
                                     active: audio.eqEnabled || audio.fxPreset != .none,
                                     accent: audio.accentColor
                                 ) {
-                                    showEQ = true
+                                    showLocalEQ = true
                                 }
 
                                 NPToolButton(icon: "quote.bubble", label: "Текст", active: false, accent: audio.accentColor) {
@@ -283,7 +330,7 @@ struct NowPlayingSheet: View {
                                 }
 
                                 NPToolButton(icon: "list.bullet", label: "Очередь (\(audio.queue.count))", active: false, accent: audio.accentColor) {
-                                    showQueue = true
+                                    showLocalQueue = true
                                 }
 
                                 NPToolButton(icon: "link", label: "Ссылка", active: false, accent: audio.accentColor) {
@@ -318,6 +365,12 @@ struct NowPlayingSheet: View {
             }
             .sheet(isPresented: $showLyrics) {
                 LyricsSheet(audio: audio)
+            }
+            .sheet(isPresented: $showLocalEQ) {
+                EqualizerSheet(audio: audio)
+            }
+            .sheet(isPresented: $showLocalQueue) {
+                QueueSheet(audio: audio)
             }
         }
     }

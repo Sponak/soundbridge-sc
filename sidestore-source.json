@@ -2,7 +2,7 @@
   "name": "SoundBridge",
   "identifier": "com.sponak.soundbridge.source",
   "subtitle": "SoundCloud клиент с Моей волной, Офлайн-кэшем, 10-полосным EQ & Авто-ИИ и FX",
-  "description": "Официальный репозиторий SoundBridge для SideStore / AltStore. Новые версии появляются прямо во вкладке Updates!",
+  "description": "Официальный репозиторий SoundBridge для AltStore. Новые версии появляются прямо во вкладке Updates!",
   "iconURL": "https://raw.githubusercontent.com/Sponak/soundbridge-sc/main/assets/icon.png",
   "website": "https://github.com/Sponak/soundbridge-sc",
   "tintColor": "#FF5500",

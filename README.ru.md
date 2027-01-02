@@ -73,8 +73,8 @@
 
 ## 📱 Слушать на телефоне (iPhone & Android)
 
-- **iPhone автономно (без ПК):** нативный **[SoundBridge.ipa](https://github.com/Sponak/soundbridge-sc/releases/tag/ios-latest)** — проверенная пошаговая инструкция установки и автообновления по Wi-Fi через **AltStore Classic** (плюс `iloader` / TrollStore): **[📖 Инструкция для iPhone](docs/IOS_INSTALL.md)**
-  - **Источник AltStore / SideStore (обновления как в App Store):** `https://raw.githubusercontent.com/Sponak/soundbridge-sc/main/sidestore-source.json`
+- **iPhone автономно (без ПК):** нативный **[SoundBridge.ipa](https://github.com/Sponak/soundbridge-sc/releases/tag/ios-latest)** — пошаговая инструкция установки и автообновления по Wi-Fi через **AltStore Classic**: **[📖 Инструкция для iPhone](docs/IOS_INSTALL.md)**
+  - **Источник AltStore (обновления как в App Store):** `https://raw.githubusercontent.com/Sponak/soundbridge-sc/main/sidestore-source.json`
 - **Android автономно (без ПК):** скачай и установи **[SoundBridge-Android.apk](https://github.com/Sponak/soundbridge-sc/releases/tag/android-latest)** (собирается автоматически в GitHub Actions на Rust + Tauri v2).
 - **iPhone и Android (PWA через ПК / Tailscale):** открой **📲 Пульт (QR)** в SoundBridge на ПК → вкладка **«📱 Слушать на телефоне»** → отсканируй QR-код. В Safari нажми **Поделиться → На экран Домой**, в Chrome — **Установить приложение**. Вне дома работает через бесплатный **Tailscale**.
 

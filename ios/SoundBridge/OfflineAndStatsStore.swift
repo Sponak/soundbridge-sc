@@ -254,7 +254,7 @@ final class StatsStore: ObservableObject {
     }
 }
 
-// MARK: - In-App Updater (TrollStore 1-Tap + SideStore + Direct IPA)
+// MARK: - In-App Updater (AltStore Classic)
 
 @MainActor
 final class AppUpdater: ObservableObject {
@@ -265,6 +265,7 @@ final class AppUpdater: ObservableObject {
     @Published var lastCheckMessage: String = ""
 
     private let ipaURL = "https://github.com/Sponak/soundbridge-sc/releases/download/ios-latest/SoundBridge.ipa"
+    let altStoreSourceURL = "https://raw.githubusercontent.com/Sponak/soundbridge-sc/main/sidestore-source.json"
 
     var installedBuildCommit: String {
         (Bundle.main.object(forInfoDictionaryKey: "SBBuildCommit") as? String) ?? ""
@@ -274,13 +275,8 @@ final class AppUpdater: ObservableObject {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "2.0.0"
     }
 
-    var canOpenTrollStore: Bool {
-        guard let url = URL(string: "apple-magnifier://") else { return false }
-        return UIApplication.shared.canOpenURL(url)
-    }
-
-    var canOpenSideStore: Bool {
-        guard let url = URL(string: "sidestore://") else { return false }
+    var canOpenAltStore: Bool {
+        guard let url = URL(string: "altstore://") else { return false }
         return UIApplication.shared.canOpenURL(url)
     }
 
@@ -352,32 +348,21 @@ final class AppUpdater: ObservableObject {
         return String(text[r])
     }
 
-    func installViaTrollStore() {
-        let target = status.ipaDownloadUrl.isEmpty ? ipaURL : status.ipaDownloadUrl
-        guard let encoded = target.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "apple-magnifier://install?url=\(encoded)") else { return }
+    func openAltStoreForUpdate() {
         if !status.publishedAt.isEmpty {
             UserDefaults.standard.set(status.publishedAt, forKey: "sb_ios_seen_release_ts")
         }
-        UIApplication.shared.open(url)
+        if let altUrl = URL(string: "altstore://"), UIApplication.shared.canOpenURL(altUrl) {
+            UIApplication.shared.open(altUrl)
+        } else if let encoded = altStoreSourceURL.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+                  let srcUrl = URL(string: "altstore://source?url=\(encoded)") {
+            UIApplication.shared.open(srcUrl)
+        }
     }
 
-    func installViaSideStore() {
-        let target = status.ipaDownloadUrl.isEmpty ? ipaURL : status.ipaDownloadUrl
-        guard let encoded = target.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "sidestore://install?url=\(encoded)") else { return }
-        if !status.publishedAt.isEmpty {
-            UserDefaults.standard.set(status.publishedAt, forKey: "sb_ios_seen_release_ts")
-        }
-        UIApplication.shared.open(url)
-    }
-
-    func openDirectIPADownload() {
-        let target = status.ipaDownloadUrl.isEmpty ? ipaURL : status.ipaDownloadUrl
-        guard let url = URL(string: target) else { return }
-        if !status.publishedAt.isEmpty {
-            UserDefaults.standard.set(status.publishedAt, forKey: "sb_ios_seen_release_ts")
-        }
+    func openAltStoreSource() {
+        guard let encoded = altStoreSourceURL.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "altstore://source?url=\(encoded)") else { return }
         UIApplication.shared.open(url)
     }
 }

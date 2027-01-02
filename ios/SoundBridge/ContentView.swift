@@ -95,7 +95,7 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $showNowPlaying) {
-            NowPlayingSheet(audio: audio, showEQ: $showEQ, showQueue: $showQueue)
+            NowPlayingSheet(audio: audio)
         }
         .sheet(isPresented: $showEQ) {
             EqualizerSheet(audio: audio)
@@ -162,13 +162,7 @@ private struct HomeRecsTab: View {
                             }
                             Spacer()
                             Button("Обновить") {
-                                if updater.canOpenTrollStore {
-                                    updater.installViaTrollStore()
-                                } else if updater.canOpenSideStore {
-                                    updater.installViaSideStore()
-                                } else {
-                                    updater.openDirectIPADownload()
-                                }
+                                updater.openAltStoreForUpdate()
                             }
                             .font(.caption.weight(.bold))
                             .padding(.horizontal, 12).padding(.vertical, 7)
@@ -764,8 +758,8 @@ private struct SettingsAndPCTab: View {
     var body: some View {
         NavigationStack {
             Form {
-                // In-App Updater (TrollStore 1-Tap / SideStore / Direct IPA)
-                Section("🔄 Обновления SoundBridge") {
+                // In-App Updater (AltStore Classic)
+                Section("🔄 Обновления (AltStore)") {
                     HStack {
                         Text("Версия")
                         Spacer()
@@ -792,23 +786,18 @@ private struct SettingsAndPCTab: View {
                     }
 
                     Button {
-                        updater.installViaTrollStore()
+                        updater.openAltStoreForUpdate()
                     } label: {
-                        Label("⚡ Обновить через TrollStore (1 тап)", systemImage: "bolt.circle.fill")
+                        Label("🔄 Открыть AltStore для обновления", systemImage: "arrow.down.app.fill")
                             .foregroundColor(audio.accentColor)
                             .font(.subheadline.weight(.bold))
                     }
 
                     Button {
-                        updater.installViaSideStore()
+                        UIPasteboard.general.string = updater.altStoreSourceURL
+                        audio.showToast("Ссылка источника AltStore скопирована 📋")
                     } label: {
-                        Label("📲 Обновить через SideStore", systemImage: "arrow.down.app")
-                    }
-
-                    Button {
-                        updater.openDirectIPADownload()
-                    } label: {
-                        Label("⬇ Скачать последний .ipa в Safari", systemImage: "safari")
+                        Label("📋 Скопировать ссылку источника AltStore", systemImage: "link")
                     }
                 }
 

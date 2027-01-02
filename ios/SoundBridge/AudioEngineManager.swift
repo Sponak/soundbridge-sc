@@ -98,6 +98,10 @@ final class AudioEngineManager: ObservableObject {
     private var usingAVPlayer = false
     private var avPlayer: AVPlayer?
     private var avEndObserver: Any?
+    private var avFailObserver: Any?
+    private var lastEngineFormat: AVAudioFormat?
+    private var playbackGen: UInt64 = 0
+    private var wasPlayingBeforeInterruption = false
 
     private var originalQueueOrder: [SCTrack] = []
     private var loadTask: Task<Void, Never>?
@@ -195,6 +199,46 @@ final class AudioEngineManager: ObservableObject {
             try session.setActive(true)
         } catch {
             print("AVAudioSession error:", error)
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] notif in
+            guard let info = notif.userInfo,
+                  let typeVal = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: typeVal) else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if type == .began {
+                    self.wasPlayingBeforeInterruption = self.isPlaying
+                    if self.isPlaying { self.pause() }
+                } else if type == .ended {
+                    let optVal = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                    let opts = AVAudioSession.InterruptionOptions(rawValue: optVal)
+                    if self.wasPlayingBeforeInterruption && opts.contains(.shouldResume) {
+                        try? AVAudioSession.sharedInstance().setActive(true)
+                        self.play()
+                    }
+                    self.wasPlayingBeforeInterruption = false
+                }
+            }
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] notif in
+            guard let info = notif.userInfo,
+                  let reasonVal = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: reasonVal) else { return }
+            if reason == .oldDeviceUnavailable {
+                Task { @MainActor [weak self] in
+                    if self?.isPlaying == true { self?.pause() }
+                }
+            }
         }
     }
 
@@ -378,10 +422,11 @@ final class AudioEngineManager: ObservableObject {
         guard !isStartingWave else { return }
         isStartingWave = true
         showToast("🌊 Запускаю Мою волну...")
+        let known = self.likes
         Task {
             defer { isStartingWave = false }
             do {
-                let tracks = try await SoundCloudAPI.shared.generateMyWave(mode: waveMode, mood: waveMood)
+                let tracks = try await SoundCloudAPI.shared.generateMyWave(mode: waveMode, mood: waveMood, knownLikes: known)
                 guard !tracks.isEmpty else {
                     showToast("Не удалось собрать волну — проверь связь")
                     return
@@ -422,6 +467,7 @@ final class AudioEngineManager: ObservableObject {
         let existingIds = Set(queue.map { $0.scId })
         let wMode = waveMode
         let wMood = waveMood
+        let known = self.likes
 
         Task {
             defer { isExtendingWave = false }
@@ -429,7 +475,7 @@ final class AudioEngineManager: ObservableObject {
             switch kind {
             case .none: return
             case .myWave:
-                more = (try? await SoundCloudAPI.shared.generateMyWave(mode: wMode, mood: wMood, excludeIds: existingIds)) ?? []
+                more = (try? await SoundCloudAPI.shared.generateMyWave(mode: wMode, mood: wMood, knownLikes: known, excludeIds: existingIds)) ?? []
             case .trackWave(let seed):
                 let anchor = queue.last ?? seed
                 more = await SoundCloudAPI.shared.generateTrackWave(seed: anchor, includeSeed: false, excludeIds: existingIds)
@@ -779,12 +825,17 @@ final class AudioEngineManager: ObservableObject {
     }
 
     private func stopAllPlayback() {
+        playbackGen &+= 1
         loadTask?.cancel()
         playerNode.stop()
         currentAudioFile = nil
         if let obs = avEndObserver {
             NotificationCenter.default.removeObserver(obs)
             avEndObserver = nil
+        }
+        if let fobs = avFailObserver {
+            NotificationCenter.default.removeObserver(fobs)
+            avFailObserver = nil
         }
         avPlayer?.pause()
         avPlayer = nil
@@ -797,8 +848,18 @@ final class AudioEngineManager: ObservableObject {
     }
 
     private func loadCurrentTrack(autoplay: Bool) {
+        playbackGen &+= 1
         loadTask?.cancel()
         playerNode.stop()
+        currentAudioFile = nil
+        if let obs = avEndObserver {
+            NotificationCenter.default.removeObserver(obs)
+            avEndObserver = nil
+        }
+        if let fobs = avFailObserver {
+            NotificationCenter.default.removeObserver(fobs)
+            avFailObserver = nil
+        }
         avPlayer?.pause()
         avPlayer = nil
         usingAVPlayer = false
@@ -879,7 +940,14 @@ final class AudioEngineManager: ObservableObject {
             } catch {
                 guard !Task.isCancelled, self.currentTrack?.uid == expectedUid else { return }
                 isLoadingTrack = false
+                consecutiveSkips += 1
                 showToast("Ошибка трека: \(error.localizedDescription)")
+                if consecutiveSkips <= 3 && queue.count > 1 {
+                    try? await Task.sleep(nanoseconds: 700_000_000)
+                    if !Task.isCancelled && self.currentTrack?.uid == expectedUid {
+                        nextTrack(manual: false)
+                    }
+                }
             }
         }
     }
@@ -892,32 +960,66 @@ final class AudioEngineManager: ObservableObject {
         duration = Double(fileLengthFrames) / max(1, fileSampleRate)
         usingAVPlayer = false
 
-        engine.disconnectNodeOutput(playerNode)
-        engine.connect(playerNode, to: timePitchNode, format: file.processingFormat)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        playerNode.stop()
+
+        let formatChanged = lastEngineFormat == nil
+            || lastEngineFormat?.sampleRate != file.processingFormat.sampleRate
+            || lastEngineFormat?.channelCount != file.processingFormat.channelCount
+
+        if formatChanged {
+            if engine.isRunning {
+                engine.stop()
+            }
+            engine.disconnectNodeOutput(playerNode)
+            engine.disconnectNodeOutput(timePitchNode)
+            engine.disconnectNodeOutput(eqNode)
+            engine.disconnectNodeOutput(reverbNode)
+            engine.connect(playerNode, to: timePitchNode, format: file.processingFormat)
+            engine.connect(timePitchNode, to: eqNode, format: file.processingFormat)
+            engine.connect(eqNode, to: reverbNode, format: file.processingFormat)
+            engine.connect(reverbNode, to: engine.mainMixerNode, format: file.processingFormat)
+            lastEngineFormat = file.processingFormat
+        }
+
         applyEQToNode()
         applyFXToNode()
 
-        if !engine.isRunning { try engine.start() }
+        if !engine.isRunning {
+            engine.prepare()
+            try engine.start()
+        }
         scheduleFileFromFrame(file, startFrame: 0, autoPlay: autoplay)
     }
 
     private func scheduleFileFromFrame(_ file: AVAudioFile, startFrame: AVAudioFramePosition, autoPlay: Bool) {
+        playbackGen &+= 1
+        let expectedGen = playbackGen
         playerNode.stop()
         seekFrameOffset = startFrame
         let remaining = AVAudioFrameCount(max(0, fileLengthFrames - startFrame))
-        guard remaining > 0 else { return }
+        guard remaining > 0 else {
+            nextTrack(manual: false)
+            return
+        }
 
-        let scheduledUid = currentTrack?.uid
-        playerNode.scheduleSegment(file, startingFrame: startFrame, frameCount: remaining, at: nil) { [weak self] in
+        playerNode.scheduleSegment(
+            file,
+            startingFrame: startFrame,
+            frameCount: remaining,
+            at: nil,
+            completionCallbackType: .dataPlayedBack
+        ) { [weak self] _ in
             Task { @MainActor in
-                guard let self, !self.usingAVPlayer, self.currentTrack?.uid == scheduledUid, self.isPlaying else { return }
-                if self.position >= max(1, self.duration - 1.5) {
-                    self.nextTrack(manual: false)
-                }
+                guard let self, self.playbackGen == expectedGen, !self.usingAVPlayer, self.isPlaying else { return }
+                self.nextTrack(manual: false)
             }
         }
 
         if autoPlay {
+            if !engine.isRunning {
+                try? engine.start()
+            }
             playerNode.play()
             isPlaying = true
         } else {
@@ -927,17 +1029,34 @@ final class AudioEngineManager: ObservableObject {
     }
 
     private func startAVPlayer(url: URL, autoplay: Bool) {
+        playbackGen &+= 1
+        let expectedGen = playbackGen
         usingAVPlayer = true
+        try? AVAudioSession.sharedInstance().setActive(true)
         let item = AVPlayerItem(url: url)
         let player = AVPlayer(playerItem: item)
         avPlayer = player
         if let obs = avEndObserver { NotificationCenter.default.removeObserver(obs) }
+        if let fobs = avFailObserver { NotificationCenter.default.removeObserver(fobs) }
         avEndObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
             object: item,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.nextTrack(manual: false) }
+            Task { @MainActor in
+                guard let self, self.playbackGen == expectedGen else { return }
+                self.nextTrack(manual: false)
+            }
+        }
+        avFailObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.playbackGen == expectedGen else { return }
+                self.nextTrack(manual: false)
+            }
         }
         if autoplay {
             player.rate = playbackSpeed
@@ -978,6 +1097,10 @@ final class AudioEngineManager: ObservableObject {
                   fileSampleRate > 0 {
             let curFrames = Double(seekFrameOffset) + Double(playerTime.sampleTime)
             position = max(0, min(duration, curFrames / fileSampleRate))
+            if duration > 1.5 && position >= duration - 0.12 && !playerNode.isPlaying {
+                nextTrack(manual: false)
+                return
+            }
         }
 
         if let cur = currentTrack, !markedCurrentPlayed {

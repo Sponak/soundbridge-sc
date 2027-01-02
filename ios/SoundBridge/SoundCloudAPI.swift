@@ -89,7 +89,7 @@ final class SoundCloudAPI {
         throw NSError(domain: "SoundCloud", code: 1, userInfo: [NSLocalizedDescriptionKey: "Не удалось получить client_id SoundCloud (проверь VPN)"])
     }
 
-    private func apiRequest(_ urlStr: String, method: String = "GET", retry: Bool = true) async throws -> Any {
+    private func apiRequest(_ urlStr: String, method: String = "GET", retry: Bool = true, timeout: TimeInterval = 15) async throws -> Any {
         let cid = try await getClientId(force: !retry)
         let fullStr: String
         if urlStr.contains("client_id=") {
@@ -100,7 +100,7 @@ final class SoundCloudAPI {
         }
         guard let url = URL(string: fullStr) else { throw URLError(.badURL) }
 
-        var req = URLRequest(url: url)
+        var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = method
         req.setValue(desktopUA, forHTTPHeaderField: "User-Agent")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -112,7 +112,7 @@ final class SoundCloudAPI {
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
 
         if (status == 401 || status == 403) && retry {
-            return try await apiRequest(urlStr, method: method, retry: false)
+            return try await apiRequest(urlStr, method: method, retry: false, timeout: timeout)
         }
         if status == 204 || data.isEmpty {
             return ["ok": true]
@@ -637,10 +637,28 @@ final class SoundCloudAPI {
         return kws.contains { hay.contains($0) }
     }
 
-    func generateMyWave(mode: WaveMode, mood: WaveMood, excludeIds: Set<String> = []) async throws -> [SCTrack] {
-        let likes = (try? await getMyLikes(force: false)) ?? []
+    private func getQuickSeedLikes() async -> [SCTrack] {
+        if !cachedLikes.isEmpty { return cachedLikes }
+        guard let me = await getMe(force: false) else { return [] }
+        // Fast single-page fetch (50 latest likes in ~0.4s instead of waiting for all 5000!)
+        guard let d = try? await apiRequest("https://api-v2.soundcloud.com/users/\(me.id)/track_likes?limit=50&linked_partitioning=1", timeout: 6) as? [String: Any],
+              let col = d["collection"] as? [[String: Any]] else { return [] }
+        var out: [SCTrack] = []
+        var seen = Set<String>()
+        for item in col {
+            let tDict = (item["track"] as? [String: Any]) ?? item
+            if let t = parseTrack(tDict, liked: true), seen.insert(t.scId).inserted {
+                out.append(t)
+            }
+        }
+        return out
+    }
+
+    func generateMyWave(mode: WaveMode, mood: WaveMood, knownLikes: [SCTrack] = [], excludeIds: Set<String> = []) async throws -> [SCTrack] {
+        // Ensure client_id is warmed once before parallel tasks
+        _ = try? await getClientId()
+        let likes = !knownLikes.isEmpty ? knownLikes : await getQuickSeedLikes()
         guard !likes.isEmpty else {
-            // Fallback for logged-out users: build wave from mood search
             let query = mood == .all ? "phonk chill electronic mix" : (mood.keywords.first ?? "chill")
             let found = (try? await searchTracks(query)) ?? []
             return found.shuffled()
@@ -652,16 +670,16 @@ final class SoundCloudAPI {
             seen.formUnion(likedIdSet)
         }
 
-        // Pick fresh random seeds matching mood first, then random likes
+        // Pick 3 fast random seeds with short 6s timeout so My Wave starts in ~1-2 seconds!
         let moodLikes = mood == .all ? likes : likes.filter { matchesMood($0, mood: mood) }
-        let seedPool = (moodLikes.count >= 3 ? moodLikes : likes).shuffled()
-        let seeds = Array(seedPool.prefix(5))
+        let seedPool = (moodLikes.count >= 2 ? moodLikes : likes).shuffled()
+        let seeds = Array(seedPool.prefix(3))
 
         var discovered: [SCTrack] = []
         await withTaskGroup(of: [SCTrack].self) { group in
             for seed in seeds {
                 group.addTask {
-                    guard let rd = try? await self.apiRequest("https://api-v2.soundcloud.com/tracks/\(seed.scId)/related?limit=16") as? [String: Any],
+                    guard let rd = try? await self.apiRequest("https://api-v2.soundcloud.com/tracks/\(seed.scId)/related?limit=18", timeout: 6) as? [String: Any],
                           let col = rd["collection"] as? [[String: Any]] else { return [] }
                     return col.compactMap { dict -> SCTrack? in
                         guard self.isPlayableWaveTrack(dict) else { return nil }
@@ -678,6 +696,13 @@ final class SoundCloudAPI {
             }
         }
 
+        if discovered.isEmpty {
+            let fallbackQ = mood == .all ? (likes.randomElement()?.artist ?? "chill") : (mood.keywords.first ?? "chill")
+            if let more = try? await searchTracks(fallbackQ) {
+                discovered = more.filter { seen.insert($0.scId).inserted }
+            }
+        }
+
         // Prioritize mood-matching tracks
         if mood != .all {
             let matching = discovered.filter { matchesMood($0, mood: mood) }.shuffled()
@@ -687,7 +712,6 @@ final class SoundCloudAPI {
             discovered.shuffle()
         }
 
-        // In Mix mode, blend ~35% favorite tracks in between discoveries
         if mode == .mix {
             let favPool = (moodLikes.isEmpty ? likes : moodLikes)
                 .filter { !excludeIds.contains($0.scId) }
@@ -695,7 +719,7 @@ final class SoundCloudAPI {
             var blended: [SCTrack] = []
             var dIdx = 0
             var fIdx = 0
-            while blended.count < 36 && (dIdx < discovered.count || fIdx < favPool.count) {
+            while blended.count < 32 && (dIdx < discovered.count || fIdx < favPool.count) {
                 if dIdx < discovered.count { blended.append(discovered[dIdx]); dIdx += 1 }
                 if dIdx < discovered.count { blended.append(discovered[dIdx]); dIdx += 1 }
                 if fIdx < favPool.count { blended.append(favPool[fIdx]); fIdx += 1 }
@@ -703,7 +727,7 @@ final class SoundCloudAPI {
             return blended
         }
 
-        return Array(discovered.prefix(36))
+        return Array(discovered.prefix(32))
     }
 
     func generateTrackWave(seed: SCTrack, includeSeed: Bool, excludeIds: Set<String> = []) async -> [SCTrack] {
