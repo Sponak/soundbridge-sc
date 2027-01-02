@@ -1,0 +1,19 @@
+{
+  "name": "SoundBridge",
+  "short_name": "SoundBridge",
+  "description": "SoundBridge — лёгкий SoundCloud плеер с Моей волной, умной перемешкой, EQ и офлайном",
+  "start_url": "/mobile",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#070a11",
+  "theme_color": "#070a11",
+  "icons": [
+    {
+      "src": "/icon.png",
+      "sizes": "192x192 512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

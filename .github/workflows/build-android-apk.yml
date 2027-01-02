@@ -1,0 +1,148 @@
+name: Build Android APK (Rust + Tauri v2)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'src-tauri/**'
+      - 'public/mobile.html'
+      - 'public/mobile.js'
+      - 'public/manifest.json'
+      - 'public/sw.js'
+      - 'public/vendor/**'
+      - 'assets/icon.png'
+      - 'package.json'
+      - '.github/workflows/build-android-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK & NDK environment
+        run: |
+          echo "ANDROID_HOME=${ANDROID_HOME:-/usr/local/lib/android/sdk}" >> $GITHUB_ENV
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          NDK_DIR=$(ls -d "$SDK_DIR/ndk/"* 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$NDK_DIR" ]; then
+            yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" "ndk;26.3.11579264"
+            NDK_DIR="$SDK_DIR/ndk/26.3.11579264"
+          fi
+          echo "NDK_HOME=$NDK_DIR" >> $GITHUB_ENV
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> $GITHUB_ENV
+          echo "Using SDK=$SDK_DIR NDK=$NDK_DIR"
+
+      - name: Setup Rust stable + Android target (arm64-v8a)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Rust Cargo cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: android-arm64
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Tauri CLI
+        run: npm install --no-audit --no-fund
+
+      - name: Initialize Tauri Android project
+        run: npx tauri android init --ci
+
+      - name: Patch AndroidManifest.xml for localhost audio & wake lock
+        run: |
+          MANIFEST="src-tauri/gen/android/app/src/main/AndroidManifest.xml"
+          if ! grep -q "usesCleartextTraffic" "$MANIFEST"; then
+            sed -i 's/<application/<application android:usesCleartextTraffic="true"/' "$MANIFEST"
+          fi
+          if ! grep -q "android.permission.WAKE_LOCK" "$MANIFEST"; then
+            sed -i 's/<application/<uses-permission android:name="android.permission.WAKE_LOCK" \/>\n    <application/' "$MANIFEST"
+          fi
+          cat "$MANIFEST"
+
+      - name: Build SoundBridge Android APK (arm64-v8a)
+        run: npx tauri android build --apk --target aarch64
+
+      - name: Align and sign release APK
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          mkdir -p dist-android
+          RAW_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*release*.apk" | head -n 1)
+          if [ -z "$RAW_APK" ]; then
+            echo "Release APK not found!"
+            find src-tauri/gen/android/app/build/outputs -maxdepth 5
+            exit 1
+          fi
+          echo "Found APK: $RAW_APK"
+
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" dist-android/aligned.apk
+
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > release.keystore
+            KS_PASS="${KEYSTORE_PASS:-soundbridge}"
+            ALIAS="${KEY_ALIAS:-soundbridge}"
+            K_PASS="${KEY_PASS:-$KS_PASS}"
+          else
+            keytool -genkey -v -keystore release.keystore -alias soundbridge \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass soundbridge -keypass soundbridge \
+              -dname "CN=SoundBridge, OU=OpenSource, O=Krigan, L=World, C=US"
+            KS_PASS="soundbridge"
+            ALIAS="soundbridge"
+            K_PASS="soundbridge"
+          fi
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks release.keystore \
+            --ks-pass "pass:$KS_PASS" \
+            --ks-key-alias "$ALIAS" \
+            --key-pass "pass:$K_PASS" \
+            --out dist-android/SoundBridge-Android.apk \
+            dist-android/aligned.apk
+
+          "$BUILD_TOOLS/apksigner" verify dist-android/SoundBridge-Android.apk
+          rm -f dist-android/aligned.apk release.keystore
+          (cd dist-android && sha256sum SoundBridge-Android.apk > SHA256SUMS.txt)
+          ls -lh dist-android
+          cat dist-android/SHA256SUMS.txt
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SoundBridge-Android-arm64-APK
+          path: dist-android/*
+
+      - name: Publish GitHub Release (android-latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete android-latest --yes 2>/dev/null || true
+          git tag -f android-latest
+          git push -f origin android-latest
+          gh release create android-latest \
+            dist-android/SoundBridge-Android.apk \
+            dist-android/SHA256SUMS.txt \
+            --title "SoundBridge Android (.apk) — Latest" \
+            --notes "Автономное Android-приложение **SoundBridge** (Rust + Tauri v2, arm64-v8a): Моя волна, Волна по треку, Любимые, Умная перемешка, Офлайн-треки, 10-полосный EQ & FX, Тексты песен LRCLIB. Работает без ПК!"

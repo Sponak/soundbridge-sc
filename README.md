@@ -71,7 +71,15 @@
 - **📌 Shadowless Floating Mini-Widget** — Live visualizer, interactive scrubber, play/pause/skip, like, volume, opacity slider (40–100%), always-on-top toggle, and click-track-to-focus.
 - **🎮 Discord Rich Presence & 📻 Last.fm Scrobbling** — Optional, zero-overhead when disabled.
 - **📊 Local Listening Stats (Mini-Wrapped) & 🕒 History** — Top artists, top tracks, total listening time, and RAM-capped recent history — 100% local on your PC.
-- **📲 Mobile Wi-Fi/Tailscale Remote & 🔵 Bluetooth A2DP Receiver** — Control PC playback from your phone via QR code, upload local audio files, or route phone audio directly into PC headphones via Windows WinRT A2DP Sink.
+- **📲 Mobile PWA Player, Wi-Fi/Tailscale Remote & 🔵 Bluetooth A2DP Receiver** — Listen directly on your phone (iPhone / Android via Wi-Fi or Tailscale with Home Screen PWA support), control PC playback via QR, upload local audio files, or route phone audio into PC headphones.
+
+---
+
+## 📱 Listen on Phone (iPhone & Android)
+
+- **iPhone & Android (PWA via PC / Tailscale):** Open **📲 Remote (QR)** in SoundBridge → **Listen on Phone** → scan the QR code. Add to Home Screen in Safari or install in Chrome; works away from home via free **Tailscale**.
+- **Android Standalone (No PC):** Download **[SoundBridge-Android.apk](https://github.com/Sponak/soundbridge-sc/releases/tag/android-latest)** (built automatically via GitHub Actions on Rust + Tauri v2).
+- **iPhone Standalone (No PC):** Native **[SoundBridge.ipa](https://github.com/Sponak/soundbridge-sc/releases/tag/ios-latest)** (install via free SideStore / Sideloadly).
 
 ---
 

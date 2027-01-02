@@ -5,6 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="theme-color" content="#070a11" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="apple-touch-icon" href="/icon.png" />
   <title>SoundBridge Пульт 🎧</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
@@ -19,7 +22,10 @@
           <div id="pcStatusText" style="font-size:11.5px;color:var(--text-muted);">Подключение к ПК...</div>
         </div>
       </div>
-      <span class="dot" id="pcStatusDot"></span>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <a href="/mobile" class="btn btn-sm btn-sc" style="text-decoration:none;padding:6px 10px;font-size:12px;">📱 Слушать здесь</a>
+        <span class="dot" id="pcStatusDot"></span>
+      </div>
     </header>
 
     <main class="remote-main">

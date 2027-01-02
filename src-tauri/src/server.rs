@@ -39,7 +39,20 @@ const ASSET_WIDGET_HTML: &str = include_str!("../../public/widget.html");
 const ASSET_WIDGET_JS: &str = include_str!("../../public/widget.js");
 const ASSET_REMOTE_HTML: &str = include_str!("../../public/remote.html");
 const ASSET_REMOTE_JS: &str = include_str!("../../public/remote.js");
+const ASSET_MOBILE_HTML: &str = include_str!("../../public/mobile.html");
+const ASSET_MOBILE_JS: &str = include_str!("../../public/mobile.js");
+const ASSET_MANIFEST_JSON: &str = include_str!("../../public/manifest.json");
+const ASSET_SW_JS: &str = include_str!("../../public/sw.js");
+const ASSET_ICON_PNG: &[u8] = include_bytes!("../../assets/icon.png");
 const ASSET_HLS_JS: &str = include_str!("../../public/vendor/hls.min.js");
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn open_external_path_or_url<P: AsRef<std::ffi::OsStr>>(target: P) {
+    let _ = open::that(target);
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn open_external_path_or_url<P: AsRef<std::ffi::OsStr>>(_target: P) {}
 
 pub const PORT: u16 = 3456;
 
@@ -1410,6 +1423,7 @@ fn qr_svg_data_url(text: &str) -> String {
     String::new()
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn build_network_urls() -> Vec<Value> {
     let mut out = Vec::new();
     if let Ok(ifaces) = local_ip_address::list_afinet_netifas() {
@@ -1434,8 +1448,10 @@ fn build_network_urls() -> Vec<Value> {
                 (name.clone(), 5)
             };
             let remote_url = format!("http://{}:{}/remote", ip_str, PORT);
+            let mobile_url = format!("http://{}:{}/mobile", ip_str, PORT);
             let player_url = format!("http://{}:{}", ip_str, PORT);
             let qr = qr_svg_data_url(&remote_url);
+            let mobile_qr = qr_svg_data_url(&mobile_url);
             out.push((
                 prio,
                 json!({
@@ -1443,14 +1459,21 @@ fn build_network_urls() -> Vec<Value> {
                     "label": label,
                     "ip": ip_str,
                     "remoteUrl": remote_url,
+                    "mobileUrl": mobile_url,
                     "playerUrl": player_url,
-                    "qrDataUrl": qr
+                    "qrDataUrl": qr,
+                    "mobileQrDataUrl": mobile_qr
                 }),
             ));
         }
     }
     out.sort_by_key(|(p, _)| *p);
     out.into_iter().map(|(_, v)| v).collect()
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn build_network_urls() -> Vec<Value> {
+    Vec::new()
 }
 
 async fn serve_file_with_range(path: PathBuf, headers: HeaderMap) -> Response {
@@ -1683,13 +1706,17 @@ async fn handle_ws_socket(socket: WebSocket, ctx: Arc<AppContext>) {
 async fn api_info(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
     let bt_state = ctx.bt.get_state().await;
     let sc_user = ctx.state.lock().unwrap().sc_user.clone();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let host = hostname::get()
         .ok()
         .and_then(|h| h.into_string().ok())
         .unwrap_or_else(|| "Windows-PC".to_string());
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let host = "Mobile".to_string();
     Json(json!({
         "port": PORT,
         "hostname": host,
+        "platform": std::env::consts::OS,
         "networks": build_network_urls(),
         "bluetooth": bt_state,
         "scUser": sc_user,
@@ -1822,22 +1849,46 @@ async fn api_sc_recs(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
     Json(data)
 }
 
-async fn api_sc_my_wave(State(ctx): State<Arc<AppContext>>) -> Response {
-    let (w_mode, w_mood) = {
+async fn api_sc_my_wave(
+    State(ctx): State<Arc<AppContext>>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let body_val = body.map(|Json(v)| v);
+    let local_only = body_val
+        .as_ref()
+        .and_then(|v| v.get("localOnly"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let (default_mode, default_mood) = {
         let st = ctx.state.lock().unwrap();
         (st.wave_mode.clone(), st.wave_mood.clone())
     };
+    let w_mode = body_val
+        .as_ref()
+        .and_then(|v| v.get("waveMode"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or(default_mode);
+    let w_mood = body_val
+        .as_ref()
+        .and_then(|v| v.get("waveMood"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or(default_mood);
+
     match ctx.sc.generate_my_wave(&w_mode, &w_mood).await {
         Ok((tracks, seed_artists)) => {
             let cnt = tracks.len();
-            *ctx.wave_seed_track.lock().unwrap() = None;
-            ctx.replace_queue_and_play(
-                tracks.clone(),
-                0,
-                "🌊 Моя волна".to_string(),
-                Some(true),
-                "all_no_repeat",
-            );
+            if !local_only {
+                *ctx.wave_seed_track.lock().unwrap() = None;
+                ctx.replace_queue_and_play(
+                    tracks.clone(),
+                    0,
+                    "🌊 Моя волна".to_string(),
+                    Some(true),
+                    "all_no_repeat",
+                );
+            }
             Json(json!({
                 "ok": true,
                 "queued": cnt,
@@ -1864,12 +1915,16 @@ async fn api_sc_track_wave(
     let Ok(track) = serde_json::from_value::<Track>(body.get("track").cloned().unwrap_or(Value::Null)) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "Не передан трек" }))).into_response();
     };
-    match ctx.sc.generate_track_wave(&track, true).await {
+    let local_only = body.get("localOnly").and_then(|v| v.as_bool()).unwrap_or(false);
+    let include_seed = body.get("includeSeed").and_then(|v| v.as_bool()).unwrap_or(true);
+    match ctx.sc.generate_track_wave(&track, include_seed).await {
         Ok(tracks) => {
             let cnt = tracks.len();
-            *ctx.wave_seed_track.lock().unwrap() = Some(track.clone());
-            let title = format!("🌊 Волна: {}", track.title);
-            ctx.replace_queue_and_play(tracks.clone(), 0, title, Some(true), "all_no_repeat");
+            if !local_only {
+                *ctx.wave_seed_track.lock().unwrap() = Some(track.clone());
+                let title = format!("🌊 Волна: {}", track.title);
+                ctx.replace_queue_and_play(tracks.clone(), 0, title, Some(true), "all_no_repeat");
+            }
             Json(json!({
                 "ok": true,
                 "queued": cnt,
@@ -2691,7 +2746,7 @@ async fn api_settings_offline_dir(
 async fn api_settings_open_offline_dir(State(ctx): State<Arc<AppContext>>) -> Json<Value> {
     let dir = ctx.offline.get_dir();
     let _ = fs::create_dir_all(&dir);
-    let _ = open::that(dir);
+    open_external_path_or_url(dir);
     Json(json!({ "ok": true }))
 }
 
@@ -3010,7 +3065,7 @@ async fn api_bug_report_open_folder(
         if !fname.is_empty() && !fname.contains("..") && !fname.contains('/') && !fname.contains('\\') {
             let dir = ctx.data_dir.join("bug-reports").join(fname);
             if dir.exists() {
-                let _ = open::that(dir);
+                open_external_path_or_url(dir);
                 return Json(json!({ "ok": true }));
             }
         }
@@ -3374,6 +3429,19 @@ async fn static_css(body: &'static str) -> Response {
 async fn static_js(body: &'static str) -> Response {
     ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], body).into_response()
 }
+async fn static_json(body: &'static str) -> Response {
+    ([(header::CONTENT_TYPE, "application/manifest+json; charset=utf-8")], body).into_response()
+}
+async fn static_png(body: &'static [u8]) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        body,
+    )
+        .into_response()
+}
 
 #[derive(Deserialize)]
 struct LyricsQuery {
@@ -3709,6 +3777,12 @@ pub fn build_router(ctx: Arc<AppContext>) -> Router {
         .route("/remote", get(|| static_html(ASSET_REMOTE_HTML)))
         .route("/remote.html", get(|| static_html(ASSET_REMOTE_HTML)))
         .route("/remote.js", get(|| static_js(ASSET_REMOTE_JS)))
+        .route("/mobile", get(|| static_html(ASSET_MOBILE_HTML)))
+        .route("/mobile.html", get(|| static_html(ASSET_MOBILE_HTML)))
+        .route("/mobile.js", get(|| static_js(ASSET_MOBILE_JS)))
+        .route("/manifest.json", get(|| static_json(ASSET_MANIFEST_JSON)))
+        .route("/sw.js", get(|| static_js(ASSET_SW_JS)))
+        .route("/icon.png", get(|| static_png(ASSET_ICON_PNG)))
         .route("/vendor/hls.min.js", get(|| static_js(ASSET_HLS_JS)))
         .route("/ws", get(ws_handler))
         .route("/api/info", get(api_info))

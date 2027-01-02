@@ -4707,6 +4707,7 @@
   }
 
   // ---------- Network QR ----------
+  let qrMode = 'mobile';
   async function loadServerInfo() {
     try {
       const res = await fetch('/api/info');
@@ -4721,8 +4722,27 @@
       <button class="net-tab ${i === selectedNetIdx ? 'active' : ''}" data-net="${i}">${escHtml(n.label)}</button>
     `).join('');
     const cur = networks[selectedNetIdx] || networks[0];
-    $('qrWrap').innerHTML = `<img src="${cur.qrDataUrl}" alt="QR" />`;
-    $('qrUrl').textContent = cur.remoteUrl;
+    const isMob = qrMode === 'mobile';
+    const imgSrc = (isMob && cur.mobileQrDataUrl) ? cur.mobileQrDataUrl : cur.qrDataUrl;
+    const urlTxt = (isMob && cur.mobileUrl) ? cur.mobileUrl : cur.remoteUrl;
+    $('qrWrap').innerHTML = `<img src="${imgSrc}" alt="QR" />`;
+    $('qrUrl').textContent = urlTxt;
+    if ($('qrModeHint')) {
+      $('qrModeHint').textContent = isMob
+        ? 'Звук играет прямо в наушниках телефона (iPhone / Android). В Safari нажми «Поделиться → На экран Домой», в Chrome — «Установить приложение». Для музыки вне дома включи бесплатный Tailscale.'
+        : 'Управляй SoundBridge на ПК с телефона, запускай умную перемешку и отправляй MP3/FLAC с телефона в наушники ПК.';
+    }
+    document.querySelectorAll('#qrModeTabs [data-qrmode]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.qrmode === qrMode);
+    });
+  }
+  if ($('qrModeTabs')) {
+    $('qrModeTabs').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-qrmode]');
+      if (!b) return;
+      qrMode = b.dataset.qrmode || 'mobile';
+      renderNetworkQr();
+    });
   }
   $('netTabs').addEventListener('click', (e) => {
     const b = e.target.closest('[data-net]');

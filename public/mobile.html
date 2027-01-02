@@ -1,0 +1,626 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#070a11" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="SoundBridge" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/png" href="/icon.png" />
+  <link rel="apple-touch-icon" href="/icon.png" />
+  <title>SoundBridge — Мобильный плеер</title>
+  <style>
+    :root {
+      --bg: #070a11;
+      --bg2: #0d121f;
+      --card: rgba(255, 255, 255, 0.05);
+      --card-hover: rgba(255, 255, 255, 0.09);
+      --border: rgba(255, 255, 255, 0.09);
+      --text: #f4f6fb;
+      --muted: #8b95ad;
+      --sc: #ff5500;
+      --sc-rgb: 255, 85, 0;
+      --sc-soft: rgba(255, 85, 0, 0.16);
+      --sc-glow: rgba(255, 85, 0, 0.36);
+      --ok: #22c55e;
+      --danger: #ef4444;
+      --safe-top: env(safe-area-inset-top, 0px);
+      --safe-bot: env(safe-area-inset-bottom, 0px);
+    }
+
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0; padding: 0; height: 100%; width: 100%;
+      background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      overscroll-behavior: none;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .app {
+      display: flex; flex-direction: column; height: 100dvh; max-width: 680px; margin: 0 auto;
+      background: radial-gradient(circle at 50% -10%, rgba(var(--sc-rgb), 0.16), transparent 55%), var(--bg);
+      position: relative; overflow: hidden;
+    }
+
+    .m-header {
+      padding: calc(var(--safe-top) + 10px) 14px 10px;
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      background: rgba(7, 10, 17, 0.85); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border); flex-shrink: 0; z-index: 10;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .brand-ico {
+      width: 34px; height: 34px; border-radius: 10px; flex-shrink: 0;
+      background: linear-gradient(135deg, var(--sc), #ff8800);
+      display: grid; place-items: center; font-size: 18px; box-shadow: 0 4px 14px var(--sc-glow);
+    }
+    .brand-title { font-weight: 800; font-size: 15px; letter-spacing: -0.2px; }
+    .brand-sub { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    .m-main {
+      flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch;
+      padding: 12px 14px calc(150px + var(--safe-bot));
+    }
+
+    .tab-view { display: none; }
+    .tab-view.active { display: block; animation: fadeIn .16s ease; }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 16px; padding: 14px; margin-bottom: 12px;
+    }
+    .card-title { font-weight: 800; font-size: 15px; margin: 0 0 8px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .muted { color: var(--muted); font-size: 12.5px; }
+
+    /* Wave Hero */
+    .wave-hero {
+      background: linear-gradient(135deg, rgba(var(--sc-rgb), 0.25), rgba(13, 18, 31, 0.92));
+      border: 1px solid rgba(var(--sc-rgb), 0.42);
+      border-radius: 20px; padding: 16px; margin-bottom: 12px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+    }
+    .wave-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+    .wave-btn {
+      border: none; border-radius: 999px; padding: 12px 18px;
+      background: var(--sc); color: #fff; font-weight: 800; font-size: 14px;
+      display: inline-flex; align-items: center; gap: 8px; cursor: pointer;
+      box-shadow: 0 6px 20px var(--sc-glow); transition: transform .12s;
+    }
+    .wave-btn:active { transform: scale(0.96); }
+
+    .btn {
+      border: 1px solid var(--border); background: rgba(255,255,255,0.06); color: var(--text);
+      border-radius: 12px; padding: 10px 13px; font-weight: 700; font-size: 13px;
+      cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      text-decoration: none; transition: background .15s, transform .1s;
+    }
+    .btn:active { transform: scale(0.97); }
+    .btn-sc { background: var(--sc); border-color: transparent; color: #fff; box-shadow: 0 4px 16px var(--sc-glow); }
+    .btn-sm { padding: 7px 10px; font-size: 12px; border-radius: 10px; }
+    .btn-danger { background: rgba(239, 68, 68, 0.16); border-color: rgba(239, 68, 68, 0.4); color: #fca5a5; }
+    .btn-ghost { background: transparent; border-color: transparent; }
+
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    .chip {
+      border: 1px solid var(--border); background: rgba(255,255,255,0.05); color: var(--text);
+      border-radius: 999px; padding: 6px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .chip.active { background: var(--sc-soft); border-color: var(--sc); color: #fff; }
+
+    .row { display: flex; align-items: center; gap: 8px; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+
+    input[type="text"], input[type="search"], input[type="password"] {
+      width: 100%; background: rgba(255,255,255,0.06); border: 1px solid var(--border);
+      color: var(--text); border-radius: 12px; padding: 10px 12px; font-size: 14px; outline: none;
+    }
+    input:focus { border-color: var(--sc); }
+
+    /* Track List */
+    .track-list { display: flex; flex-direction: column; gap: 6px; }
+    .track-row {
+      display: flex; align-items: center; gap: 10px; padding: 8px;
+      border-radius: 12px; background: rgba(255,255,255,0.03); border: 1px solid transparent;
+      cursor: pointer; transition: background .12s;
+    }
+    .track-row:active { background: rgba(255,255,255,0.09); }
+    .track-row.playing { background: var(--sc-soft); border-color: rgba(var(--sc-rgb), 0.45); }
+    .t-art {
+      width: 46px; height: 46px; border-radius: 9px; object-fit: cover; flex-shrink: 0;
+      background: #141a2b; display: grid; place-items: center; font-size: 18px; overflow: hidden;
+    }
+    .t-art img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .t-meta { flex: 1; min-width: 0; }
+    .t-title { font-weight: 700; font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .t-artist { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
+    .t-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+    .icon-btn {
+      width: 34px; height: 34px; border-radius: 10px; border: none;
+      background: rgba(255,255,255,0.06); color: var(--text); font-size: 15px;
+      display: grid; place-items: center; cursor: pointer;
+    }
+    .icon-btn:active { background: rgba(255,255,255,0.16); }
+
+    /* Horizontal playlist cards */
+    .h-scroll { display: flex; gap: 10px; overflow-x: auto; padding-bottom: 4px; scrollbar-width: none; }
+    .h-scroll::-webkit-scrollbar { display: none; }
+    .pl-card {
+      width: 132px; flex-shrink: 0; background: rgba(255,255,255,0.04);
+      border: 1px solid var(--border); border-radius: 14px; padding: 8px; cursor: pointer;
+    }
+    .pl-art {
+      width: 114px; height: 114px; border-radius: 10px; background: #141a2b;
+      overflow: hidden; display: grid; place-items: center; font-size: 28px; margin-bottom: 7px;
+    }
+    .pl-art img { width: 100%; height: 100%; object-fit: cover; }
+    .pl-name { font-weight: 700; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .pl-sub { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    /* Mini Player */
+    .mini-player {
+      position: fixed; left: 50%; transform: translateX(-50%);
+      width: calc(100% - 16px); max-width: 664px;
+      bottom: calc(64px + var(--safe-bot));
+      background: rgba(18, 24, 38, 0.94); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+      border: 1px solid rgba(var(--sc-rgb), 0.35); border-radius: 16px;
+      padding: 8px 10px; display: flex; align-items: center; gap: 10px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55); z-index: 30;
+    }
+    .mini-player.hidden { display: none; }
+    .mini-progress {
+      position: absolute; left: 10px; right: 10px; bottom: 0; height: 2.5px;
+      background: rgba(255,255,255,0.1); border-radius: 2px; overflow: hidden;
+    }
+    .mini-progress-fill { height: 100%; width: 0%; background: var(--sc); transition: width .25s linear; }
+
+    /* Bottom Navigation */
+    .bottom-nav {
+      position: fixed; left: 50%; transform: translateX(-50%);
+      width: 100%; max-width: 680px; bottom: 0;
+      padding: 6px 6px calc(6px + var(--safe-bot));
+      background: rgba(7, 10, 17, 0.95); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+      border-top: 1px solid var(--border);
+      display: grid; grid-template-columns: repeat(5, 1fr); gap: 2px; z-index: 35;
+    }
+    .nav-btn {
+      border: none; background: transparent; color: var(--muted);
+      display: flex; flex-direction: column; align-items: center; gap: 2px;
+      padding: 4px 2px; font-size: 10.5px; font-weight: 600; cursor: pointer; border-radius: 10px;
+    }
+    .nav-btn .ico { font-size: 19px; line-height: 1.1; }
+    .nav-btn.active { color: var(--sc); }
+
+    /* Fullscreen Now Playing Sheet */
+    .sheet {
+      position: fixed; inset: 0; z-index: 60; background: #070a11;
+      display: flex; flex-direction: column; max-width: 680px; margin: 0 auto;
+      padding: calc(var(--safe-top) + 10px) 18px calc(var(--safe-bot) + 16px);
+      background: radial-gradient(circle at 50% 18%, rgba(var(--sc-rgb), 0.28), transparent 55%), #070a11;
+      transition: transform .24s cubic-bezier(.22,.8,.36,1), opacity .2s;
+      overflow-y: auto;
+    }
+    .sheet.hidden { display: none; }
+    .np-art {
+      width: min(74vw, 310px); height: min(74vw, 310px); margin: 14px auto 18px;
+      border-radius: 22px; background: #141a2b; overflow: hidden;
+      display: grid; place-items: center; font-size: 64px;
+      box-shadow: 0 20px 50px rgba(0,0,0,0.6), 0 0 36px var(--sc-glow);
+      flex-shrink: 0;
+    }
+    .np-art img { width: 100%; height: 100%; object-fit: cover; }
+    .np-title { font-size: 20px; font-weight: 800; text-align: center; margin-bottom: 4px; }
+    .np-artist { font-size: 14px; color: var(--muted); text-align: center; margin-bottom: 14px; }
+
+    input[type="range"] {
+      -webkit-appearance: none; appearance: none; width: 100%; height: 5px;
+      background: rgba(255,255,255,0.16); border-radius: 999px; outline: none;
+    }
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none; appearance: none; width: 16px; height: 16px;
+      border-radius: 50%; background: var(--sc); cursor: pointer; box-shadow: 0 0 10px var(--sc-glow);
+    }
+
+    .np-controls { display: flex; align-items: center; justify-content: center; gap: 16px; margin: 16px 0; }
+    .np-play {
+      width: 68px; height: 68px; border-radius: 50%; border: none;
+      background: var(--sc); color: #fff; font-size: 26px;
+      display: grid; place-items: center; cursor: pointer; box-shadow: 0 8px 26px var(--sc-glow);
+    }
+    .np-ctrl {
+      width: 46px; height: 46px; border-radius: 50%; border: 1px solid var(--border);
+      background: rgba(255,255,255,0.06); color: var(--text); font-size: 18px;
+      display: grid; place-items: center; cursor: pointer;
+    }
+    .np-ctrl.active { color: var(--sc); border-color: var(--sc); background: var(--sc-soft); }
+
+    .np-tools { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 8px; }
+    .tool-btn {
+      border: 1px solid var(--border); background: rgba(255,255,255,0.05); color: var(--text);
+      border-radius: 12px; padding: 9px 4px; font-size: 11px; font-weight: 700;
+      display: flex; flex-direction: column; align-items: center; gap: 3px; cursor: pointer;
+    }
+    .tool-btn.active { border-color: var(--sc); background: var(--sc-soft); color: #fff; }
+    .tool-btn span:first-child { font-size: 17px; }
+
+    /* Modal (EQ / Lyrics / Action / Playlist) */
+    .modal-bg {
+      position: fixed; inset: 0; z-index: 80; background: rgba(0,0,0,0.72);
+      backdrop-filter: blur(8px); display: flex; align-items: flex-end; justify-content: center;
+    }
+    .modal-bg.hidden { display: none; }
+    .modal-box {
+      width: 100%; max-width: 680px; max-height: 82dvh; overflow-y: auto;
+      background: #0e1424; border-top: 1px solid var(--border);
+      border-radius: 22px 22px 0 0; padding: 16px 16px calc(18px + var(--safe-bot));
+    }
+
+    /* EQ sliders */
+    .eq-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px 6px; margin: 12px 0; }
+    .eq-band { display: flex; flex-direction: column; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); }
+    .eq-band input { width: 100%; }
+
+    /* Lyrics */
+    .lyrics-box { display: flex; flex-direction: column; gap: 8px; padding: 8px 0; }
+    .lyric-line { font-size: 15px; line-height: 1.45; color: var(--muted); padding: 4px 8px; border-radius: 8px; cursor: pointer; transition: all .15s; }
+    .lyric-line.active { color: #fff; font-weight: 800; font-size: 17px; background: var(--sc-soft); }
+
+    .badge {
+      display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px;
+      border-radius: 999px; font-size: 11px; font-weight: 700;
+      background: var(--sc-soft); color: #fff; border: 1px solid rgba(var(--sc-rgb), 0.35);
+    }
+    .badge.ok { background: rgba(34,197,94,0.16); border-color: rgba(34,197,94,0.45); color: #86efac; }
+
+    .empty { text-align: center; padding: 24px 12px; color: var(--muted); font-size: 13px; }
+    .hidden { display: none !important; }
+
+    .toasts {
+      position: fixed; left: 50%; transform: translateX(-50%);
+      bottom: calc(134px + var(--safe-bot)); z-index: 100;
+      display: flex; flex-direction: column; gap: 6px; width: min(92vw, 420px); pointer-events: none;
+    }
+    .toast {
+      background: rgba(16, 22, 36, 0.96); border: 1px solid rgba(var(--sc-rgb), 0.55);
+      color: #fff; padding: 10px 14px; border-radius: 12px; font-size: 13px; font-weight: 600;
+      text-align: center; box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="m-header">
+      <div class="brand">
+        <div class="brand-ico">🎧</div>
+        <div style="min-width:0;">
+          <div class="brand-title">SoundBridge</div>
+          <div class="brand-sub" id="mSubStatus">Звук на телефоне</div>
+        </div>
+      </div>
+      <div class="row">
+        <a href="/remote" id="switchRemoteBtn" class="btn btn-sm">🎛 Пульт ПК</a>
+        <button class="btn btn-sm btn-sc hidden" id="installPwaBtn">📲 Установить</button>
+      </div>
+    </header>
+
+    <main class="m-main">
+      <!-- TAB 1: HOME & WAVE -->
+      <section class="tab-view active" id="view-home">
+        <div class="wave-hero">
+          <div class="wave-top">
+            <div>
+              <div style="font-size:18px;font-weight:800;">🌊 Моя волна</div>
+              <div class="muted" id="mWaveSubtitle">Бесконечный поток под твой вкус</div>
+            </div>
+            <button class="wave-btn" id="mStartWaveBtn">▶ Старт</button>
+          </div>
+          <div class="chips" id="mWaveModeChips" style="margin-bottom:8px;">
+            <button class="chip active" data-wmode="discovery">✨ Открытия</button>
+            <button class="chip" data-wmode="mix">🔥 Микс с лайками</button>
+          </div>
+          <div class="chips" id="mWaveMoodChips">
+            <button class="chip active" data-wmood="all">🎧 Всё</button>
+            <button class="chip" data-wmood="chill">🌙 Чилл</button>
+            <button class="chip" data-wmood="energy">⚡ Энергия</button>
+            <button class="chip" data-wmood="night">🌃 Ночь</button>
+            <button class="chip" data-wmood="rap">🎤 Рэп</button>
+            <button class="chip" data-wmood="rock">🎸 Рок</button>
+          </div>
+        </div>
+
+        <div class="grid2" style="margin-bottom:12px;">
+          <button class="btn btn-sc" id="mQuickShuffleAll">🔀 Перемешать ВСЕ</button>
+          <button class="btn" id="mQuickShuffleNew">✨ Только новые</button>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>✨ Рекомендации и миксы</span>
+            <button class="btn btn-sm" id="mRefreshRecsBtn">↻</button>
+          </div>
+          <div class="h-scroll" id="mRecsPlaylists">
+            <div class="empty" style="padding:12px;">Загрузка подборок...</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>⚡ Лента подписок</span>
+            <button class="btn btn-sm" id="mRefreshFeedBtn">↻</button>
+          </div>
+          <div class="track-list" id="mFeedList">
+            <div class="empty">Нажми ↻ или войди в SoundCloud</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: LIBRARY -->
+      <section class="tab-view" id="view-lib">
+        <div class="chips" id="mLibSubTabs" style="margin-bottom:12px;">
+          <button class="chip active" data-lib="likes">❤️ Любимые</button>
+          <button class="chip" data-lib="playlists">💿 Плейлисты</button>
+          <button class="chip" data-lib="offline">📥 Офлайн</button>
+          <button class="chip" data-lib="uploads">📂 Локальные</button>
+        </div>
+
+        <div id="lib-likes">
+          <div class="card">
+            <div class="row" style="margin-bottom:8px;">
+              <input type="search" id="mLikesFilter" placeholder="Поиск среди любимых..." />
+              <button class="btn btn-sm" id="mLikesRefreshBtn">↻</button>
+            </div>
+            <div class="row">
+              <button class="btn btn-sm btn-sc" id="mLikesPlayOrder" style="flex:1;">▶ По порядку</button>
+              <button class="btn btn-sm" id="mLikesShuffle" style="flex:1;">🔀 Перемешать</button>
+            </div>
+          </div>
+          <div class="track-list" id="mLikesList">
+            <div class="empty">Загрузка любимых треков...</div>
+          </div>
+        </div>
+
+        <div id="lib-playlists" class="hidden">
+          <div class="track-list" id="mPlaylistsList">
+            <div class="empty">Загрузка плейлистов...</div>
+          </div>
+        </div>
+
+        <div id="lib-offline" class="hidden">
+          <div class="card">
+            <div class="card-title">
+              <span>📥 Офлайн-треки</span>
+              <button class="btn btn-sm btn-sc" id="mOfflinePlayAll">▶ Играть всё</button>
+            </div>
+            <div class="muted">Работают без интернета и VPN. Нажми ⬇ на любом треке, чтобы сохранить.</div>
+          </div>
+          <div class="track-list" id="mOfflineList">
+            <div class="empty">Пока нет сохранённых треков</div>
+          </div>
+        </div>
+
+        <div id="lib-uploads" class="hidden">
+          <div class="card">
+            <div class="card-title">
+              <span>📂 Загруженные файлы</span>
+              <button class="btn btn-sm" id="mUploadsRefresh">↻</button>
+            </div>
+            <div class="track-list" id="mUploadsList">
+              <div class="empty">Нет загруженных MP3/FLAC файлов</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: SEARCH -->
+      <section class="tab-view" id="view-search">
+        <div class="card">
+          <div class="row" style="margin-bottom:8px;">
+            <input type="search" id="mSearchInput" placeholder="Артист, трек или ссылка SoundCloud..." />
+            <button class="btn btn-sc" id="mSearchBtn">Найти</button>
+          </div>
+          <div class="chips" id="mSearchChips">
+            <button class="chip" data-q="phonk">🔥 Phonk</button>
+            <button class="chip" data-q="lofi chill">🌙 Lo-Fi</button>
+            <button class="chip" data-q="deep house">🚗 Deep House</button>
+            <button class="chip" data-q="russian rap">🎤 Рэп</button>
+            <button class="chip" data-q="drum and bass">⚡ DnB</button>
+          </div>
+        </div>
+        <div class="track-list" id="mSearchResults">
+          <div class="empty">Введи запрос или вставь ссылку https://soundcloud.com/...</div>
+        </div>
+      </section>
+
+      <!-- TAB 4: QUEUE -->
+      <section class="tab-view" id="view-queue">
+        <div class="card">
+          <div class="card-title">
+            <span id="mQueueTitle">🎶 Очередь (0)</span>
+            <button class="btn btn-sm btn-danger" id="mClearQueueBtn">Очистить</button>
+          </div>
+          <div class="muted" id="mQueueSubtitle">Локальная очередь этого телефона</div>
+        </div>
+        <div class="track-list" id="mQueueList">
+          <div class="empty">Очередь пуста — запусти Мою волну или выбери трек</div>
+        </div>
+      </section>
+
+      <!-- TAB 5: PROFILE & SETTINGS -->
+      <section class="tab-view" id="view-profile">
+        <div class="card">
+          <div class="card-title"><span>👤 Аккаунт SoundCloud</span></div>
+          <div id="mUserBox" class="muted" style="margin-bottom:10px;">Проверка входа...</div>
+          <div id="mLoginBox" class="hidden">
+            <button class="btn btn-sc" id="mOpenLoginWinBtn" style="width:100%;margin-bottom:10px;">☁️ Войти в SoundCloud</button>
+            <div class="muted" style="margin-bottom:6px;">Или вставь <code>oauth_token</code> из cookie SoundCloud:</div>
+            <div class="row">
+              <input type="password" id="mTokenInput" placeholder="oauth_token..." />
+              <button class="btn btn-sm btn-sc" id="mTokenSaveBtn">Войти</button>
+            </div>
+          </div>
+          <div id="mLoggedInActions" class="hidden row">
+            <button class="btn btn-sm" id="mRefreshUserBtn" style="flex:1;">↻ Обновить профиль</button>
+            <button class="btn btn-sm btn-danger" id="mLogoutBtn">Выйти</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title"><span>🎨 Цвет акцента</span></div>
+          <div class="row">
+            <input type="color" id="mAccentPicker" value="#ff5500" style="width:46px;height:38px;border:none;background:none;cursor:pointer;" />
+            <div class="chips" id="mAccentPresets">
+              <button class="chip" data-col="#ff5500">🟠 SC</button>
+              <button class="chip" data-col="#a855f7">🟣 Неон</button>
+              <button class="chip" data-col="#3b82f6">🔵 Синий</button>
+              <button class="chip" data-col="#22c55e">🟢 Лайм</button>
+              <button class="chip" data-col="#ec4899">🩷 Розовый</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" id="mPwaTipsCard">
+          <div class="card-title"><span>📱 Как добавить как приложение</span></div>
+          <div class="muted" style="line-height:1.5;">
+            <b>iPhone (Safari):</b> нажми «Поделиться» ⬆ → «На экран Домой».<br/>
+            <b>Android (Chrome):</b> меню ⋮ → «Установить приложение».<br/>
+            <b>Вне дома:</b> установи бесплатный <b>Tailscale</b> на ПК и телефон — и слушай свою медиатеку из любой точки мира.
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Sticky Mini Player -->
+    <div class="mini-player hidden" id="miniPlayer">
+      <div class="t-art" id="miniArt" style="width:42px;height:42px;">🎵</div>
+      <div class="t-meta" id="miniOpenBtn" style="cursor:pointer;">
+        <div class="t-title" id="miniTitle">Ничего не играет</div>
+        <div class="t-artist" id="miniArtist">SoundBridge</div>
+      </div>
+      <button class="icon-btn" id="miniPlayBtn" style="background:var(--sc);color:#fff;width:38px;height:38px;">▶</button>
+      <button class="icon-btn" id="miniNextBtn" style="width:36px;height:36px;">⏭</button>
+      <div class="mini-progress"><div class="mini-progress-fill" id="miniProgressFill"></div></div>
+    </div>
+
+    <!-- Bottom Tab Navigation -->
+    <nav class="bottom-nav">
+      <button class="nav-btn active" data-tab="home"><span class="ico">🌊</span>Волна</button>
+      <button class="nav-btn" data-tab="lib"><span class="ico">❤️</span>Медиатека</button>
+      <button class="nav-btn" data-tab="search"><span class="ico">🔍</span>Поиск</button>
+      <button class="nav-btn" data-tab="queue"><span class="ico">🎶</span>Очередь</button>
+      <button class="nav-btn" data-tab="profile"><span class="ico">⚙️</span>Профиль</button>
+    </nav>
+  </div>
+
+  <!-- Fullscreen Now Playing Sheet -->
+  <div class="sheet hidden" id="npSheet">
+    <div class="row" style="justify-content:space-between;">
+      <button class="btn btn-sm" id="npCloseBtn">⌄ Свернуть</button>
+      <span class="badge" id="npSourceBadge">SoundCloud</span>
+      <button class="btn btn-sm" id="npQueueJumpBtn">🎶 Очередь</button>
+    </div>
+
+    <div class="np-art" id="npArt">🎵</div>
+    <div class="np-title" id="npTitle">Ничего не играет</div>
+    <div class="np-artist" id="npArtist">—</div>
+
+    <div style="margin:6px 0 4px;">
+      <input type="range" id="npSeek" min="0" max="100" value="0" step="0.5" />
+      <div class="row" style="justify-content:space-between;margin-top:4px;font-size:11.5px;color:var(--muted);">
+        <span id="npCur">0:00</span>
+        <span id="npDur">0:00</span>
+      </div>
+    </div>
+
+    <div class="np-controls">
+      <button class="np-ctrl" id="npShuffle" title="Перемешка">🔀</button>
+      <button class="np-ctrl" id="npPrev" title="Назад">⏮</button>
+      <button class="np-play" id="npPlay" title="Пуск / Пауза">▶</button>
+      <button class="np-ctrl" id="npNext" title="Вперёд">⏭</button>
+      <button class="np-ctrl" id="npRepeat" title="Повтор">🔁</button>
+    </div>
+
+    <div class="np-tools">
+      <button class="tool-btn" id="npWaveBtn"><span>🌊</span><span>Волна</span></button>
+      <button class="tool-btn" id="npOfflineBtn"><span>⬇</span><span>Офлайн</span></button>
+      <button class="tool-btn" id="npEqBtn"><span>🎚</span><span>EQ &amp; FX</span></button>
+      <button class="tool-btn" id="npLyricsBtn"><span>🎤</span><span>Текст</span></button>
+      <button class="tool-btn" id="npLikeBtn"><span>♥</span><span>Лайк</span></button>
+      <button class="tool-btn" id="npSleepBtn"><span>😴</span><span id="npSleepLbl">Сон</span></button>
+      <button class="tool-btn" id="npShareBtn"><span>🔗</span><span>Ссылка</span></button>
+      <button class="tool-btn" id="npOpenScBtn"><span>☁️</span><span>SC</span></button>
+    </div>
+  </div>
+
+  <!-- Modal: EQ & FX -->
+  <div class="modal-bg hidden" id="eqModal">
+    <div class="modal-box">
+      <div class="card-title">
+        <span>🎚 10-полосный EQ &amp; FX</span>
+        <button class="btn btn-sm" data-close-modal="eqModal">✕</button>
+      </div>
+      <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+        <span class="muted">Web Audio движок (выкл. = минимум заряда)</span>
+        <button class="btn btn-sm" id="mEqToggleBtn">Выключен</button>
+      </div>
+      <div class="chips" id="mEqPresets" style="margin-bottom:10px;">
+        <button class="chip" data-eqp="flat">⚪ Ровно</button>
+        <button class="chip" data-eqp="bass">🔥 Bass</button>
+        <button class="chip" data-eqp="phonk">⚡ Phonk</button>
+        <button class="chip" data-eqp="hiphop">🎤 Рэп</button>
+        <button class="chip" data-eqp="electronic">🎛 EDM</button>
+        <button class="chip" data-eqp="vocal">🎙 Вокал</button>
+        <button class="chip" data-eqp="chill">🌙 Ночной</button>
+      </div>
+      <div class="eq-grid" id="mEqGrid"></div>
+      <div class="card-title" style="margin-top:12px;"><span>🎛 Эффекты FX и скорость</span></div>
+      <div class="chips" id="mFxPresets" style="margin-bottom:10px;">
+        <button class="chip active" data-fx="none">Обычный</button>
+        <button class="chip" data-fx="slowed">🌊 Slowed + Reverb</button>
+        <button class="chip" data-fx="nightcore">⚡ Nightcore</button>
+        <button class="chip" data-fx="underwater">🫧 Underwater</button>
+      </div>
+      <div class="row">
+        <span class="muted" style="min-width:74px;">Скорость</span>
+        <input type="range" id="mSpeedSlider" min="0.6" max="1.5" step="0.05" value="1" />
+        <span id="mSpeedVal" style="min-width:40px;text-align:right;font-size:12px;font-weight:700;">1.0×</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Lyrics -->
+  <div class="modal-bg hidden" id="lyricsModal">
+    <div class="modal-box">
+      <div class="card-title">
+        <span>🎤 Текст песни</span>
+        <button class="btn btn-sm" data-close-modal="lyricsModal">✕</button>
+      </div>
+      <div id="mLyricsBody" class="lyrics-box">
+        <div class="empty">Загрузка текста...</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Playlist Tracks -->
+  <div class="modal-bg hidden" id="playlistModal">
+    <div class="modal-box">
+      <div class="card-title">
+        <span id="mPlModalTitle">Плейлист</span>
+        <button class="btn btn-sm" data-close-modal="playlistModal">✕</button>
+      </div>
+      <div class="row" style="margin-bottom:10px;">
+        <button class="btn btn-sm btn-sc" id="mPlPlayAll" style="flex:1;">▶ Играть</button>
+        <button class="btn btn-sm" id="mPlShuffleAll" style="flex:1;">🔀 Перемешать</button>
+      </div>
+      <div class="track-list" id="mPlModalTracks"></div>
+    </div>
+  </div>
+
+  <div class="toasts" id="mToasts"></div>
+  <audio id="mAudio" playsinline preload="auto" crossorigin="anonymous"></audio>
+  <script src="/vendor/hls.min.js"></script>
+  <script src="/mobile.js"></script>
+</body>
+</html>

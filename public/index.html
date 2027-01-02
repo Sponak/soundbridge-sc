@@ -704,15 +704,19 @@
     </div>
   </aside>
 
-  <!-- Drawer: Phone Remote QR -->
+  <!-- Drawer: Phone Remote & Mobile Player QR -->
   <aside class="drawer hidden" id="drawer-remote">
     <div class="drawer-head">
-      <h3>📲 Пульт и файлы с телефона</h3>
+      <h3>📲 Телефон: Плеер и Пульт</h3>
       <button class="btn btn-sm" data-close-drawer>✕</button>
     </div>
     <div class="drawer-body">
-      <p style="font-size:13px;color:var(--text-muted);">
-        Отсканируй QR-код камерой телефона — управляй SoundCloud, запускай умную перемешку любимых и отправляй MP3 прямо в наушники ПК.
+      <div class="chips" id="qrModeTabs" style="margin-bottom:10px;">
+        <button class="chip active" data-qrmode="mobile" style="flex:1;justify-content:center;">📱 Слушать на телефоне</button>
+        <button class="chip" data-qrmode="remote" style="flex:1;justify-content:center;">🎛 Пульт для ПК</button>
+      </div>
+      <p id="qrModeHint" style="font-size:12.5px;color:var(--text-muted);margin-bottom:10px;">
+        Звук играет прямо в наушниках телефона (iPhone / Android). В Safari нажми «Поделиться → На экран Домой», в Chrome — «Установить приложение». Для музыки вне дома включи бесплатный Tailscale.
       </p>
       <div class="net-tabs" id="netTabs"></div>
       <div class="qr-wrap" id="qrWrap"><span style="color:#444;">Загрузка...</span></div>
